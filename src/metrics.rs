@@ -19,8 +19,13 @@ pub enum Script {
     Launch,
     /// Stay idle for the given seconds.
     Idle(u64),
-    /// Scroll down and right continuously for the given seconds.
+    /// Scroll down and right with 120 wheel events per given second, three
+    /// down for each one right (paced at 120 Hz; slower machines take longer
+    /// but end on the same row and column).
     Diagonal(u64),
+    /// Drive keys, wheel and clicks at the ends of the grid, check the
+    /// results and exit nonzero on failure (see `grid::run_check`).
+    Check,
 }
 
 impl Script {
@@ -31,6 +36,7 @@ impl Script {
         };
         match name {
             "launch" if secs.is_none() => Some(Script::Launch),
+            "check" if secs.is_none() => Some(Script::Check),
             "idle" => Some(Script::Idle(secs.unwrap_or(60))),
             "diagonal" => Some(Script::Diagonal(secs.unwrap_or(60))),
             _ => None,
@@ -82,14 +88,34 @@ pub fn counter(name: &'static str, value: f64) {
     let _ = (name, value);
 }
 
+/// Reports when the grid first built cells, then quits. Gives up after
+/// `frames` frames, for an empty grid.
+fn wait_for_cells(launched: Instant, frames: u32, window: &mut Window, cx: &mut App) {
+    match crate::grid::first_cell_at() {
+        Some(at) => {
+            eprintln!(
+                "launch: first cells in {:?}",
+                at.saturating_duration_since(launched)
+            );
+            cx.quit();
+        }
+        None if frames == 0 => cx.quit(),
+        None => {
+            window
+                .on_next_frame(move |window, cx| wait_for_cells(launched, frames - 1, window, cx));
+            window.refresh();
+        }
+    }
+}
+
 fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &mut App) {
     mark(&format!("script start: {script:?}"));
     match script {
         Script::Launch => {
             let _ = handle.update(cx, |_, window, _| {
-                window.on_next_frame(move |_, cx| {
+                window.on_next_frame(move |window, cx| {
                     eprintln!("launch: first frame in {:?}", launched.elapsed());
-                    cx.quit();
+                    wait_for_cells(launched, 60, window, cx);
                 });
                 window.refresh();
             });
@@ -103,18 +129,30 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
             })
             .detach();
         }
+        // Needs the grid, so `main` starts it.
+        Script::Check => {}
         Script::Diagonal(secs) => {
             cx.spawn(async move |cx| {
-                let end = Instant::now() + Duration::from_secs(secs);
+                // A fixed event count, not a deadline, so every machine ends on
+                // the same row and traces can be compared row for row.
+                let start = Instant::now();
+                let total = secs * 120;
                 let mut events = 0u64;
-                while Instant::now() < end {
+                while events < total {
                     // About one event per 120 Hz frame, aimed at the grid.
+                    // GPUI applies only the larger axis of each wheel event,
+                    // so every fourth event scrolls right and the rest down.
+                    let delta = if events % 4 == 3 {
+                        point(px(-24.), px(0.))
+                    } else {
+                        point(px(0.), px(-24.))
+                    };
                     let sent = cx.update_window(handle, |_, window, cx| {
                         let size = window.viewport_size();
                         window.dispatch_event(
                             PlatformInput::Scroll(ScrollEvent {
                                 position: point(size.width * 0.65, size.height * 0.5),
-                                delta: ScrollDelta::Pixels(point(px(-6.), px(-24.))),
+                                delta: ScrollDelta::Pixels(delta),
                                 touch_phase: TouchPhase::Moved,
                                 ..Default::default()
                             }),
@@ -129,7 +167,15 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
                         .timer(Duration::from_micros(8_333))
                         .await;
                 }
-                eprintln!("diagonal: sent {events} scroll events in {secs} s");
+                eprintln!(
+                    "diagonal: sent {events} scroll events in {:.1} s",
+                    start.elapsed().as_secs_f64()
+                );
+                // Let the last scroll draw, so the trace records where it ended.
+                let _ = cx.update_window(handle, |_, window, _| window.refresh());
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
                 cx.update(|cx| cx.quit());
             })
             .detach();
@@ -661,6 +707,7 @@ mod tests {
         assert_eq!(Script::parse("idle"), Some(Script::Idle(60)));
         assert_eq!(Script::parse("idle:5"), Some(Script::Idle(5)));
         assert_eq!(Script::parse("diagonal:60"), Some(Script::Diagonal(60)));
+        assert_eq!(Script::parse("check"), Some(Script::Check));
         assert_eq!(Script::parse("launch:3"), None);
         assert_eq!(Script::parse("diagonal:x"), None);
         assert_eq!(Script::parse("spin"), None);

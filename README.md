@@ -45,15 +45,21 @@ Scripts drive a repeatable workload and quit, so two machines can run the same t
 
 | Script | Workload |
 | --- | --- |
-| `--script launch` | Quit after the first frame and print launch time |
+| `--script launch` | Quit once the grid has drawn cells; print time to the first frame and to the first cells |
 | `--script idle:S` | Stay idle for S seconds (default 60) |
-| `--script diagonal:S` | Scroll down and right over the grid for S seconds (default 60) |
+| `--script diagonal:S` | Send S × 120 wheel events at 120 Hz, three down for each one right (default S = 60). Every machine ends on the same row and column |
+| `--script check` | Drive keys, wheel and toolbar clicks at rows 0, 600,000 and 999,999 in both grids and check selection, scrolling and focus. Exits 1 on failure |
 
-Launch timing over many fresh processes (the performance plan uses 30):
+`--empty` opens the window with no tabs, so the grid is never drawn; use it to measure the shell alone.
+
+`scripts/bench.py` measures any release binary the same way: launch over fresh processes, idle footprint (from macOS `footprint`, split into GPU, malloc and other) and CPU, and CPU while scrolling. Copy a build aside to compare it with another:
 
 ```bash
 cargo build --release --locked
-scripts/bench-launch.sh 30 --grid wide
+cp target/release/rustbase /tmp/rustbase-a
+scripts/bench.py launch /tmp/rustbase-a -n 30 -- --grid wide
+scripts/bench.py idle /tmp/rustbase-a -- --empty
+scripts/bench.py matrix /tmp/rustbase-a /tmp/rustbase-b   # empty, narrow, wide, wide at last row
 ```
 
 For a trace, build with the `trace` feature and pass `--trace`. It records input, actions, draws, presentation, skipped frames, memory samples and the first visible row, plus build and machine details. It is written on quit as Chrome trace JSON; open it in [Perfetto](https://ui.perfetto.dev) or summarize it:
@@ -64,7 +70,22 @@ target/release/rustbase --grid wide --seed 42 --script diagonal:60 --trace diago
 python3 scripts/trace-summary.py diagonal.json
 ```
 
-Tracing adds overhead (GPUI's profiler and an allocation counter), so compare timings only between runs of the same build. Turn off Low Power Mode and keep the same display, scaling and power source between runs; the summary warns when Low Power Mode was on.
+Tracing adds overhead (GPUI's profiler and an allocation counter), so compare timings only between runs of the same build. Turn off Low Power Mode and keep the same display, scaling and power source between runs; the summary and `bench.py` warn when Low Power Mode was on.
+
+To check that a trace reproduces on another machine, run the same command there and compare. Arguments, scroll event count and the sequence of first visible rows and columns must match; timing and memory are only reported:
+
+```bash
+python3 scripts/trace-compare.py mine.json theirs.json
+```
+
+### Checks that still need a person
+
+`--script check` sends input through GPUI's window, not through macOS, so these remain manual:
+
+- Trackpad momentum and rubber-band scrolling at row 999,999 (synthetic wheel events carry no momentum phase).
+- Keys typed on a real keyboard straight after clicking Narrow or Wide with the mouse (checks AppKit's first-responder handling, which the script bypasses).
+- Focus rings and cell alignment at a fractional display scale (needs a display set to a scaled resolution).
+- VoiceOver announcements for column, row and value.
 
 ## Checks
 
