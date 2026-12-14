@@ -18,6 +18,10 @@
 //! momentum, clamping and edge bounce all run as before. Any change this did
 //! not predict (keyboard navigation, the scrollbar, `scroll_to_row`, bounce)
 //! resets the exact position to GPUI's.
+//!
+//! Reported upstream as zed-industries/gpui#578. Remove this module, and the
+//! observer layer in `view.rs`, once GPUI keeps scroll offsets precise (for
+//! example by anchoring them to an item) and `--script check` still passes.
 
 /// Wheel input seen since the last reconcile.
 #[derive(Clone, Copy, Debug)]
