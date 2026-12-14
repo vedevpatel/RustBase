@@ -1,5 +1,6 @@
 mod app;
 mod grid;
+mod metrics;
 
 use std::borrow::Cow;
 use std::time::Instant;
@@ -8,6 +9,7 @@ use gpui_kit::*;
 
 use app::RustBase;
 use grid::{GridConfig, Workload};
+use metrics::Script;
 
 // Icons outside the default component bundle.
 gpui_kit::assets::icon_assets!(ExtraIcons, [Database, ScrollText, Table, Users, Zap]);
@@ -32,7 +34,10 @@ impl AssetSource for AppAssets {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: rustbase [--grid narrow|wide] [--seed N] [--rows N] [--row N]");
+    eprintln!(
+        "usage: rustbase [--grid narrow|wide] [--seed N] [--rows N] [--row N]\n\
+         \x20               [--script launch|idle:S|diagonal:S] [--trace FILE.json]"
+    );
     std::process::exit(2);
 }
 
@@ -40,6 +45,7 @@ fn main() {
     let launched = Instant::now();
 
     let mut config = GridConfig::default();
+    let mut metrics = metrics::Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let value = args.next().unwrap_or_else(|| usage());
@@ -48,6 +54,12 @@ fn main() {
             "--seed" => config.seed = value.parse().unwrap_or_else(|_| usage()),
             "--rows" => config.rows = value.parse().unwrap_or_else(|_| usage()),
             "--row" => config.start_row = Some(value.parse().unwrap_or_else(|_| usage())),
+            "--script" => metrics.script = Some(Script::parse(&value).unwrap_or_else(|| usage())),
+            "--trace" if cfg!(feature = "trace") => metrics.trace = Some(value.into()),
+            "--trace" => {
+                eprintln!("--trace needs a build with `--features trace`");
+                std::process::exit(2);
+            }
             _ => usage(),
         }
     }
@@ -55,6 +67,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx| {
+            metrics::start(&metrics, launched, cx);
             gpui_kit::init(cx);
             app::bind_keys(cx);
 
@@ -83,8 +96,11 @@ fn main() {
             let task = gpui_kit::open_window(options, cx, move |window, cx| {
                 RustBase::view(config, window, cx)
             });
-            cx.spawn(async move |_| match task.await {
-                Ok(_) => eprintln!("startup: window opened in {:?}", launched.elapsed()),
+            cx.spawn(async move |cx| match task.await {
+                Ok((handle, _)) => {
+                    eprintln!("startup: window opened in {:?}", launched.elapsed());
+                    cx.update(|cx| metrics::window_opened(&metrics, launched, handle, cx));
+                }
                 Err(err) => eprintln!("failed to open window: {err:#}"),
             })
             .detach();

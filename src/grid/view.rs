@@ -109,6 +109,7 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        crate::metrics::counter("first visible row", visible_range.start as f64);
         self.visible_rows = visible_range;
         self.notify_pane(cx);
     }
@@ -175,6 +176,7 @@ impl GridPane {
             return;
         }
         self.config.workload = workload;
+        crate::metrics::mark(workload.label());
         let source = Box::new(Synthetic::with_rows(
             workload,
             self.config.rows,
