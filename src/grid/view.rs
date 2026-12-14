@@ -167,7 +167,10 @@ impl GridPane {
         self.table.focus_handle(cx)
     }
 
-    fn set_workload(&mut self, workload: Workload, cx: &mut Context<Self>) {
+    /// Swaps the data and returns focus to the grid, so arrow keys work
+    /// straight after clicking a workload button.
+    fn set_workload(&mut self, workload: Workload, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle(cx), cx);
         if workload == self.config.workload {
             return;
         }
@@ -231,7 +234,9 @@ impl Render for GridPane {
                 .small()
                 .label(workload.label())
                 .selected(self.config.workload == workload)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_workload(workload, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_workload(workload, window, cx)),
+                )
         };
 
         v_flex()
