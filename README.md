@@ -48,7 +48,7 @@ Scripts drive a repeatable workload and quit, so two machines can run the same t
 | `--script launch` | Quit once the grid has drawn cells; print time to the first frame and to the first cells |
 | `--script idle:S` | Stay idle for S seconds (default 60) |
 | `--script diagonal:S[:I]` | Send S × 120 wheel events at 120 Hz, three down for each one right (default S = 60), then stay idle I seconds (default 0). Every machine ends on the same row and column |
-| `--script check` | Drive keys, wheel and toolbar clicks at rows 0, 600,000 and 999,999 in both grids and check selection, scrolling and focus. Exits 1 on failure |
+| `--script check` | Drive keys, wheel and toolbar clicks at rows 0, 600,000 and 999,999 in both grids and check selection, scrolling and focus. With `--grid wide` it first checks that all 500 columns are reachable from launch. Exits 1 on failure |
 
 `--empty` opens the window with no tabs, so the grid is never drawn; use it to measure the shell alone.
 
