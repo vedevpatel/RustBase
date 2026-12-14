@@ -20,8 +20,31 @@ Exits 0 when reproduced, 1 otherwise. Standard library only.
 import json
 import sys
 
-# A visible-row change with no input this recently is unexplained.
+# A visible-row change is explained by input since the previous frame was
+# drawn. Only a trace with no draws recorded falls back to input this
+# recently. Judging by frame, not a fixed window, keeps a slow frame (a
+# stalled CI VM) from looking like a spontaneous scroll, and stale input from
+# earlier frames from explaining a later change.
 INPUT_WINDOW_US = 250_000
+
+
+def explained(ts, inputs, draws):
+    """Whether input explains a visible-row change recorded at `ts`.
+
+    `inputs` are input timestamps and `draws` (start, end) spans, both sorted.
+    With frames recorded, only input since the previous frame counts: input
+    from earlier frames was already drawn. Only a trace with no draws at all
+    falls back to the time window.
+    """
+    if not draws:
+        return any(ts - INPUT_WINDOW_US <= t <= ts for t in inputs)
+    # The frame that recorded the change, if any; the previous frame ended
+    # before it started (or, outside any frame, before `ts`).
+    current = next((d for d in reversed(draws) if d[0] <= ts <= d[1]), None)
+    boundary = current[0] if current is not None else ts
+    prior_ends = [end for _, end in draws if end <= boundary]
+    since = prior_ends[-1] if prior_ends else float("-inf")
+    return any(since < t <= ts for t in inputs)
 
 
 def summarize(data):
@@ -45,10 +68,11 @@ def summarize(data):
     scrolls = sum(1 for e in events if e.get("name") == "input: scroll")
     inputs = [e["ts"] for e in events if e.get("cat") == "input"]
     row_points = [(e["ts"], e["args"]["value"]) for e in events if e.get("name") == "first visible row"]
+    draw_spans = [(e["ts"], e["ts"] + e.get("dur", 0)) for e in events if e.get("name") == "draw"]
     unexplained = sum(
         1
         for (_, before), (ts, after) in zip(row_points, row_points[1:])
-        if before != after and not any(ts - INPUT_WINDOW_US <= t <= ts for t in inputs)
+        if before != after and not explained(ts, inputs, draw_spans)
     )
     lost = meta.get("journal entries lost")
 
