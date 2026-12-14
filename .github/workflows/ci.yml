@@ -45,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo test --locked --features trace
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   release:
     runs-on: macos-latest
@@ -69,10 +70,12 @@ jobs:
       - run: cargo build --release --locked --features trace
       - name: Grid self-check
         run: target/release/rustbase --script check
-      - name: Traced scroll
+      - name: Traced scroll, twice, and compare
         run: |
           target/release/rustbase --grid wide --seed 42 --script diagonal:5 --trace diagonal-wide.json
+          target/release/rustbase --grid wide --seed 42 --script diagonal:5 --trace diagonal-wide-2.json
           python3 scripts/trace-summary.py diagonal-wide.json
+          python3 scripts/trace-compare.py diagonal-wide.json diagonal-wide-2.json
       - uses: actions/upload-artifact@v4
         with:
           name: trace-diagonal-wide

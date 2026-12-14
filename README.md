@@ -72,7 +72,7 @@ python3 scripts/trace-summary.py diagonal.json
 
 Tracing adds overhead (GPUI's profiler and an allocation counter), so compare timings only between runs of the same build. Turn off Low Power Mode and keep the same display, scaling and power source between runs; the summary and `bench.py` warn when Low Power Mode was on.
 
-To check that a trace reproduces on another machine, run the same command there and compare. Arguments, scroll event count and the sequence of first visible rows and columns must match; timing and memory are only reported:
+To check that a trace reproduces on another machine, run the same diagonal command there and compare. Each trace must be valid on its own (scroll input recorded, first visible row and column only moving forward and advancing, no unexplained scrolls, no lost journal entries); then arguments, scroll event count and the final first visible row and column must match. Timing and memory are only reported. `python3 -m unittest discover -s scripts -p 'test_*.py'` tests the comparison itself:
 
 ```bash
 python3 scripts/trace-compare.py mine.json theirs.json

@@ -4,3 +4,4 @@
 .env.*
 *.trace
 /*.json
+__pycache__/
