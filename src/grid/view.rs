@@ -34,13 +34,19 @@ pub struct GridDelegate {
     /// Columns reported to the table. Fewer than the source has only until
     /// the table's first frame is drawn; see `GridPane::new`.
     columns_shown: usize,
+    /// Current column widths in pixels, to bound the text handed to GPUI.
+    widths: Vec<f32>,
     pane: WeakEntity<GridPane>,
 }
 
 impl GridDelegate {
     fn new(source: Box<dyn GridSource>, pane: WeakEntity<GridPane>) -> Self {
         let columns_shown = source.column_count();
+        let widths = (0..source.column_count())
+            .map(|col| source.column_width(col))
+            .collect();
         Self {
+            widths,
             source,
             drawn: Default::default(),
             labelled: Default::default(),
@@ -96,20 +102,27 @@ impl TableDelegate for GridDelegate {
     ) -> impl IntoElement {
         FIRST_CELL.get_or_init(Instant::now);
         let muted = cx.theme().muted_foreground;
+        let width = self.widths.get(col_ix).copied().unwrap_or(f32::MAX);
         match self.cell(row_ix, col_ix, &self.drawn) {
             Cell::Null => div().italic().text_color(muted).child("NULL"),
             Cell::Text(s) if s.is_empty() => div().italic().text_color(muted).child("EMPTY"),
             Cell::Json { preview, bytes } => h_flex()
                 .gap_2()
                 .overflow_hidden()
-                .child(div().flex_1().min_w_0().truncate().child(preview))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(display_text(preview, width)),
+                )
                 .child(
                     div()
                         .flex_shrink_0()
                         .text_color(muted)
                         .child(format_bytes(bytes)),
                 ),
-            cell => div().truncate().child(cell.text()),
+            cell => div().truncate().child(display_text(cell.text(), width)),
         }
     }
 
@@ -201,7 +214,13 @@ impl GridPane {
                 .sortable(false)
                 .col_movable(false)
         });
-        let _events = cx.subscribe(&table, |_, _, _: &TableEvent, cx| cx.notify());
+        let _events = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
+            if let TableEvent::ColumnWidthsChanged(widths) = event {
+                let widths = widths.iter().map(|w| w.as_f32()).collect();
+                table.update(cx, |table, _| table.delegate_mut().widths = widths);
+            }
+            cx.notify();
+        });
         // Start with an active cell, so arrow keys move between cells from
         // the first key press.
         let row = config.start_row.unwrap_or(0);
@@ -377,6 +396,29 @@ fn columns_filling(source: &dyn GridSource, width: f32) -> usize {
     count
 }
 
+/// Narrower than any glyph a cell draws, so a cell never needs more
+/// characters than its width divided by this.
+const MIN_CHAR_WIDTH: f32 = 2.;
+
+/// Cuts text to what a cell `width` pixels wide could show, marked with an
+/// ellipsis. GPUI shapes the whole string before truncating it, so a long
+/// value (hundreds of characters here, megabytes from a real database) would
+/// otherwise be shaped in full for every row that scrolls into view. If the
+/// cut text still overflows, GPUI truncates it as before, so what is drawn
+/// does not change. Copy and screen readers use the full value.
+fn display_text(text: String, width: f32) -> String {
+    let max_chars = (width / MIN_CHAR_WIDTH).ceil().max(1.) as usize + 1;
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => {
+            let mut text = text;
+            text.truncate(cut);
+            text.push('…');
+            text
+        }
+        None => text,
+    }
+}
+
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -399,7 +441,7 @@ fn format_bytes(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{columns_filling, format_bytes, thousands};
+    use super::{columns_filling, display_text, format_bytes, thousands};
     use crate::grid::{GridSource, Synthetic, Workload};
 
     #[test]
@@ -413,6 +455,23 @@ mod tests {
         let narrow = Synthetic::with_rows(Workload::Narrow, 10, 1);
         assert_eq!(columns_filling(&narrow, 100_000.), 12);
         assert!(columns_filling(&narrow, 0.) >= 1);
+    }
+
+    #[test]
+    fn display_text_is_bounded_by_width() {
+        // 100 px holds at most 51 characters at 2 px each.
+        assert_eq!(display_text("short".into(), 100.), "short");
+        let long = "x".repeat(500);
+        let shown = display_text(long, 100.);
+        assert_eq!(shown.chars().count(), 52);
+        assert!(shown.ends_with('…'));
+        // Cuts on a character boundary in multibyte text.
+        let arabic = "مرحبا ".repeat(100);
+        let shown = display_text(arabic.clone(), 40.);
+        assert!(arabic.starts_with(shown.trim_end_matches('…')));
+        // Exactly at the limit stays whole.
+        let edge = "y".repeat(51);
+        assert_eq!(display_text(edge.clone(), 100.), edge);
     }
 
     #[test]
