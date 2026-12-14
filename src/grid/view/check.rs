@@ -367,7 +367,7 @@ impl Driver {
         self.known(
             "64 one-pixel steps near row 600,000 move 2 rows",
             (1..=3).contains(&moved),
-            "f32 scroll offsets above 2^24 px drop sub-2 px wheel deltas",
+            "f32 scroll offsets above 2^24 px drop sub-2 px wheel deltas (issue #6)",
             &s,
         );
 
