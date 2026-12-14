@@ -11,8 +11,19 @@ import json
 import sys
 from collections import Counter
 
-# A visible-row change with no input this recently is reported as unexplained.
+# A visible-row change is explained by input since the previous frame was
+# drawn, or failing that by input this recently (same rule as trace-compare.py).
 INPUT_WINDOW_US = 250_000
+
+
+def explained(ts, inputs, draws):
+    current = next((d for d in reversed(draws) if d[0] <= ts <= d[1]), None)
+    if current is not None:
+        prior_ends = [end for start, end in draws if end <= current[0]]
+        since = prior_ends[-1] if prior_ends else float("-inf")
+        if any(since < t <= ts for t in inputs):
+            return True
+    return any(ts - INPUT_WINDOW_US <= t <= ts for t in inputs)
 
 
 def pct(values, p):
@@ -80,17 +91,18 @@ def summarize(path):
 
     rows = sorted((e["ts"], e["args"]["value"]) for e in by_name("first visible row"))
     input_times = sorted(e["ts"] for e in inputs)
+    draw_spans = sorted((e["ts"], e["ts"] + e["dur"]) for e in by_name("draw"))
     unexplained = []
     for (_, before), (ts, after) in zip(rows, rows[1:]):
         if before == after:
             continue
-        recent = any(ts - INPUT_WINDOW_US <= t <= ts for t in input_times)
+        recent = explained(ts, input_times, draw_spans)
         if not recent:
             unexplained.append((ts, before, after))
     print("scroll")
     if rows:
         print(f"  first visible row: {rows[0][1]:.0f} -> {rows[-1][1]:.0f} over {len(rows)} changes")
-    print(f"  changes without input in the previous {INPUT_WINDOW_US // 1000} ms: {len(unexplained)}")
+    print(f"  changes without input since the previous frame: {len(unexplained)}")
     for ts, before, after in unexplained[:10]:
         print(f"    at {ts / 1e6:.3f} s: row {before:.0f} -> {after:.0f}")
 
