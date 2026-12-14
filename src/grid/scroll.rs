@@ -23,13 +23,33 @@
 //! observer layer in `view.rs`, once GPUI keeps scroll offsets precise (for
 //! example by anchoring them to an item) and `--script check` still passes.
 
+use gpui_kit::base::OngoingScrollExt as _;
+use gpui_kit::{OngoingScroll, Pixels, Point, TouchPhase};
+
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    start_x: f32,
+    dy: f64,
+    gesture: OngoingScroll,
+}
+
 /// Wheel input seen since the last reconcile.
 #[derive(Clone, Copy, Debug)]
 struct Batch {
-    start_y: f32,
-    start_x: f32,
+    pending: Step,
     dy: f64,
     events: u32,
+}
+
+impl Batch {
+    /// A horizontal mask that moved x stopped this event before the vertical
+    /// mask saw it. Check each event, since a frame can contain both axes.
+    fn finish_step(&mut self, x: f32, gesture: &mut OngoingScroll) {
+        if x == self.pending.start_x {
+            self.dy += self.pending.dy;
+            *gesture = self.pending.gesture;
+        }
+    }
 }
 
 /// The exact vertical position and the input still to account for. Offsets
@@ -40,31 +60,52 @@ pub struct Accumulator {
     /// The offset last written or accepted; anything else came from elsewhere.
     known: Option<f32>,
     batch: Option<Batch>,
+    gesture: OngoingScroll,
 }
 
 impl Accumulator {
     /// Records a wheel event before GPUI applies it, given the current offsets
     /// and the event's pixel delta. Returns true for the first event since the
     /// last reconcile, when the caller should schedule one.
-    pub fn observe(&mut self, current_y: f32, current_x: f32, dx: f32, dy: f32) -> bool {
-        let first = self.batch.is_none();
-        if first {
-            if self.known != Some(current_y) {
-                self.exact = f64::from(current_y);
-            }
-            self.batch = Some(Batch {
-                start_y: current_y,
-                start_x: current_x,
-                dy: 0.,
-                events: 0,
-            });
+    pub fn observe(
+        &mut self,
+        current_y: f32,
+        current_x: f32,
+        mut delta: Point<Pixels>,
+        precise_phase: Option<TouchPhase>,
+    ) -> bool {
+        let mut previous = self.batch.take();
+        if previous.is_none() && self.known != Some(current_y) {
+            self.exact = f64::from(current_y);
         }
-        let batch = self.batch.as_mut().expect("batch started above");
+        if let Some(batch) = &mut previous {
+            batch.finish_step(current_x, &mut self.gesture);
+        }
+        // Mirror the vertical mask's gesture state, keeping the change only
+        // when this event reaches that mask.
+        let mut gesture = self.gesture;
+        if let Some(phase) = precise_phase {
+            gesture.lock_axis(&mut delta, phase);
+        }
+        let (dx, dy) = (delta.x.as_f32(), delta.y.as_f32());
+        let pending = Step {
+            start_x: current_x,
+            dy: if dy.abs() >= dx.abs() && dy.is_finite() {
+                f64::from(dy)
+            } else {
+                0.
+            },
+            gesture,
+        };
+        let first = previous.is_none();
+        let mut batch = previous.unwrap_or(Batch {
+            pending,
+            dy: 0.,
+            events: 0,
+        });
+        batch.pending = pending;
         batch.events += 1;
-        // GPUI scrolls only the larger axis of an event; a tie goes vertical.
-        if dy != 0. && dy.abs() >= dx.abs() && dy.is_finite() {
-            batch.dy += f64::from(dy);
-        }
+        self.batch = Some(batch);
         first
     }
 
@@ -72,7 +113,8 @@ impl Accumulator {
     /// exact position rounds to something other than what GPUI stored.
     /// `max_y` is the largest scroll distance (positive).
     pub fn reconcile(&mut self, post_y: f32, post_x: f32, max_y: f32) -> Option<f32> {
-        let batch = self.batch.take()?;
+        let mut batch = self.batch.take()?;
+        batch.finish_step(post_x, &mut self.gesture);
         let max = f64::from(max_y.max(0.));
         let post = f64::from(post_y);
         let accept = |this: &mut Self| {
@@ -83,11 +125,6 @@ impl Accumulator {
         // Overscroll belongs to edge bounce; follow it.
         if post > 0. || post < -max {
             return accept(self);
-        }
-        // A horizontal gesture (or an axis lock) moved only x.
-        if post_y == batch.start_y && post_x != batch.start_x {
-            self.known = Some(post_y);
-            return None;
         }
         let exact = (self.exact + batch.dy).clamp(-max, 0.);
         // GPUI rounds once per event, so it ends within about one `f32` step
@@ -113,6 +150,11 @@ fn ulp(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::Accumulator;
+    use gpui_kit::{TouchPhase, point, px};
+
+    fn observe(acc: &mut Accumulator, y: f32, x: f32, dx: f32, dy: f32) {
+        acc.observe(y, x, point(px(dx), px(dy)), None);
+    }
 
     const ROW: f32 = 32.;
     const ROWS: f32 = 1_000_000.;
@@ -128,7 +170,7 @@ mod tests {
     /// and the accumulator correct the stored offset. Returns the final offset.
     fn scroll(acc: &mut Accumulator, mut at: f32, deltas: &[f32]) -> f32 {
         for &d in deltas {
-            acc.observe(at, 0., 0., d);
+            observe(acc, at, 0., 0., d);
             at = gpui(at, &[d]);
             if let Some(fixed) = acc.reconcile(at, 0., MAX) {
                 at = fixed;
@@ -205,7 +247,7 @@ mod tests {
         let mut at = start;
         for _ in 0..8 {
             for _ in 0..8 {
-                acc.observe(at, 0., 0., -1.);
+                observe(&mut acc, at, 0., 0., -1.);
                 at = gpui(at, &[-1.]);
             }
             at = acc.reconcile(at, 0., MAX).unwrap_or(at);
@@ -235,9 +277,9 @@ mod tests {
         let mut acc = Accumulator::default();
         let start = row_offset(600_000.);
         // GPUI locked the gesture to x: y unchanged, x moved.
-        acc.observe(start, 0., -0.5, -0.9);
+        observe(&mut acc, start, 0., -0.5, -0.9);
         assert_eq!(acc.reconcile(start, -0.5, MAX), None);
-        acc.observe(start, -0.5, -0.5, -0.9);
+        observe(&mut acc, start, -0.5, -0.5, -0.9);
         assert_eq!(acc.reconcile(start, -1.0, MAX), None);
     }
 
@@ -245,14 +287,44 @@ mod tests {
     fn x_dominant_events_do_not_scroll_rows() {
         let mut acc = Accumulator::default();
         let start = row_offset(600_000.);
-        acc.observe(start, 0., -24., -1.);
+        observe(&mut acc, start, 0., -24., -1.);
         assert_eq!(acc.reconcile(start, -24., MAX), None);
+    }
+
+    #[test]
+    fn mixed_wheel_events_keep_vertical_steps_in_the_same_frame() {
+        let mut acc = Accumulator::default();
+        let start = row_offset(600_000.);
+        // The first event was locked horizontally despite its larger raw y.
+        // The next two are separate vertical wheel steps that round to zero.
+        observe(&mut acc, start, 0., -0.5, -0.9);
+        observe(&mut acc, start, -0.5, 0., -1.);
+        observe(&mut acc, start, -0.5, 0., -1.);
+        observe(&mut acc, start, -0.5, -24., -1.);
+        assert_eq!(acc.reconcile(start, -24.5, MAX), Some(start - 2.));
+        assert_eq!(acc.exact, f64::from(start) - 2.);
+    }
+
+    #[test]
+    fn precise_horizontal_gesture_stays_locked_when_x_cannot_move() {
+        let mut acc = Accumulator::default();
+        let start = row_offset(600_000.);
+        acc.observe(
+            start,
+            0.,
+            point(px(-3.), px(-0.25)),
+            Some(TouchPhase::Started),
+        );
+        for _ in 0..4 {
+            acc.observe(start, 0., point(px(0.), px(-0.5)), Some(TouchPhase::Moved));
+        }
+        assert_eq!(acc.reconcile(start, 0., MAX), None);
     }
 
     #[test]
     fn follows_edge_bounce() {
         let mut acc = Accumulator::default();
-        acc.observe(0., 0., 0., 30.);
+        observe(&mut acc, 0., 0., 0., 30.);
         // Bounce let the offset go past the top.
         assert_eq!(acc.reconcile(12., 0., MAX), None);
         // And its settle back to 0 is taken as is.
@@ -266,7 +338,7 @@ mod tests {
         let mut acc = Accumulator::default();
         let start = row_offset(600_000.);
         for _ in 0..4 {
-            acc.observe(start, 0., 0., -24.);
+            observe(&mut acc, start, 0., 0., -24.);
         }
         assert_eq!(acc.reconcile(start, 0., MAX), None);
     }

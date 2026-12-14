@@ -435,10 +435,12 @@ fn scroll_observer(table: Table, acc: Rc<RefCell<Accumulator>>) -> impl IntoElem
                 }
                 let delta = event.delta.pixel_delta(window.line_height());
                 let (y, x) = scroll_offsets(&table, cx);
-                if acc
-                    .borrow_mut()
-                    .observe(y, x, delta.x.as_f32(), delta.y.as_f32())
-                {
+                if acc.borrow_mut().observe(
+                    y,
+                    x,
+                    delta,
+                    event.delta.precise().then_some(event.touch_phase),
+                ) {
                     let (table, acc) = (table.clone(), acc.clone());
                     window.on_next_frame(move |_, cx| reconcile_scroll(&table, &acc, cx));
                 }
