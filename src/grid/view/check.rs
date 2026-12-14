@@ -2,8 +2,7 @@
 //! (keys, wheel and clicks dispatched through the window, so key bindings,
 //! focus and hit testing all take part) and checks selection, scrolling and
 //! focus at the ends of a million-row grid. Prints one line per check and exits
-//! with status 1 if any fail. Known, recorded defects print `KNOWN` and do
-//! not fail the run.
+//! with status 1 if any fail.
 //!
 //! Events go through `Window::dispatch_event`, not the OS, so macOS does not
 //! block them, but they skip AppKit itself. Trackpad momentum, IME and screen
@@ -17,8 +16,11 @@ use std::time::Duration;
 use gpui_kit::component::table::TableDelegate as _;
 use gpui_kit::*;
 
-use super::GridPane;
+use super::{GridPane, thousands};
 use crate::grid::Workload;
+
+/// The grid's row height in pixels.
+const ROW_HEIGHT: f64 = 32.;
 
 /// Toolbar children, in render order.
 const NARROW: usize = 0;
@@ -36,6 +38,10 @@ struct Snapshot {
     /// Columns the table itself reports: what keyboard navigation and
     /// assistive technology can reach.
     table_cols: usize,
+    /// The body's vertical scroll offset as GPUI stores it (negative down).
+    offset_y: f64,
+    /// The scrolling body's bounds.
+    viewport: Bounds<Pixels>,
     focused: bool,
 }
 
@@ -55,24 +61,9 @@ struct Driver {
     window: AnyWindowHandle,
     failures: usize,
     checks: usize,
-    known: usize,
 }
 
 impl Driver {
-    /// A check for a known, recorded defect: reported but not counted as a
-    /// failure, and flagged when it starts passing so the record is updated.
-    fn known(&mut self, name: &str, ok: bool, issue: &str, s: &Snapshot) {
-        if ok {
-            eprintln!("check: PASS {name} (known issue fixed? {issue})");
-        } else {
-            self.known += 1;
-            eprintln!(
-                "check: KNOWN {name}: {issue}; rows {:?}, selected {:?}",
-                s.rows, s.selected
-            );
-        }
-    }
-
     fn check(&mut self, name: &str, ok: bool, s: &Snapshot) {
         self.checks += 1;
         if ok {
@@ -141,6 +132,17 @@ impl Driver {
                 row_count: source.row_count(),
                 col_count: source.column_count(),
                 table_cols: table.delegate().columns_count(cx),
+                offset_y: f64::from(
+                    table
+                        .vertical_scroll_handle
+                        .0
+                        .borrow()
+                        .base_handle
+                        .offset()
+                        .y
+                        .as_f32(),
+                ),
+                viewport: table.vertical_scroll_handle.0.borrow().base_handle.bounds(),
                 focused: pane.focus_handle(cx).is_focused(window),
             }
         })
@@ -203,7 +205,10 @@ impl Driver {
             })
             .flatten()
             .expect("toolbar laid out");
-        let position = bounds.center();
+        self.click_at(bounds.center(), cx).await
+    }
+
+    async fn click_at(&self, position: Point<Pixels>, cx: &mut AsyncApp) -> Snapshot {
         let modifiers = Modifiers::default();
         self.dispatch(
             PlatformInput::MouseMove(MouseMoveEvent {
@@ -244,6 +249,120 @@ impl Driver {
             }
         });
         self.snapshot(cx).await
+    }
+
+    /// Rows the body moved down between two snapshots.
+    fn rows_moved(from: &Snapshot, to: &Snapshot) -> f64 {
+        (from.offset_y - to.offset_y) / ROW_HEIGHT
+    }
+
+    async fn pixel_steps(&mut self, row: usize, cx: &mut AsyncApp) {
+        let start = self.scroll_to_row(row, cx).await;
+        self.check(
+            &format!("Scroll to row {}", thousands(row)),
+            start.rows.contains(&row),
+            &start,
+        );
+        let down = self.wheel(0., -1., 64, cx).await;
+        let moved = Self::rows_moved(&start, &down);
+        self.check(
+            &format!("64 one-pixel steps at row {} move 2 rows", thousands(row)),
+            (moved - 2.).abs() < 0.1,
+            &down,
+        );
+        let up = self.wheel(0., 1., 64, cx).await;
+        self.check(
+            &format!("64 one-pixel steps back at row {} return", thousands(row)),
+            Self::rows_moved(&start, &up).abs() < 0.1,
+            &up,
+        );
+    }
+
+    async fn pixel_steps_from_the_end(&mut self, cx: &mut AsyncApp) {
+        let end = self.scroll_to_row(999_999, cx).await;
+        let up = self.wheel(0., 1., 64, cx).await;
+        self.check(
+            "64 one-pixel steps up from row 999,999 move 2 rows",
+            (Self::rows_moved(&up, &end) - 2.).abs() < 0.1,
+            &up,
+        );
+        let down = self.wheel(0., -1., 80, cx).await;
+        self.check(
+            "One-pixel steps back down stop at the end",
+            down.offset_y == end.offset_y && down.rows.end == down.row_count,
+            &down,
+        );
+    }
+
+    async fn fractional_steps(&mut self, row: usize, cx: &mut AsyncApp) {
+        let start = self.scroll_to_row(row, cx).await;
+        let end = self.wheel(0., -0.25, 256, cx).await;
+        self.check(
+            &format!(
+                "256 quarter-pixel steps at row {} move 2 rows",
+                thousands(row)
+            ),
+            (Self::rows_moved(&start, &end) - 2.).abs() < 0.1,
+            &end,
+        );
+    }
+
+    /// A trackpad fling: deltas decaying to a fraction of a pixel.
+    async fn momentum(&mut self, row: usize, cx: &mut AsyncApp) {
+        let start = self.scroll_to_row(row, cx).await;
+        let deltas: Vec<f32> = (0..120).map(|i| -24. * 0.94f32.powi(i)).collect();
+        let total = -f64::from(deltas.iter().sum::<f32>());
+        let mut end = start.clone();
+        for dy in deltas {
+            end = self.wheel(0., dy, 1, cx).await;
+        }
+        let moved = start.offset_y - end.offset_y;
+        self.check(
+            &format!(
+                "A decaying fling at row {} moves {total:.0} px",
+                thousands(row)
+            ),
+            (moved - total).abs() <= 2.,
+            &end,
+        );
+    }
+
+    /// Keyboard scrolling moves the offset behind the accumulator's back;
+    /// wheel steps must continue from wherever it ends up.
+    async fn keyboard_then_wheel(&mut self, cx: &mut AsyncApp) {
+        let s = self.key("pageup", cx).await;
+        self.check(
+            "Page Up after wheel input shows the selection",
+            s.selection_visible(),
+            &s,
+        );
+        let end = self.wheel(0., -1., 64, cx).await;
+        self.check(
+            "Wheel steps after Page Up continue from there",
+            (Self::rows_moved(&s, &end) - 2.).abs() < 0.1,
+            &end,
+        );
+    }
+
+    /// After a fractional scroll deep in the table, a click selects the row
+    /// drawn under the pointer.
+    async fn hit_test(&mut self, row: usize, cx: &mut AsyncApp) {
+        self.scroll_to_row(row, cx).await;
+        let s = self.wheel(0., -0.25, 37, cx).await;
+        let scroll_top = -s.offset_y;
+        let target = s.rows.start + 5;
+        let top = f64::from(s.viewport.top().as_f32());
+        let y = top + target as f64 * ROW_HEIGHT - scroll_top + ROW_HEIGHT / 2.;
+        let x = s.viewport.left() + px(200.);
+        let s = self.click_at(point(x, px(y as f32)), cx).await;
+        self.check(
+            &format!(
+                "Click after a fractional scroll at row {} selects the row under it",
+                thousands(row)
+            ),
+            s.selected.map(|(r, _)| r) == Some(target) && s.selection_visible(),
+            &s,
+        );
     }
 
     /// Launched straight into the wide grid, the table first reports only the
@@ -409,29 +528,17 @@ impl Driver {
             &s,
         );
 
-        // Scroll offsets are f32 pixels. Below 2^24 px (row 524,288 at 32 px)
-        // every pixel is representable; above it only every second one.
-        let s = self.scroll_to_row(300_000, cx).await;
-        let start = s.rows.start;
-        let s = self.wheel(0., -1., 64, cx).await;
-        let moved = s.rows.start.abs_diff(start);
-        self.check(
-            "64 one-pixel steps near row 300,000 move 2 rows",
-            (1..=3).contains(&moved),
-            &s,
-        );
-        let s = self.scroll_to_row(600_000, cx).await;
-        let start = s.rows.start;
-        self.check("Scroll to row 600,000", s.rows.contains(&600_000), &s);
-        let s = self.wheel(0., -1., 64, cx).await;
-        // 64 × 1 px = 2 rows of 32 px.
-        let moved = s.rows.start.abs_diff(start);
-        self.known(
-            "64 one-pixel steps near row 600,000 move 2 rows",
-            (1..=3).contains(&moved),
-            "f32 scroll offsets above 2^24 px drop sub-2 px wheel deltas (issue #6)",
-            &s,
-        );
+        // Scroll offsets are f32 pixels: past 2^24 px (row 524,288 at 32 px)
+        // only every second pixel is representable. `grid::scroll` keeps the
+        // exact position, so small and fractional steps add up everywhere.
+        for row in [300_000, 524_288, 600_000, 999_970] {
+            self.pixel_steps(row, cx).await;
+        }
+        self.pixel_steps_from_the_end(cx).await;
+        self.fractional_steps(600_000, cx).await;
+        self.momentum(800_000, cx).await;
+        self.keyboard_then_wheel(cx).await;
+        self.hit_test(600_000, cx).await;
 
         // Switching workloads keeps focus in the grid.
         let s = self.click(WIDE, cx).await;
@@ -497,14 +604,12 @@ pub fn run(pane: WeakEntity<GridPane>, window: AnyWindowHandle, cx: &mut App) {
             window,
             failures: 0,
             checks: 0,
-            known: 0,
         };
         driver.run(cx).await;
         eprintln!(
-            "check: {} of {} passed, {} known issue(s)",
+            "check: {} of {} passed",
             driver.checks - driver.failures,
-            driver.checks,
-            driver.known
+            driver.checks
         );
         let code = i32::from(driver.failures > 0);
         cx.update(|cx| {

@@ -10,6 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_fle
 use gpui_kit::*;
 use unicode_segmentation::GraphemeCursor;
 
+use super::scroll::Accumulator;
 use super::{Cell, GridConfig, GridSource, Synthetic, Workload};
 
 mod check;
@@ -186,6 +187,8 @@ pub struct GridPane {
     toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// Set until the table has drawn its first frame (see `new`).
     restore_columns: bool,
+    /// The exact vertical scroll position (see `grid::scroll`).
+    scroll: Rc<RefCell<Accumulator>>,
     _events: Subscription,
 }
 
@@ -235,6 +238,7 @@ impl GridPane {
             config,
             toolbar: Default::default(),
             restore_columns,
+            scroll: Default::default(),
             _events,
         }
     }
@@ -366,9 +370,13 @@ impl Render for GridPane {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
+                    // Before the table: capture-phase listeners run in paint
+                    // order, and the table's scroll mask stops propagation.
+                    .child(scroll_observer(self.table.clone(), self.scroll.clone()))
                     .child(DataTable::new(&self.table).stripe(true)),
             )
             .child(
@@ -395,6 +403,73 @@ fn columns_filling(source: &dyn GridSource, width: f32) -> usize {
         }
     }
     count
+}
+
+type Table = Entity<TableState<GridDelegate>>;
+
+/// The table's vertical and horizontal scroll offsets.
+fn scroll_offsets(table: &Table, cx: &App) -> (f32, f32) {
+    let table = table.read(cx);
+    let y = table
+        .vertical_scroll_handle
+        .0
+        .borrow()
+        .base_handle
+        .offset()
+        .y;
+    let x = table.horizontal_scroll_handle.offset().x;
+    (y.as_f32(), x.as_f32())
+}
+
+/// An invisible layer over the table that sees each wheel event before GPUI
+/// applies it and, on the next frame, corrects the stored offset to the exact
+/// position (see `grid::scroll`). Its hitbox does not block the table, and it
+/// ignores wheel input while something covers the grid.
+fn scroll_observer(table: Table, acc: Rc<RefCell<Accumulator>>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(window.line_height());
+                let (y, x) = scroll_offsets(&table, cx);
+                if acc.borrow_mut().observe(
+                    y,
+                    x,
+                    delta,
+                    event.delta.precise().then_some(event.touch_phase),
+                ) {
+                    let (table, acc) = (table.clone(), acc.clone());
+                    window.on_next_frame(move |_, cx| reconcile_scroll(&table, &acc, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Runs before the frame after wheel input, once GPUI has applied it.
+fn reconcile_scroll(table: &Table, acc: &RefCell<Accumulator>, cx: &mut App) {
+    let (y, x) = scroll_offsets(table, cx);
+    let handle = table
+        .read(cx)
+        .vertical_scroll_handle
+        .0
+        .borrow()
+        .base_handle
+        .clone();
+    let max = handle.max_offset().y.as_f32();
+    if let Some(exact) = acc.borrow_mut().reconcile(y, x, max) {
+        let mut offset = handle.offset();
+        offset.y = px(exact);
+        handle.set_offset(offset);
+        table.update(cx, |_, cx| cx.notify());
+    }
 }
 
 /// Narrower than any glyph a cell draws, so a cell never needs more

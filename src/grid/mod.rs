@@ -1,5 +1,6 @@
 //! Table grid: a small data interface and the view that renders it.
 
+mod scroll;
 mod synthetic;
 mod view;
 
