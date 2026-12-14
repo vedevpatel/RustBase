@@ -344,6 +344,27 @@ const LOREM: &[&str] = &[
 mod tests {
     use super::{Cell, GridSource, Synthetic, Workload, format_timestamp};
 
+    /// Cost of producing one viewport of cells, to separate data generation
+    /// from rendering in frame profiles. Run with
+    /// `cargo test --release -- --ignored --nocapture viewport_cost`.
+    #[test]
+    #[ignore]
+    fn viewport_cost() {
+        let source = Synthetic::new(Workload::Wide, 42);
+        let start = std::time::Instant::now();
+        let frames = 2_000;
+        let mut bytes = 0;
+        for frame in 0..frames {
+            for row in frame..frame + 22 {
+                for col in 0..8 {
+                    bytes += source.cell(row * 997, col).text().len();
+                }
+            }
+        }
+        let per_cell = start.elapsed() / (frames * 22 * 8) as u32;
+        println!("viewport_cost: {per_cell:?} per cell, {bytes} bytes");
+    }
+
     #[test]
     fn same_seed_same_cells() {
         let a = Synthetic::new(Workload::Narrow, 7);

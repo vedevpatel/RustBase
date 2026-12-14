@@ -21,8 +21,10 @@ pub enum Script {
     Idle(u64),
     /// Scroll down and right with 120 wheel events per given second, three
     /// down for each one right (paced at 120 Hz; slower machines take longer
-    /// but end on the same row and column).
-    Diagonal(u64),
+    /// but end on the same row and column), then stay idle for the second
+    /// number of seconds (`diagonal:S:I`, default 0) to see what memory the
+    /// scroll leaves behind.
+    Diagonal(u64, u64),
     /// Drive keys, wheel and clicks at the ends of the grid, check the
     /// results and exit nonzero on failure (see `grid::run_check`).
     Check,
@@ -30,15 +32,20 @@ pub enum Script {
 
 impl Script {
     pub fn parse(s: &str) -> Option<Self> {
-        let (name, secs) = match s.split_once(':') {
-            Some((name, secs)) => (name, Some(secs.parse().ok()?)),
-            None => (s, None),
-        };
-        match name {
-            "launch" if secs.is_none() => Some(Script::Launch),
-            "check" if secs.is_none() => Some(Script::Check),
-            "idle" => Some(Script::Idle(secs.unwrap_or(60))),
-            "diagonal" => Some(Script::Diagonal(secs.unwrap_or(60))),
+        let mut parts = s.split(':');
+        let name = parts.next()?;
+        let mut numbers = Vec::new();
+        for part in parts {
+            numbers.push(part.parse::<u64>().ok()?);
+        }
+        match (name, numbers.as_slice()) {
+            ("launch", []) => Some(Script::Launch),
+            ("check", []) => Some(Script::Check),
+            ("idle", []) => Some(Script::Idle(60)),
+            ("idle", [secs]) => Some(Script::Idle(*secs)),
+            ("diagonal", []) => Some(Script::Diagonal(60, 0)),
+            ("diagonal", [secs]) => Some(Script::Diagonal(*secs, 0)),
+            ("diagonal", [secs, idle]) => Some(Script::Diagonal(*secs, *idle)),
             _ => None,
         }
     }
@@ -131,7 +138,7 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         }
         // Needs the grid, so `main` starts it.
         Script::Check => {}
-        Script::Diagonal(secs) => {
+        Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on
                 // the same row and traces can be compared row for row.
@@ -174,7 +181,7 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
                 // Let the last scroll draw, so the trace records where it ended.
                 let _ = cx.update_window(handle, |_, window, _| window.refresh());
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(250) + Duration::from_secs(idle))
                     .await;
                 cx.update(|cx| cx.quit());
             })
@@ -706,7 +713,13 @@ mod tests {
         assert_eq!(Script::parse("launch"), Some(Script::Launch));
         assert_eq!(Script::parse("idle"), Some(Script::Idle(60)));
         assert_eq!(Script::parse("idle:5"), Some(Script::Idle(5)));
-        assert_eq!(Script::parse("diagonal:60"), Some(Script::Diagonal(60)));
+        assert_eq!(Script::parse("diagonal:60"), Some(Script::Diagonal(60, 0)));
+        assert_eq!(
+            Script::parse("diagonal:5:10"),
+            Some(Script::Diagonal(5, 10))
+        );
+        assert_eq!(Script::parse("diagonal:5:10:1"), None);
+        assert_eq!(Script::parse("check:1"), None);
         assert_eq!(Script::parse("check"), Some(Script::Check));
         assert_eq!(Script::parse("launch:3"), None);
         assert_eq!(Script::parse("diagonal:x"), None);

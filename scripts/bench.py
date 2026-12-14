@@ -11,7 +11,8 @@ launch  Fresh processes with `--script launch`; launch to first frame p50/p95.
 idle    Waits `--warm` seconds after launch, then measures average CPU over
         `--secs` seconds and the physical footprint with macOS `footprint`,
         split into GPU (IOSurface, IOAccelerator), malloc and other.
-scroll  `--script diagonal:S`; CPU while scrolling and footprint at the end.
+scroll  `--script diagonal:S:I`; CPU and footprint while scrolling, and the
+        footprint 8 s after the scroll ends.
         Works on untraced builds, so it compares builds without the profiler.
 matrix  launch, idle and scroll for narrow, wide and wide at the last row, for
         each binary, as one table. `--quick` uses fewer samples.
@@ -119,9 +120,17 @@ def stop(proc):
 def launch(binary, n, args):
     times, cells = [], []
     for _ in range(n):
-        out = subprocess.run(
-            [binary, "--script", "launch", *args], capture_output=True, text=True, timeout=60
-        ).stderr
+        try:
+            out = subprocess.run(
+                [binary, "--script", "launch", *args], capture_output=True, text=True, timeout=30
+            ).stderr
+        except subprocess.TimeoutExpired:
+            # GPUI draws nothing while the display sleeps or the window is
+            # covered; retry once rather than lose the run.
+            print("  launch timed out; is the display asleep? retrying", file=sys.stderr)
+            out = subprocess.run(
+                [binary, "--script", "launch", *args], capture_output=True, text=True, timeout=30
+            ).stderr
         m = re.search(r"launch: first frame in ([\d.]+)(ms|s|µs)", out)
         if not m:
             raise RuntimeError(f"no launch line from {binary}:\n{out}")
@@ -157,22 +166,32 @@ def idle(binary, n, warm, secs, args):
     return summarize(runs)
 
 
+SETTLE = 8
+
+
 def scroll(binary, n, secs, args):
-    runs = []
+    """CPU and footprint while scrolling, then footprint once idle again."""
+    runs, settled = [], []
     for _ in range(n):
-        proc = spawn(binary, f"diagonal:{secs}", args)
+        proc = spawn(binary, f"diagonal:{secs}:{SETTLE + 30}", args)
         try:
             time.sleep(1.5)
             c0, t0 = cpu_seconds(proc.pid), time.monotonic()
             time.sleep(secs - 2)
             c1, t1 = cpu_seconds(proc.pid), time.monotonic()
             fp = footprint(proc.pid)
+            # The script sends a fixed event count, so wait for its report.
+            line = ""
+            while "diagonal: sent" not in line and proc.poll() is None:
+                line = proc.stderr.readline()
+            time.sleep(SETTLE)
+            settled.append(footprint(proc.pid)["total"] / MB)
         finally:
-            proc.wait(30)
             stop(proc)
-        m = re.search(r"sent (\d+) scroll events", proc.stderr.read() if proc.stderr else "")
-        runs.append({"cpu_pct": 100 * (c1 - c0) / (t1 - t0), **fp, "events": int(m.group(1)) if m else None})
-    return summarize(runs)
+        runs.append({"cpu_pct": 100 * (c1 - c0) / (t1 - t0), **fp})
+    out = summarize(runs)
+    out["settled_mb"] = statistics.median(settled)
+    return out
 
 
 def summarize(runs):
@@ -213,9 +232,30 @@ SCENARIOS = [
 ]
 
 
+HEADER = (
+    "| Build | Scenario | Launch p50 / p95 (first cells) | Idle footprint (GPU · malloc · other) "
+    "| Peak | Idle CPU | Scroll CPU | Scroll footprint | 8 s after scroll |\n"
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+)
+
+
+def row(b, name, l, i, s):
+    return (
+        f"| {b} | {name} | {l['p50_ms']:.0f} / {l['p95_ms']:.0f} ms{cells(l)} | "
+        f"{i['footprint_mb']:.1f} MB ({i['gpu_mb']:.1f} · {i['malloc_mb']:.1f} · {i['other_mb']:.1f}) | "
+        f"{i['peak_mb']:.1f} MB | {i['cpu_pct']:.2f}% | "
+        + (
+            f"{s['cpu_pct']:.1f}% | {s['footprint_mb']:.1f} MB | {s['settled_mb']:.1f} MB |"
+            if s
+            else "– | – | – |"
+        )
+    )
+
+
 def matrix(binaries, quick):
     n_launch, n_idle, n_scroll = (10, 3, 2) if quick else (30, 5, 3)
-    rows = []
+    # Rows print as they finish, so an interrupted run keeps what it measured.
+    print(HEADER, flush=True)
     for binary in binaries:
         for name, args in SCENARIOS:
             try:
@@ -226,17 +266,7 @@ def matrix(binaries, quick):
                 continue
             i = idle(binary, n_idle, 8, 20, args)
             s = scroll(binary, n_scroll, 10, args) if name != "empty shell" else None
-            rows.append((os.path.basename(binary), name, l, i, s))
-            print(f"  done {os.path.basename(binary)} · {name}", file=sys.stderr)
-    print("| Build | Scenario | Launch p50 / p95 (first cells) | Idle footprint (GPU · malloc · other) | Peak | Idle CPU | Scroll CPU | Scroll footprint |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
-    for b, name, l, i, s in rows:
-        print(
-            f"| {b} | {name} | {l['p50_ms']:.0f} / {l['p95_ms']:.0f} ms{cells(l)} | "
-            f"{i['footprint_mb']:.1f} MB ({i['gpu_mb']:.1f} · {i['malloc_mb']:.1f} · {i['other_mb']:.1f}) | "
-            f"{i['peak_mb']:.1f} MB | {i['cpu_pct']:.2f}% | "
-            + (f"{s['cpu_pct']:.1f}% | {s['footprint_mb']:.1f} MB |" if s else "– | – |")
-        )
+            print(row(os.path.basename(binary), name, l, i, s), flush=True)
     print(f"\nSamples: launch {n_launch}, idle {n_idle} × 20 s after 8 s warm-up, scroll {n_scroll} × 10 s. Medians.")
 
 
