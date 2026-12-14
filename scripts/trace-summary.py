@@ -12,18 +12,28 @@ import sys
 from collections import Counter
 
 # A visible-row change is explained by input since the previous frame was
-# drawn, or failing that by input this recently (same rule as trace-compare.py).
+# drawn; only a trace with no draws falls back to input this recently (same
+# rule as trace-compare.py).
 INPUT_WINDOW_US = 250_000
 
 
 def explained(ts, inputs, draws):
+    """Whether input explains a visible-row change recorded at `ts`.
+
+    `inputs` are input timestamps and `draws` (start, end) spans, both sorted.
+    With frames recorded, only input since the previous frame counts: input
+    from earlier frames was already drawn. Only a trace with no draws at all
+    falls back to the time window.
+    """
+    if not draws:
+        return any(ts - INPUT_WINDOW_US <= t <= ts for t in inputs)
+    # The frame that recorded the change, if any; the previous frame ended
+    # before it started (or, outside any frame, before `ts`).
     current = next((d for d in reversed(draws) if d[0] <= ts <= d[1]), None)
-    if current is not None:
-        prior_ends = [end for start, end in draws if end <= current[0]]
-        since = prior_ends[-1] if prior_ends else float("-inf")
-        if any(since < t <= ts for t in inputs):
-            return True
-    return any(ts - INPUT_WINDOW_US <= t <= ts for t in inputs)
+    boundary = current[0] if current is not None else ts
+    prior_ends = [end for _, end in draws if end <= boundary]
+    since = prior_ends[-1] if prior_ends else float("-inf")
+    return any(since < t <= ts for t in inputs)
 
 
 def pct(values, p):
