@@ -79,6 +79,7 @@ jobs:
           python3 scripts/trace-summary.py diagonal-wide.json
           python3 scripts/trace-compare.py diagonal-wide.json diagonal-wide-2.json
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: trace-diagonal-wide
-          path: diagonal-wide.json
+          path: diagonal-wide*.json
