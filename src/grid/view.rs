@@ -117,6 +117,22 @@ impl TableDelegate for GridDelegate {
         Some(self.cell(row_ix, col_ix, &self.labelled).text().into())
     }
 
+    /// The default joins every column's label, so with assistive technology
+    /// connected each visible row of the wide grid built 500 labels a frame.
+    /// Name the row by the columns on screen instead, as a sighted reader
+    /// sees it; the focused cell is still announced on its own.
+    fn row_label(&self, row_ix: usize, _: &App) -> Option<SharedString> {
+        let mut label = format!("Row {}", thousands(row_ix + 1));
+        for col in self.visible_cols.clone() {
+            let text = self.cell(row_ix, col, &self.labelled).text();
+            if !text.is_empty() {
+                label.push_str(", ");
+                label.push_str(&text);
+            }
+        }
+        Some(label.into())
+    }
+
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
         match self.cell(row_ix, col_ix, &self.labelled) {
             Cell::Null => String::new(),
