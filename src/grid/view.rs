@@ -31,17 +31,22 @@ pub struct GridDelegate {
     labelled: std::cell::Cell<u64>,
     visible_rows: Range<usize>,
     visible_cols: Range<usize>,
+    /// Columns reported to the table. Fewer than the source has only until
+    /// the table's first frame is drawn; see `GridPane::new`.
+    columns_shown: usize,
     pane: WeakEntity<GridPane>,
 }
 
 impl GridDelegate {
     fn new(source: Box<dyn GridSource>, pane: WeakEntity<GridPane>) -> Self {
+        let columns_shown = source.column_count();
         Self {
             source,
             drawn: Default::default(),
             labelled: Default::default(),
             visible_rows: 0..0,
             visible_cols: 0..0,
+            columns_shown,
             pane,
         }
     }
@@ -62,7 +67,7 @@ impl GridDelegate {
 
 impl TableDelegate for GridDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        self.source.column_count()
+        self.columns_shown
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -149,12 +154,14 @@ pub struct GridPane {
     /// Toolbar button bounds from the last frame, so `--script check` can
     /// click them like a pointer would.
     toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// Set until the table has drawn its first frame (see `new`).
+    restore_columns: bool,
     _events: Subscription,
 }
 
 impl GridPane {
     pub fn new(config: GridConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let delegate = GridDelegate::new(
+        let mut delegate = GridDelegate::new(
             Box::new(Synthetic::with_rows(
                 config.workload,
                 config.rows,
@@ -162,6 +169,15 @@ impl GridPane {
             )),
             cx.entity().downgrade(),
         );
+        // The stock table (gpui-component 0.13 and 1.0) treats every column
+        // as visible until its first prepaint records its width, so its first
+        // frame built all 500 header cells of the wide grid, and GPUI keeps
+        // the buffer capacity that frame needed (about 14 MB). Until then,
+        // report only the columns the window can show; `render` restores the
+        // rest on the next frame. Remove once the table bounds that case.
+        delegate.columns_shown =
+            columns_filling(&*delegate.source, window.viewport_size().width.as_f32());
+        let restore_columns = delegate.columns_shown < delegate.source.column_count();
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .cell_selectable(true)
@@ -182,8 +198,25 @@ impl GridPane {
             table,
             config,
             toolbar: Default::default(),
+            restore_columns,
             _events,
         }
+    }
+
+    /// Reports every column once the table has drawn a frame and knows its
+    /// width (see `new`).
+    fn restore_columns_after_first_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.restore_columns) {
+            return;
+        }
+        cx.on_next_frame(window, |this, _, cx| {
+            this.table.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.columns_shown = delegate.source.column_count();
+                table.refresh(cx);
+                cx.notify();
+            });
+        });
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -252,7 +285,8 @@ impl GridPane {
 }
 
 impl Render for GridPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_columns_after_first_frame(window, cx);
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let workload_button = |workload: Workload, id: &'static str| {
@@ -314,6 +348,19 @@ impl Render for GridPane {
     }
 }
 
+/// How many leading columns it takes to fill `width` pixels, plus one.
+fn columns_filling(source: &dyn GridSource, width: f32) -> usize {
+    let count = source.column_count();
+    let mut filled = 0.;
+    for col in 0..count {
+        filled += source.column_width(col);
+        if filled >= width {
+            return (col + 2).min(count);
+        }
+    }
+    count
+}
+
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -336,7 +383,21 @@ fn format_bytes(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, thousands};
+    use super::{columns_filling, format_bytes, thousands};
+    use crate::grid::{GridSource, Synthetic, Workload};
+
+    #[test]
+    fn first_frame_columns_cover_the_window() {
+        let wide = Synthetic::with_rows(Workload::Wide, 10, 1);
+        let shown = columns_filling(&wide, 1280.);
+        let width: f32 = (0..shown - 1).map(|c| wide.column_width(c)).sum();
+        assert!(width >= 1280., "{shown} columns span only {width} px");
+        assert!(shown < 20, "{shown} columns for a 1280 px window");
+        // Never more than the source has, and at least one.
+        let narrow = Synthetic::with_rows(Workload::Narrow, 10, 1);
+        assert_eq!(columns_filling(&narrow, 100_000.), 12);
+        assert!(columns_filling(&narrow, 0.) >= 1);
+    }
 
     #[test]
     fn formats_counts() {
