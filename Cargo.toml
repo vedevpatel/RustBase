@@ -5,3 +5,12 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = "=0.13.0"
+# The GPUI build gpui-kit already uses, listed only to turn on its profiler.
+# `gpui-kit/profiler` cannot be requested: gpui-kit 0.13.0 asks gpui-fast for
+# a feature it lacks, and Cargo then fails to resolve.
+gpui-pre = { version = "=0.3.16", optional = true, features = ["profiler"] }
+
+[features]
+# Records GPUI's frame journal for `--trace`. Off by default so benchmarks
+# also run without instrumentation.
+trace = ["dep:gpui-pre"]

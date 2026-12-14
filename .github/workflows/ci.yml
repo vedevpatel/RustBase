@@ -34,6 +34,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features trace -- -D warnings
 
   test:
     runs-on: macos-latest
@@ -43,6 +44,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      - run: cargo test --locked --features trace
 
   release:
     runs-on: macos-latest
@@ -52,3 +54,4 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+      - run: cargo build --release --locked --features trace

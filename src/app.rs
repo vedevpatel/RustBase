@@ -8,6 +8,8 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::grid::{GridConfig, GridPane};
+
 const CONTEXT: &str = "RustBase";
 
 gpui_kit::actions!(
@@ -189,16 +191,19 @@ impl Shell {
 pub struct RustBase {
     focus: FocusHandle,
     shell: Shell,
+    grid: Entity<GridPane>,
 }
 
 impl RustBase {
-    pub fn view(window: &mut Window, cx: &mut App) -> Entity<Self> {
+    pub fn view(config: GridConfig, window: &mut Window, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
+            let grid = cx.new(|cx| GridPane::new(config, window, cx));
+            // Start in the grid so arrow keys work immediately.
+            window.focus(&grid.read(cx).focus_handle(cx), cx);
             Self {
-                focus,
+                focus: cx.focus_handle(),
                 shell: Shell::default(),
+                grid,
             }
         })
     }
@@ -272,6 +277,15 @@ impl RustBase {
 
     fn render_work_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        if self.shell.active_section() == Some(Section::Tables) {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(self.grid.clone())
+                .into_any_element();
+        }
         let project = &PROJECTS[self.shell.project];
         let body = match self.shell.active_section() {
             Some(section) => v_flex()
@@ -303,11 +317,16 @@ impl RustBase {
             .justify_center()
             .bg(theme.background)
             .child(body)
+            .into_any_element()
     }
 }
 
 impl Render for RustBase {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Closing the focused tab drops focus; take it back so shortcuts keep working.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let theme = cx.theme().clone();
 
         h_flex()
@@ -334,6 +353,9 @@ impl Render for RustBase {
             .child(
                 v_flex()
                     .flex_1()
+                    // Without this the column grows to the grid's full content
+                    // width and the table lays out every column.
+                    .min_w_0()
                     .h_full()
                     .border_l_1()
                     .border_color(theme.border)

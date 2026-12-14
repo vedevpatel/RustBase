@@ -1,0 +1,323 @@
+use std::ops::Range;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::*;
+
+use super::{Cell, GridConfig, GridSource, Synthetic, Workload};
+
+/// Feeds the stock table from a [`GridSource`], one visible cell at a time.
+pub struct GridDelegate {
+    source: Box<dyn GridSource>,
+    /// Cells requested from the source since this delegate was created,
+    /// split by caller: drawing, and labels for assistive technology.
+    drawn: std::cell::Cell<u64>,
+    labelled: std::cell::Cell<u64>,
+    visible_rows: Range<usize>,
+    visible_cols: Range<usize>,
+    pane: WeakEntity<GridPane>,
+}
+
+impl GridDelegate {
+    fn new(source: Box<dyn GridSource>, pane: WeakEntity<GridPane>) -> Self {
+        Self {
+            source,
+            drawn: Default::default(),
+            labelled: Default::default(),
+            visible_rows: 0..0,
+            visible_cols: 0..0,
+            pane,
+        }
+    }
+
+    fn cell(&self, row: usize, col: usize, counter: &std::cell::Cell<u64>) -> Cell {
+        counter.set(counter.get() + 1);
+        self.source.cell(row, col)
+    }
+
+    /// Redraws the status bar after the table settles.
+    fn notify_pane(&self, cx: &mut App) {
+        let pane = self.pane.clone();
+        cx.defer(move |cx| {
+            let _ = pane.update(cx, |_, cx| cx.notify());
+        });
+    }
+}
+
+impl TableDelegate for GridDelegate {
+    fn columns_count(&self, _: &App) -> usize {
+        self.source.column_count()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.source.row_count()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let column = Column::new(
+            SharedString::from(format!("c{col_ix}")),
+            self.source.column_name(col_ix).to_string(),
+        )
+        .width(px(self.source.column_width(col_ix)));
+        if self.source.numeric(col_ix) {
+            column.text_right()
+        } else {
+            column
+        }
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        match self.cell(row_ix, col_ix, &self.drawn) {
+            Cell::Null => div().italic().text_color(muted).child("NULL"),
+            Cell::Text(s) if s.is_empty() => div().italic().text_color(muted).child("EMPTY"),
+            Cell::Json { preview, bytes } => h_flex()
+                .gap_2()
+                .overflow_hidden()
+                .child(div().flex_1().min_w_0().truncate().child(preview))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .child(format_bytes(bytes)),
+                ),
+            cell => div().truncate().child(cell.text()),
+        }
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        Some(self.cell(row_ix, col_ix, &self.labelled).text().into())
+    }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
+        match self.cell(row_ix, col_ix, &self.labelled) {
+            Cell::Null => String::new(),
+            cell => cell.text(),
+        }
+    }
+
+    fn visible_rows_changed(
+        &mut self,
+        visible_range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        crate::metrics::counter("first visible row", visible_range.start as f64);
+        self.visible_rows = visible_range;
+        self.notify_pane(cx);
+    }
+
+    fn visible_columns_changed(
+        &mut self,
+        visible_range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.visible_cols = visible_range;
+        self.notify_pane(cx);
+    }
+}
+
+/// The table view: workload switcher, grid and status bar.
+pub struct GridPane {
+    table: Entity<TableState<GridDelegate>>,
+    config: GridConfig,
+    _events: Subscription,
+}
+
+impl GridPane {
+    pub fn new(config: GridConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let delegate = GridDelegate::new(
+            Box::new(Synthetic::with_rows(
+                config.workload,
+                config.rows,
+                config.seed,
+            )),
+            cx.entity().downgrade(),
+        );
+        let table = cx.new(|cx| {
+            TableState::new(delegate, window, cx)
+                .cell_selectable(true)
+                .loop_selection(false)
+                .sortable(false)
+                .col_movable(false)
+        });
+        let _events = cx.subscribe(&table, |_, _, _: &TableEvent, cx| cx.notify());
+        if let Some(row) = config.start_row {
+            table.update(cx, |table, cx| {
+                let row = row.min(table.delegate().source.row_count().saturating_sub(1));
+                table.set_selected_cell(row, 0, cx);
+                table.scroll_to_row(row, cx);
+            });
+        }
+        Self {
+            table,
+            config,
+            _events,
+        }
+    }
+
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.table.focus_handle(cx)
+    }
+
+    /// Swaps the data and returns focus to the grid, so arrow keys work
+    /// straight after clicking a workload button.
+    fn set_workload(&mut self, workload: Workload, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle(cx), cx);
+        if workload == self.config.workload {
+            return;
+        }
+        self.config.workload = workload;
+        crate::metrics::mark(workload.label());
+        let source = Box::new(Synthetic::with_rows(
+            workload,
+            self.config.rows,
+            self.config.seed,
+        ));
+        self.table.update(cx, |table, cx| {
+            let pane = table.delegate().pane.clone();
+            *table.delegate_mut() = GridDelegate::new(source, pane);
+            table.clear_selection(cx);
+            table.refresh(cx);
+            table.scroll_to_row(0, cx);
+            table.scroll_to_col(0, cx);
+        });
+        cx.notify();
+    }
+
+    fn go_to_last_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let last = table.delegate().source.row_count().saturating_sub(1);
+            let col = table.selected_cell().map_or(0, |(_, col)| col);
+            table.set_selected_cell(last, col, cx);
+            table.scroll_to_row(last, cx);
+        });
+        window.focus(&self.focus_handle(cx), cx);
+    }
+
+    fn status(&self, cx: &App) -> String {
+        let table = self.table.read(cx);
+        let delegate = table.delegate();
+        let source = &delegate.source;
+        let selected = match table.selected_cell() {
+            Some((row, col)) => format!("Row {} · {}", thousands(row + 1), source.column_name(col)),
+            None => "No selection".into(),
+        };
+        let rows = &delegate.visible_rows;
+        let cols = &delegate.visible_cols;
+        format!(
+            "{selected} · {} rows × {} columns · visible rows {}–{}, columns {}–{} · cells drawn {}, labelled {}",
+            thousands(source.row_count()),
+            source.column_count(),
+            thousands(rows.start + 1),
+            thousands(rows.end),
+            cols.start + 1,
+            cols.end,
+            thousands(delegate.drawn.get() as usize),
+            thousands(delegate.labelled.get() as usize),
+        )
+    }
+}
+
+impl Render for GridPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let workload_button = |workload: Workload, id: &'static str| {
+            Button::new(id)
+                .small()
+                .label(workload.label())
+                .selected(self.config.workload == workload)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_workload(workload, window, cx)),
+                )
+        };
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(workload_button(Workload::Narrow, "narrow"))
+                    .child(workload_button(Workload::Wide, "wide"))
+                    .child(
+                        Button::new("last-row")
+                            .small()
+                            .ghost()
+                            .label("Last row")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.go_to_last_row(window, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("Synthetic data · seed {}", self.config.seed)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(DataTable::new(&self.table).stripe(true)),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(self.status(cx)),
+            )
+    }
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_bytes, thousands};
+
+    #[test]
+    fn formats_counts() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(8_400), "8.2 KB");
+    }
+}
