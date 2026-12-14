@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
+use unicode_segmentation::GraphemeCursor;
 
 use super::{Cell, GridConfig, GridSource, Synthetic, Workload};
 
@@ -406,16 +407,50 @@ const MIN_CHAR_WIDTH: f32 = 2.;
 /// otherwise be shaped in full for every row that scrolls into view. If the
 /// cut text still overflows, GPUI truncates it as before, so what is drawn
 /// does not change. Copy and screen readers use the full value.
+///
+/// The cut never splits a grapheme cluster (an emoji sequence, a flag, a
+/// letter and its combining marks): it moves back to the start of the
+/// cluster it falls in. Work stays proportional to `width`, not to the text.
 fn display_text(text: String, width: f32) -> String {
     let max_chars = (width / MIN_CHAR_WIDTH).ceil().max(1.) as usize + 1;
-    match text.char_indices().nth(max_chars) {
-        Some((cut, _)) => {
-            let mut text = text;
-            text.truncate(cut);
-            text.push('…');
-            text
+    // Bounded scan: at most `max_chars` characters, however long the text.
+    let Some((cut, _)) = text.char_indices().nth(max_chars) else {
+        return text;
+    };
+    let cut = cluster_start(&text, cut);
+    let mut text = text;
+    text.truncate(cut);
+    text.push('…');
+    text
+}
+
+/// A first grapheme cluster longer than this is degenerate input (thousands
+/// of stacked combining marks) and is cut inside rather than kept whole.
+const MAX_CLUSTER_BYTES: usize = 256;
+
+/// Where to cut `text` near byte offset `at` (a char boundary) without
+/// splitting a grapheme cluster: the start of the cluster containing `at`.
+/// If that is the first cluster, so moving back would leave nothing, keep it
+/// whole when it ends within `MAX_CLUSTER_BYTES`, and otherwise cut at `at`.
+/// Reads no further back than `at` and no further ahead than that limit.
+fn cluster_start(text: &str, at: usize) -> usize {
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    // The whole prefix is one chunk, so the cursor never asks for more context.
+    if cursor.is_boundary(text, 0).unwrap_or(true) {
+        return at;
+    }
+    match cursor.prev_boundary(text, 0) {
+        Ok(Some(start)) if start > 0 => start,
+        _ => {
+            // Give the cursor a bounded window: if the cluster does not end
+            // inside it, it asks for the next chunk and we cut at `at`.
+            let window = &text[..text.floor_char_boundary(at + MAX_CLUSTER_BYTES)];
+            let mut cursor = GraphemeCursor::new(at, text.len(), true);
+            match cursor.next_boundary(window, 0) {
+                Ok(Some(end)) => end,
+                _ => at,
+            }
         }
-        None => text,
     }
 }
 
@@ -443,6 +478,7 @@ fn format_bytes(bytes: usize) -> String {
 mod tests {
     use super::{columns_filling, display_text, format_bytes, thousands};
     use crate::grid::{GridSource, Synthetic, Workload};
+    use unicode_segmentation::UnicodeSegmentation as _;
 
     #[test]
     fn first_frame_columns_cover_the_window() {
@@ -472,6 +508,62 @@ mod tests {
         // Exactly at the limit stays whole.
         let edge = "y".repeat(51);
         assert_eq!(display_text(edge.clone(), 100.), edge);
+    }
+
+    /// Every cut lands on a grapheme cluster boundary, for every width.
+    #[test]
+    fn display_text_never_splits_a_grapheme_cluster() {
+        let samples = [
+            // ZWJ family sequence: 7 chars, one cluster.
+            "👨‍👩‍👧‍👦".repeat(40),
+            // Regional-indicator flags: 2 chars each.
+            "🇯🇵🇺🇸🇧🇷".repeat(40),
+            // Skin-tone modifier and variation selector.
+            "👍🏽❤️".repeat(40),
+            // Combining acute accent and a stack of three marks.
+            "e\u{301}a\u{300}\u{316}\u{35c}".repeat(60),
+            // Hangul jamo forming one syllable, Devanagari conjuncts.
+            "\u{1100}\u{1161}\u{11a8}क्षि".repeat(60),
+            // Mixed with ASCII and Arabic with harakat.
+            "ab 👩🏽‍💻 مَرْحَبًا ".repeat(40),
+        ];
+        for text in &samples {
+            let boundaries: Vec<usize> = text
+                .grapheme_indices(true)
+                .map(|(ix, _)| ix)
+                .chain([text.len()])
+                .collect();
+            for width in 1..160 {
+                let shown = display_text(text.clone(), width as f32);
+                let kept = shown.strip_suffix('…').unwrap_or(&shown);
+                assert!(text.starts_with(kept));
+                assert!(
+                    boundaries.binary_search(&kept.len()).is_ok(),
+                    "width {width} split a cluster at byte {} of {text:?}",
+                    kept.len()
+                );
+            }
+        }
+    }
+
+    /// One pathological cluster longer than the budget is still cut, so a
+    /// huge value cannot make every row shape it in full.
+    #[test]
+    fn display_text_stays_bounded_on_one_huge_cluster() {
+        let zalgo = format!("a{}", "\u{301}".repeat(100_000));
+        let shown = display_text(zalgo, 100.);
+        assert!(
+            shown.chars().count() <= 53,
+            "{} chars",
+            shown.chars().count()
+        );
+        // A normal first cluster wider than a tiny budget is kept whole.
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(display_text(family.repeat(3), 1.), format!("{family}…"));
+        // A megabyte of emoji sequences is cut to the same budget.
+        let families = "👨‍👩‍👧‍👦".repeat(40_000);
+        let shown = display_text(families, 100.);
+        assert!(shown.chars().count() <= 53);
     }
 
     #[test]

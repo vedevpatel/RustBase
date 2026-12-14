@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = "=0.13.0"
+# Already built for GPUI; used directly to cut cell text on grapheme boundaries.
+unicode-segmentation = "1.14"
 # The GPUI build gpui-kit already uses, listed only to turn on its profiler.
 # `gpui-kit/profiler` cannot be requested: gpui-kit 0.13.0 asks gpui-fast for
 # a feature it lacks, and Cargo then fails to resolve.
