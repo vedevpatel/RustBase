@@ -1,0 +1,415 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::sidebar::{
+    Sidebar, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
+};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::*;
+
+const CONTEXT: &str = "RustBase";
+
+gpui_kit::actions!(
+    rustbase,
+    [
+        Quit,
+        ToggleSidebar,
+        NextTab,
+        PreviousTab,
+        CloseTab,
+        NextProject,
+    ]
+);
+
+/// Cmd on macOS, Ctrl elsewhere. `KeyBinding::new` does not resolve `secondary-`.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(primary!("q"), Quit, None),
+        KeyBinding::new(primary!("b"), ToggleSidebar, Some(CONTEXT)),
+        KeyBinding::new("ctrl-tab", NextTab, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(CONTEXT)),
+        KeyBinding::new(primary!("w"), CloseTab, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-p"), NextProject, Some(CONTEXT)),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Tables,
+    Sql,
+    Storage,
+    Auth,
+    Functions,
+    Logs,
+}
+
+impl Section {
+    const ALL: [Section; 6] = [
+        Section::Tables,
+        Section::Sql,
+        Section::Storage,
+        Section::Auth,
+        Section::Functions,
+        Section::Logs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::Tables => "Tables",
+            Section::Sql => "SQL Editor",
+            Section::Storage => "Storage",
+            Section::Auth => "Auth",
+            Section::Functions => "Functions",
+            Section::Logs => "Logs",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Section::Tables => IconName::Table,
+            Section::Sql => IconName::SquareTerminal,
+            Section::Storage => IconName::HardDrive,
+            Section::Auth => IconName::Users,
+            Section::Functions => IconName::Zap,
+            Section::Logs => IconName::ScrollText,
+        }
+    }
+
+    fn milestone(self) -> &'static str {
+        match self {
+            Section::Tables => "P0.2 synthetic grid, then P1.1 read-only Postgres",
+            Section::Sql => "P2.2",
+            Section::Storage | Section::Auth | Section::Functions => "P3",
+            Section::Logs => "P4",
+        }
+    }
+}
+
+struct Project {
+    name: &'static str,
+    host: &'static str,
+}
+
+/// Placeholders until connections land in P1.1.
+const PROJECTS: [Project; 2] = [
+    Project {
+        name: "Sample cloud project",
+        host: "supabase.co",
+    },
+    Project {
+        name: "Sample self-hosted",
+        host: "localhost:54321",
+    },
+];
+
+/// Window state with no GPUI dependency, so it can be unit tested.
+struct Shell {
+    project: usize,
+    tabs: Vec<Section>,
+    active_tab: usize,
+    sidebar_collapsed: bool,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self {
+            project: 0,
+            tabs: vec![Section::Tables],
+            active_tab: 0,
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+impl Shell {
+    fn active_section(&self) -> Option<Section> {
+        self.tabs.get(self.active_tab).copied()
+    }
+
+    /// Focuses the section's tab, opening one if needed.
+    fn open(&mut self, section: Section) {
+        self.active_tab = match self.tabs.iter().position(|s| *s == section) {
+            Some(ix) => ix,
+            None => {
+                self.tabs.push(section);
+                self.tabs.len() - 1
+            }
+        };
+    }
+
+    fn select_tab(&mut self, ix: usize) {
+        if ix < self.tabs.len() {
+            self.active_tab = ix;
+        }
+    }
+
+    fn select_project(&mut self, ix: usize) {
+        self.project = ix % PROJECTS.len();
+    }
+
+    fn next_project(&mut self) {
+        self.select_project(self.project + 1);
+    }
+
+    fn cycle_tab(&mut self, forward: bool) {
+        let len = self.tabs.len();
+        if len > 1 {
+            self.active_tab = if forward {
+                (self.active_tab + 1) % len
+            } else {
+                (self.active_tab + len - 1) % len
+            };
+        }
+    }
+
+    fn close_tab(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.tabs.remove(self.active_tab);
+        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+}
+
+pub struct RustBase {
+    focus: FocusHandle,
+    shell: Shell,
+}
+
+impl RustBase {
+    pub fn view(window: &mut Window, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Self {
+                focus,
+                shell: Shell::default(),
+            }
+        })
+    }
+
+    /// Applies a state change and redraws.
+    fn apply(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Shell)) {
+        change(&mut self.shell);
+        cx.notify();
+    }
+
+    fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = self.shell.project;
+        let view = cx.entity();
+        let project = &PROJECTS[current];
+
+        Button::new("project-switcher")
+            .ghost()
+            .w_full()
+            .icon(IconName::Database)
+            .label(project.name)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (ix, project) in PROJECTS.iter().enumerate() {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(project.name)
+                            .checked(ix == current)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.apply(cx, |s| s.select_project(ix))
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let active = self.shell.active_section();
+        let switcher = self.render_project_switcher(cx);
+        let items: Vec<_> = Section::ALL
+            .into_iter()
+            .map(|section| {
+                SidebarMenuItem::new(section.label())
+                    .icon(section.icon())
+                    .active(active == Some(section))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.open(section))),
+                    )
+            })
+            .collect();
+
+        Sidebar::new("sidebar")
+            .collapsed(self.shell.sidebar_collapsed)
+            .header(SidebarHeader::new().child(switcher))
+            .child(SidebarGroup::new("Project").child(SidebarMenu::new().children(items)))
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        TabBar::new("tabs")
+            .small()
+            .selected_index(self.shell.active_tab)
+            .children(
+                self.shell
+                    .tabs
+                    .iter()
+                    .map(|section| Tab::new().label(section.label())),
+            )
+            .on_click(cx.listener(|this, ix: &usize, _, cx| this.apply(cx, |s| s.select_tab(*ix))))
+    }
+
+    fn render_work_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let project = &PROJECTS[self.shell.project];
+        let body = match self.shell.active_section() {
+            Some(section) => v_flex()
+                .gap_2()
+                .child(div().text_xl().child(section.label()))
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} · {}", project.name, project.host)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Offline. Arrives in {}.", section.milestone())),
+                ),
+            None => v_flex().gap_2().child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child("No open tabs. Pick a section from the sidebar."),
+            ),
+        };
+
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.background)
+            .child(body)
+    }
+}
+
+impl Render for RustBase {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+
+        h_flex()
+            .id("rustbase")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, _, cx| this.apply(cx, Shell::toggle_sidebar)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextTab, _, cx| this.apply(cx, |s| s.cycle_tab(true))),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, _, cx| this.apply(cx, |s| s.cycle_tab(false))),
+            )
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.apply(cx, Shell::close_tab)))
+            .on_action(
+                cx.listener(|this, _: &NextProject, _, cx| this.apply(cx, Shell::next_project)),
+            )
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.render_sidebar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .child(self.render_tabs(cx))
+                    .child(self.render_work_area(cx)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PROJECTS, Section, Shell};
+
+    #[test]
+    fn starts_on_tables() {
+        let shell = Shell::default();
+        assert_eq!(shell.active_section(), Some(Section::Tables));
+        assert!(!shell.sidebar_collapsed);
+    }
+
+    #[test]
+    fn open_reuses_existing_tab() {
+        let mut shell = Shell::default();
+        shell.open(Section::Sql);
+        shell.open(Section::Logs);
+        shell.open(Section::Sql);
+        assert_eq!(shell.tabs, [Section::Tables, Section::Sql, Section::Logs]);
+        assert_eq!(shell.active_section(), Some(Section::Sql));
+    }
+
+    #[test]
+    fn cycle_wraps_both_ways() {
+        let mut shell = Shell::default();
+        shell.open(Section::Sql);
+        shell.open(Section::Auth);
+        shell.cycle_tab(true);
+        assert_eq!(shell.active_section(), Some(Section::Tables));
+        shell.cycle_tab(false);
+        assert_eq!(shell.active_section(), Some(Section::Auth));
+    }
+
+    #[test]
+    fn close_keeps_a_valid_selection() {
+        let mut shell = Shell::default();
+        shell.open(Section::Sql);
+        shell.close_tab();
+        assert_eq!(shell.active_section(), Some(Section::Tables));
+        shell.close_tab();
+        assert_eq!(shell.active_section(), None);
+        shell.close_tab();
+        shell.cycle_tab(true);
+        assert!(shell.tabs.is_empty());
+    }
+
+    #[test]
+    fn select_tab_ignores_out_of_range() {
+        let mut shell = Shell::default();
+        shell.select_tab(5);
+        assert_eq!(shell.active_tab, 0);
+    }
+
+    #[test]
+    fn next_project_wraps() {
+        let mut shell = Shell::default();
+        for _ in 0..PROJECTS.len() {
+            shell.next_project();
+        }
+        assert_eq!(shell.project, 0);
+    }
+
+    #[test]
+    fn toggle_sidebar_flips() {
+        let mut shell = Shell::default();
+        shell.toggle_sidebar();
+        assert!(shell.sidebar_collapsed);
+        shell.toggle_sidebar();
+        assert!(!shell.sidebar_collapsed);
+    }
+}
