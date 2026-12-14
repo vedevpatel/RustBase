@@ -1,4 +1,8 @@
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
@@ -6,6 +10,17 @@ use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_fle
 use gpui_kit::*;
 
 use super::{Cell, GridConfig, GridSource, Synthetic, Workload};
+
+mod check;
+pub use check::run as run_check;
+
+/// When the first grid cell was built, for launch timing: the first presented
+/// frame can come before the table knows its width and so has no cells.
+static FIRST_CELL: OnceLock<Instant> = OnceLock::new();
+
+pub fn first_cell_at() -> Option<Instant> {
+    FIRST_CELL.get().copied()
+}
 
 /// Feeds the stock table from a [`GridSource`], one visible cell at a time.
 pub struct GridDelegate {
@@ -74,6 +89,7 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        FIRST_CELL.get_or_init(Instant::now);
         let muted = cx.theme().muted_foreground;
         match self.cell(row_ix, col_ix, &self.drawn) {
             Cell::Null => div().italic().text_color(muted).child("NULL"),
@@ -120,6 +136,7 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        crate::metrics::counter("first visible column", visible_range.start as f64);
         self.visible_cols = visible_range;
         self.notify_pane(cx);
     }
@@ -129,6 +146,9 @@ impl TableDelegate for GridDelegate {
 pub struct GridPane {
     table: Entity<TableState<GridDelegate>>,
     config: GridConfig,
+    /// Toolbar button bounds from the last frame, so `--script check` can
+    /// click them like a pointer would.
+    toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     _events: Subscription,
 }
 
@@ -150,16 +170,18 @@ impl GridPane {
                 .col_movable(false)
         });
         let _events = cx.subscribe(&table, |_, _, _: &TableEvent, cx| cx.notify());
-        if let Some(row) = config.start_row {
-            table.update(cx, |table, cx| {
-                let row = row.min(table.delegate().source.row_count().saturating_sub(1));
-                table.set_selected_cell(row, 0, cx);
-                table.scroll_to_row(row, cx);
-            });
-        }
+        // Start with an active cell, so arrow keys move between cells from
+        // the first key press.
+        let row = config.start_row.unwrap_or(0);
+        table.update(cx, |table, cx| {
+            let row = row.min(table.delegate().source.row_count().saturating_sub(1));
+            table.set_selected_cell(row, 0, cx);
+            table.scroll_to_row(row, cx);
+        });
         Self {
             table,
             config,
+            toolbar: Default::default(),
             _events,
         }
     }
@@ -185,8 +207,10 @@ impl GridPane {
         self.table.update(cx, |table, cx| {
             let pane = table.delegate().pane.clone();
             *table.delegate_mut() = GridDelegate::new(source, pane);
-            table.clear_selection(cx);
             table.refresh(cx);
+            // `clear_selection` would drop the table into row selection, so
+            // arrow keys would select whole rows; restart on the first cell.
+            table.set_selected_cell(0, 0, cx);
             table.scroll_to_row(0, cx);
             table.scroll_to_col(0, cx);
         });
@@ -241,10 +265,12 @@ impl Render for GridPane {
                 )
         };
 
+        let toolbar = self.toolbar.clone();
         v_flex()
             .size_full()
             .child(
                 h_flex()
+                    .on_children_prepainted(move |bounds, _, _| *toolbar.borrow_mut() = bounds)
                     .gap_2()
                     .px_3()
                     .py_2()

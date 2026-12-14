@@ -45,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo test --locked --features trace
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   release:
     runs-on: macos-latest
@@ -55,3 +56,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - run: cargo build --release --locked --features trace
+
+  # Opens the real window on the runner: the grid self-check, then a traced
+  # scroll whose trace is kept so it can be compared with one from a
+  # developer machine (scripts/trace-compare.py). This is P0.3's second machine.
+  validate:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --features trace
+      - name: Grid self-check
+        run: target/release/rustbase --script check
+      - name: Traced scroll, twice, and compare
+        run: |
+          target/release/rustbase --grid wide --seed 42 --script diagonal:5 --trace diagonal-wide.json
+          target/release/rustbase --grid wide --seed 42 --script diagonal:5 --trace diagonal-wide-2.json
+          python3 scripts/trace-summary.py diagonal-wide.json
+          python3 scripts/trace-compare.py diagonal-wide.json diagonal-wide-2.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trace-diagonal-wide
+          path: diagonal-wide.json

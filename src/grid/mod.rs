@@ -4,7 +4,7 @@ mod synthetic;
 mod view;
 
 pub use synthetic::{ROWS, Synthetic, Workload};
-pub use view::GridPane;
+pub use view::{GridPane, first_cell_at, run_check};
 
 /// What the grid shows at launch; set from the command line.
 #[derive(Clone, Copy, Debug)]

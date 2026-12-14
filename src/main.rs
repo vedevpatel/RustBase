@@ -3,6 +3,8 @@ mod grid;
 mod metrics;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::*;
@@ -35,8 +37,8 @@ impl AssetSource for AppAssets {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: rustbase [--grid narrow|wide] [--seed N] [--rows N] [--row N]\n\
-         \x20               [--script launch|idle:S|diagonal:S] [--trace FILE.json]"
+        "usage: rustbase [--grid narrow|wide] [--seed N] [--rows N] [--row N] [--empty]\n\
+         \x20               [--script launch|idle:S|diagonal:S|check] [--trace FILE.json]"
     );
     std::process::exit(2);
 }
@@ -46,8 +48,13 @@ fn main() {
 
     let mut config = GridConfig::default();
     let mut metrics = metrics::Options::default();
+    let mut empty = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--empty" {
+            empty = true;
+            continue;
+        }
         let value = args.next().unwrap_or_else(|| usage());
         match arg.as_str() {
             "--grid" => config.workload = Workload::parse(&value).unwrap_or_else(|| usage()),
@@ -93,13 +100,26 @@ fn main() {
                 ..Default::default()
             };
 
-            let task = gpui_kit::open_window(options, cx, move |window, cx| {
-                RustBase::view(config, window, cx)
+            let grid = Rc::new(RefCell::new(None));
+            let task = gpui_kit::open_window(options, cx, {
+                let grid = grid.clone();
+                move |window, cx| {
+                    let view = RustBase::view(config, empty, window, cx);
+                    *grid.borrow_mut() = Some(view.read(cx).grid().downgrade());
+                    view
+                }
             });
             cx.spawn(async move |cx| match task.await {
                 Ok((handle, _)) => {
                     eprintln!("startup: window opened in {:?}", launched.elapsed());
-                    cx.update(|cx| metrics::window_opened(&metrics, launched, handle, cx));
+                    cx.update(|cx| {
+                        metrics::window_opened(&metrics, launched, handle, cx);
+                        if metrics.script == Some(Script::Check)
+                            && let Some(grid) = grid.borrow_mut().take()
+                        {
+                            grid::run_check(grid, handle, cx);
+                        }
+                    });
                 }
                 Err(err) => eprintln!("failed to open window: {err:#}"),
             })

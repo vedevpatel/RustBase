@@ -195,17 +195,33 @@ pub struct RustBase {
 }
 
 impl RustBase {
-    pub fn view(config: GridConfig, window: &mut Window, cx: &mut App) -> Entity<Self> {
+    /// `empty` opens with no tabs, so the grid is never drawn; it measures
+    /// the shell alone.
+    pub fn view(
+        config: GridConfig,
+        empty: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
         cx.new(|cx| {
             let grid = cx.new(|cx| GridPane::new(config, window, cx));
-            // Start in the grid so arrow keys work immediately.
-            window.focus(&grid.read(cx).focus_handle(cx), cx);
+            let mut shell = Shell::default();
+            if empty {
+                shell.close_tab();
+            } else {
+                // Start in the grid so arrow keys work immediately.
+                window.focus(&grid.read(cx).focus_handle(cx), cx);
+            }
             Self {
                 focus: cx.focus_handle(),
-                shell: Shell::default(),
+                shell,
                 grid,
             }
         })
+    }
+
+    pub fn grid(&self) -> &Entity<GridPane> {
+        &self.grid
     }
 
     /// Applies a state change and redraws.
