@@ -1,4 +1,5 @@
 mod app;
+mod grid;
 
 use std::borrow::Cow;
 use std::time::Instant;
@@ -6,6 +7,7 @@ use std::time::Instant;
 use gpui_kit::*;
 
 use app::RustBase;
+use grid::{GridConfig, Workload};
 
 // Icons outside the default component bundle.
 gpui_kit::assets::icon_assets!(ExtraIcons, [Database, ScrollText, Table, Users, Zap]);
@@ -29,8 +31,26 @@ impl AssetSource for AppAssets {
     }
 }
 
+fn usage() -> ! {
+    eprintln!("usage: rustbase [--grid narrow|wide] [--seed N] [--rows N] [--row N]");
+    std::process::exit(2);
+}
+
 fn main() {
     let launched = Instant::now();
+
+    let mut config = GridConfig::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = args.next().unwrap_or_else(|| usage());
+        match arg.as_str() {
+            "--grid" => config.workload = Workload::parse(&value).unwrap_or_else(|| usage()),
+            "--seed" => config.seed = value.parse().unwrap_or_else(|_| usage()),
+            "--rows" => config.rows = value.parse().unwrap_or_else(|_| usage()),
+            "--row" => config.start_row = Some(value.parse().unwrap_or_else(|_| usage())),
+            _ => usage(),
+        }
+    }
 
     gpui_kit::application()
         .with_assets(AppAssets)
@@ -60,7 +80,9 @@ fn main() {
                 ..Default::default()
             };
 
-            let task = gpui_kit::open_window(options, cx, RustBase::view);
+            let task = gpui_kit::open_window(options, cx, move |window, cx| {
+                RustBase::view(config, window, cx)
+            });
             cx.spawn(async move |_| match task.await {
                 Ok(_) => eprintln!("startup: window opened in {:?}", launched.elapsed()),
                 Err(err) => eprintln!("failed to open window: {err:#}"),

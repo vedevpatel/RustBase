@@ -14,6 +14,21 @@ cargo run --release --locked
 
 The release binary prints the time to open the window on stderr.
 
+The Tables view shows a synthetic grid generated from a seed, so every run with the same options draws the same data:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--grid narrow\|wide` | `narrow` | 1M × 12 or 1M × 500 |
+| `--seed N` | `42` | Data seed |
+| `--rows N` | `1000000` | Row count |
+| `--row N` | none | Open with row N (zero-based) selected and in view |
+
+```bash
+cargo run --release --locked -- --grid wide --row 999999
+```
+
+The status bar shows the visible range and how many cells have been drawn, which stays proportional to the viewport, not the table.
+
 | Shortcut | Action |
 | --- | --- |
 | Cmd-B | Toggle sidebar |
