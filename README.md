@@ -39,6 +39,30 @@ The status bar shows the visible range and how many cells have been drawn, which
 
 On Linux and Windows, use Ctrl in place of Cmd.
 
+## Browse PostgreSQL
+
+Open **PostgreSQL** under **Connections**. Enter the host, port, database and
+PostgreSQL user for a direct or session-pooled connection. Use a role with
+SELECT access to the schemas and tables you want to browse. The connection
+header displays the effective database role.
+
+RustBase verifies the server certificate and hostname using the system trust
+store. For a private CA, provide its PEM certificate in **TLS CA certificate
+path**. To reuse a password on macOS, select **Save password in the OS keychain**
+when connecting. Leave the password blank on a subsequent connection to the
+same host, port, database and user.
+
+Select a table to load its first page. Tables with a readable primary key can
+page in key order through the first 10,000 rows. Other tables show an unordered
+first-page preview. Pages show up to 100 rows and 512 characters per cell, with
+smaller pages for wide tables. Rows are kept in memory for the open tab.
+
+To exercise the database path locally, run `scripts/check-postgres.sh` with
+PostgreSQL server tools on your path or set `POSTGRES_BIN` to their directory.
+The script starts a disposable server and checks TLS verification, read-only
+enforcement, role permissions, pagination, and NULL and empty values through
+the grid data source.
+
 ## Performance capture
 
 Scripts drive a repeatable workload and quit, so two machines can run the same thing:

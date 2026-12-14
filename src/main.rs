@@ -1,6 +1,7 @@
 mod app;
 mod grid;
 mod metrics;
+mod postgres;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

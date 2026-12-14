@@ -11,6 +11,12 @@ unicode-segmentation = "1.14"
 # `gpui-kit/profiler` cannot be requested: gpui-kit 0.13.0 asks gpui-fast for
 # a feature it lacks, and Cargo then fails to resolve.
 gpui-pre = { version = "=0.3.16", optional = true, features = ["profiler"] }
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+tokio-postgres = "0.7"
+zeroize = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [features]
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
