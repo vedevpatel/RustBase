@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::table::TableDelegate as _;
 use gpui_kit::*;
 
 use super::GridPane;
@@ -32,6 +33,9 @@ struct Snapshot {
     cols: Range<usize>,
     row_count: usize,
     col_count: usize,
+    /// Columns the table itself reports: what keyboard navigation and
+    /// assistive technology can reach.
+    table_cols: usize,
     focused: bool,
 }
 
@@ -136,6 +140,7 @@ impl Driver {
                 cols: table.visible_range().cols().clone(),
                 row_count: source.row_count(),
                 col_count: source.column_count(),
+                table_cols: table.delegate().columns_count(cx),
                 focused: pane.focus_handle(cx).is_focused(window),
             }
         })
@@ -241,8 +246,65 @@ impl Driver {
         self.snapshot(cx).await
     }
 
+    /// Launched straight into the wide grid, the table first reports only the
+    /// columns that fit (see `GridPane::new`). Check it reaches all of them.
+    async fn wide_launch(&mut self, cx: &mut AsyncApp) {
+        let s = self.snapshot(cx).await;
+        self.check(
+            "Wide launch: the table reports all 500 columns after its first frame",
+            s.table_cols == 500 && s.col_count == 500,
+            &s,
+        );
+        // Walk to the last column with the arrow key alone.
+        let keystroke = Keystroke::parse("right").expect("valid keystroke");
+        for _ in 0..s.col_count - 1 {
+            self.dispatch(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        }
+        let s = self.snapshot(cx).await;
+        self.check(
+            "Wide launch: 499 Right presses reach column 500 and show it",
+            s.selected == Some((0, 499)) && s.selection_visible(),
+            &s,
+        );
+        let s = self.key("right", cx).await;
+        self.check(
+            "Wide launch: Right at column 500 stays there",
+            s.selected == Some((0, 499)) && s.selection_visible(),
+            &s,
+        );
+        let s = self.key("home", cx).await;
+        self.check(
+            "Wide launch: Home returns to column 1",
+            s.selected == Some((0, 0)) && s.selection_visible(),
+            &s,
+        );
+        let s = self.key("end", cx).await;
+        self.check(
+            "Wide launch: End reaches column 500",
+            s.selected == Some((0, 499)) && s.selection_visible(),
+            &s,
+        );
+        // Continue with the standard checks from the narrow grid.
+        let s = self.click(NARROW, cx).await;
+        self.check(
+            "Wide launch: Narrow button switches to the narrow grid",
+            s.workload == Workload::Narrow && s.focused && s.table_cols == 12,
+            &s,
+        );
+    }
+
     async fn run(&mut self, cx: &mut AsyncApp) {
         let _ = cx.update_window(self.window, |_, window, _| window.activate_window());
+        if self.snapshot(cx).await.workload == Workload::Wide {
+            self.wide_launch(cx).await;
+        }
         let s = self.snapshot(cx).await;
         self.check(
             "Grid has focus and an active first cell at launch",

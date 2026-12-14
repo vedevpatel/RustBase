@@ -70,6 +70,8 @@ jobs:
       - run: cargo build --release --locked --features trace
       - name: Grid self-check
         run: target/release/rustbase --script check
+      - name: Grid self-check, launched into the wide grid
+        run: target/release/rustbase --grid wide --script check
       - name: Traced scroll, twice, and compare
         run: |
           target/release/rustbase --grid wide --seed 42 --script diagonal:5 --trace diagonal-wide.json
