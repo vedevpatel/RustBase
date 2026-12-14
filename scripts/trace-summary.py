@@ -11,8 +11,29 @@ import json
 import sys
 from collections import Counter
 
-# A visible-row change with no input this recently is reported as unexplained.
+# A visible-row change is explained by input since the previous frame was
+# drawn; only a trace with no draws falls back to input this recently (same
+# rule as trace-compare.py).
 INPUT_WINDOW_US = 250_000
+
+
+def explained(ts, inputs, draws):
+    """Whether input explains a visible-row change recorded at `ts`.
+
+    `inputs` are input timestamps and `draws` (start, end) spans, both sorted.
+    With frames recorded, only input since the previous frame counts: input
+    from earlier frames was already drawn. Only a trace with no draws at all
+    falls back to the time window.
+    """
+    if not draws:
+        return any(ts - INPUT_WINDOW_US <= t <= ts for t in inputs)
+    # The frame that recorded the change, if any; the previous frame ended
+    # before it started (or, outside any frame, before `ts`).
+    current = next((d for d in reversed(draws) if d[0] <= ts <= d[1]), None)
+    boundary = current[0] if current is not None else ts
+    prior_ends = [end for _, end in draws if end <= boundary]
+    since = prior_ends[-1] if prior_ends else float("-inf")
+    return any(since < t <= ts for t in inputs)
 
 
 def pct(values, p):
@@ -80,17 +101,18 @@ def summarize(path):
 
     rows = sorted((e["ts"], e["args"]["value"]) for e in by_name("first visible row"))
     input_times = sorted(e["ts"] for e in inputs)
+    draw_spans = sorted((e["ts"], e["ts"] + e["dur"]) for e in by_name("draw"))
     unexplained = []
     for (_, before), (ts, after) in zip(rows, rows[1:]):
         if before == after:
             continue
-        recent = any(ts - INPUT_WINDOW_US <= t <= ts for t in input_times)
+        recent = explained(ts, input_times, draw_spans)
         if not recent:
             unexplained.append((ts, before, after))
     print("scroll")
     if rows:
         print(f"  first visible row: {rows[0][1]:.0f} -> {rows[-1][1]:.0f} over {len(rows)} changes")
-    print(f"  changes without input in the previous {INPUT_WINDOW_US // 1000} ms: {len(unexplained)}")
+    print(f"  changes without input since the previous frame: {len(unexplained)}")
     for ts, before, after in unexplained[:10]:
         print(f"    at {ts / 1e6:.3f} s: row {before:.0f} -> {after:.0f}")
 

@@ -85,6 +85,55 @@ class TraceCompareTest(unittest.TestCase):
     def test_unexplained_scroll_fails(self):
         self.assertRejected(trace(unexplained_jump=True), reason="without input")
 
+    def test_row_change_in_a_late_frame_after_input_is_explained(self):
+        # A stalled VM: input at 0, the next frame only 400 ms later.
+        t = trace(rows=(0, 1), scrolls=1)
+        events = [e for e in t["traceEvents"] if e["name"] != "first visible row"]
+        events += [
+            {"name": "draw", "ph": "X", "ts": -20_000, "dur": 5_000},
+            {"name": "first visible row", "ph": "C", "ts": -18_000, "args": {"value": 0}},
+            {"name": "draw", "ph": "X", "ts": 400_000, "dur": 8_000},
+            {"name": "first visible row", "ph": "C", "ts": 404_000, "args": {"value": 1}},
+        ]
+        t["traceEvents"] = events
+        ok, lines = run(t)
+        self.assertTrue(ok, "\n".join(lines))
+
+    def test_row_change_with_no_input_since_the_previous_frame_fails(self):
+        # Input at 0 is drawn at 10 ms; a later frame moves again on its own.
+        t = trace(rows=(0, 1), scrolls=1)
+        events = [e for e in t["traceEvents"] if e["name"] != "first visible row"]
+        events += [
+            {"name": "draw", "ph": "X", "ts": 8_000, "dur": 4_000},
+            {"name": "first visible row", "ph": "C", "ts": 10_000, "args": {"value": 1}},
+            {"name": "draw", "ph": "X", "ts": 30_000, "dur": 4_000},
+            {"name": "draw", "ph": "X", "ts": 400_000, "dur": 4_000},
+            {"name": "first visible row", "ph": "C", "ts": 402_000, "args": {"value": 9}},
+        ]
+        t["traceEvents"] = events
+        self.assertRejected(t, reason="without input")
+
+    def test_stale_input_does_not_explain_a_later_frame(self):
+        # Input at 0 is drawn at 10 ms. A frame at 200 ms moves again with no
+        # input since the frame at 30 ms. The input is within 250 ms, but it
+        # was already drawn, so it must not explain the second change.
+        t = trace(rows=(0, 1), scrolls=1)
+        events = [e for e in t["traceEvents"] if e["name"] != "first visible row"]
+        events += [
+            {"name": "draw", "ph": "X", "ts": 8_000, "dur": 4_000},
+            {"name": "first visible row", "ph": "C", "ts": 10_000, "args": {"value": 1}},
+            {"name": "draw", "ph": "X", "ts": 30_000, "dur": 4_000},
+            {"name": "draw", "ph": "X", "ts": 198_000, "dur": 4_000},
+            {"name": "first visible row", "ph": "C", "ts": 200_000, "args": {"value": 9}},
+        ]
+        t["traceEvents"] = events
+        self.assertRejected(t, reason="without input")
+
+    def test_window_fallback_only_without_frames(self):
+        # No draws recorded: input 100 ms earlier explains the change.
+        ok, lines = run(trace(rows=(0, 5, 10), scrolls=3))
+        self.assertTrue(ok, "\n".join(lines))
+
     def test_non_diagonal_workload_fails(self):
         self.assertRejected(trace(args="--grid wide --script idle:5"), reason="not a forward diagonal")
 
