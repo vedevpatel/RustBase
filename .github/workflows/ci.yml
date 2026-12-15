@@ -91,6 +91,8 @@ jobs:
           POSTGRES_BIN="$(brew --prefix postgresql@15)/bin" scripts/check-postgres.sh target/release/rustbase --script postgres-fixture
       - name: Supabase section against a mock API and in-memory keychain
         run: target/release/rustbase --script supabase-fixture
+      - name: Project switcher keyboard flow
+        run: target/release/rustbase --script switcher-fixture
       - uses: actions/upload-artifact@v4
         if: always()
         with:

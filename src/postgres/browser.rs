@@ -146,9 +146,41 @@ pub struct PostgresPane {
     editing: bool,
     saved: Option<Saved>,
     ticker: Option<Task<()>>,
+    cached_scroll: UniformListScrollHandle,
+    /// The rows of the cached list built for the last frame, and the label
+    /// of the last of them, for the fixture.
+    #[cfg(feature = "trace")]
+    cached_built: Rc<std::cell::RefCell<(std::ops::Range<usize>, String)>>,
 }
 
+/// Height of one row in the cached table list.
+const CACHED_ROW: f32 = 28.;
+
 impl PostgresPane {
+    /// How many tables the cached list holds, the rows it built for the last
+    /// frame and the label of the last of them.
+    #[cfg(feature = "trace")]
+    pub fn cached_list(&self) -> (usize, std::ops::Range<usize>, String) {
+        let count = self.saved.as_ref().map_or(0, |s| s.snapshot.tables.len());
+        let (range, last) = self.cached_built.borrow().clone();
+        (count, range, last)
+    }
+
+    /// Label of table `index` in the cached list.
+    #[cfg(feature = "trace")]
+    pub fn cached_label(&self, index: usize) -> Option<String> {
+        let table = self.saved.as_ref()?.snapshot.tables.get(index)?;
+        Some(format!("{}.{}", table.schema, table.name))
+    }
+
+    /// Scrolls the cached list so `index` is in view.
+    #[cfg(feature = "trace")]
+    pub fn scroll_cached_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.cached_scroll
+            .scroll_to_item(index, ScrollStrategy::Bottom);
+        cx.notify();
+    }
+
     /// The manual connection form, for any PostgreSQL server.
     pub fn new(secrets: Rc<AppSecrets>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
@@ -169,6 +201,9 @@ impl PostgresPane {
             editing: false,
             saved: None,
             ticker: None,
+            cached_scroll: UniformListScrollHandle::new(),
+            #[cfg(feature = "trace")]
+            cached_built: Rc::default(),
         }
     }
 
@@ -660,45 +695,57 @@ impl PostgresPane {
         });
 
         let tables = self.saved.as_ref().map(|saved| {
-            let shown = saved.snapshot.tables.iter().take(500);
-            v_flex()
-                .id("project-cached-tables")
-                .min_h_0()
-                .overflow_y_scroll()
+            let snapshot = saved.snapshot.clone();
+            let count = snapshot.tables.len();
+            let list = if count == 0 {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("No readable tables")
+                    .into_any_element()
+            } else {
+                // Only the rows in view are built, so a project with hundreds
+                // of tables draws as fast as one with a few.
+                #[cfg(feature = "trace")]
+                let built = self.cached_built.clone();
+                uniform_list("project-cached-tables", count, move |range, _, _| {
+                    #[cfg(feature = "trace")]
+                    if let Some(last) = range.end.checked_sub(1) {
+                        let table = &snapshot.tables[last];
+                        *built.borrow_mut() =
+                            (range.clone(), format!("{}.{}", table.schema, table.name));
+                    }
+                    range
+                        .map(|ix| {
+                            let table = &snapshot.tables[ix];
+                            div()
+                                .id(("cached-table", ix))
+                                .h(px(CACHED_ROW))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .truncate()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("{}.{}", table.schema, table.name))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.cached_scroll)
+                .size_full()
+                .into_any_element()
+            };
+            div()
                 .w(px(250.))
+                .h_full()
+                .min_h_0()
                 .flex_shrink_0()
                 .border_r_1()
                 .border_color(theme.border)
                 .p_2()
-                .children(shown.map(|table| {
-                    div()
-                        .px_2()
-                        .py_1()
-                        .truncate()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(format!("{}.{}", table.schema, table.name))
-                }))
-                .when(saved.snapshot.tables.len() > 500, |list| {
-                    list.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{} more", saved.snapshot.tables.len() - 500)),
-                    )
-                })
-                .when(saved.snapshot.tables.is_empty(), |list| {
-                    list.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("No readable tables"),
-                    )
-                })
+                .child(list)
         });
 
         let message = self.error.clone();
@@ -1039,6 +1086,17 @@ impl PostgresPane {
 
 impl Render for PostgresPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(id) = &self.profile_id {
+            // Names this project and the tables on screen, so a benchmark can
+            // tell the right content from any other frame.
+            crate::metrics::drawn(|| {
+                let tables = match &self.session {
+                    Some(session) => session.tables.len(),
+                    None => self.saved.as_ref().map_or(0, |s| s.snapshot.tables.len()),
+                };
+                format!("project|{id}|{tables}")
+            });
+        }
         let content = match &self.session {
             Some(session) => self.render_session(session, cx).into_any_element(),
             None if self.profile_id.is_some() && !self.editing => {

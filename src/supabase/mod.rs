@@ -9,6 +9,7 @@ pub mod pane;
 #[allow(dead_code)]
 mod mock;
 pub mod store;
+pub mod switcher;
 pub mod token;
 pub mod workspace;
 
