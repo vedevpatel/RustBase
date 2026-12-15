@@ -53,7 +53,7 @@ fn usage() -> ! {
     );
     #[cfg(feature = "trace")]
     eprintln!(
-        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture"
+        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench"
     );
     std::process::exit(2);
 }
@@ -153,7 +153,10 @@ fn main() {
                         }
                     }
                     #[cfg(feature = "trace")]
-                    if script == Some(Script::SwitcherFixture) {
+                    if matches!(
+                        script,
+                        Some(Script::SwitcherFixture | Script::SwitcherBench)
+                    ) {
                         view.update(cx, |view, cx| view.open_switcher_fixture(cx));
                         *switcher_view.borrow_mut() = Some(view.downgrade());
                     }
@@ -186,7 +189,11 @@ fn main() {
                         }
                         #[cfg(feature = "trace")]
                         if let Some(view) = switcher_view.borrow_mut().take() {
-                            switcher::run_fixture(view, handle, cx);
+                            if metrics.script == Some(Script::SwitcherBench) {
+                                switcher::run_bench(view, handle, cx);
+                            } else {
+                                switcher::run_fixture(view, handle, cx);
+                            }
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {

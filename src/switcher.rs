@@ -15,7 +15,11 @@ use crate::supabase::switcher::{Entry, initial_selection, link_label, rank, step
 use crate::supabase::workspace::Link;
 
 #[cfg(feature = "trace")]
+mod bench;
+#[cfg(feature = "trace")]
 mod fixture;
+#[cfg(feature = "trace")]
+pub use bench::run_bench;
 #[cfg(feature = "trace")]
 pub use fixture::{run_fixture, seed};
 
@@ -190,6 +194,14 @@ impl Switcher {
 
 impl Render for Switcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Names the query and the selected row, for the benchmark.
+        crate::metrics::drawn(|| {
+            let selected = self
+                .ranked
+                .get(self.selected)
+                .map_or("", |&index| self.entries[index].name.as_str());
+            format!("switcher|{}|{selected}", self.input.read(cx).value())
+        });
         let theme = cx.theme().clone();
         let rows: Vec<Stateful<Div>> = self
             .ranked

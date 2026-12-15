@@ -133,23 +133,23 @@ pub fn run_fixture(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut
     .detach();
 }
 
-struct Fixture {
-    view: WeakEntity<RustBase>,
-    window: AnyWindowHandle,
+pub(super) struct Fixture {
+    pub(super) view: WeakEntity<RustBase>,
+    pub(super) window: AnyWindowHandle,
 }
 
 /// What the switcher and the app show right now.
 #[derive(Debug, Default)]
-struct State {
-    open: bool,
-    selected: Option<String>,
-    query: String,
-    visible: usize,
-    active: Option<String>,
+pub(super) struct State {
+    pub open: bool,
+    pub selected: Option<String>,
+    pub query: String,
+    pub visible: usize,
+    pub active: Option<String>,
 }
 
 impl Fixture {
-    fn read<T>(
+    pub(super) fn read<T>(
         &self,
         cx: &mut AsyncApp,
         read: impl FnOnce(&RustBase, &App) -> T,
@@ -164,7 +164,7 @@ impl Fixture {
         .map_err(|_| "The fixture window closed.".to_string())?
     }
 
-    fn state(&self, cx: &mut AsyncApp) -> Result<State, String> {
+    pub(super) fn state(&self, cx: &mut AsyncApp) -> Result<State, String> {
         self.read(cx, |view, cx| {
             let active = view
                 .workspace()
@@ -190,7 +190,7 @@ impl Fixture {
         })
     }
 
-    async fn frame(&self, cx: &mut AsyncApp) {
+    pub(super) async fn frame(&self, cx: &mut AsyncApp) {
         let _ = cx.update_window(self.window, |_, window, _| window.refresh());
         cx.background_executor()
             .timer(Duration::from_millis(60))
@@ -198,7 +198,7 @@ impl Fixture {
     }
 
     /// Sends a key as though typed: bindings first, then the focused field.
-    fn dispatch(&self, keystroke: Keystroke, cx: &mut AsyncApp) {
+    pub(super) fn dispatch(&self, keystroke: Keystroke, cx: &mut AsyncApp) {
         let _ = cx.update_window(self.window, |_, window, cx| {
             window.dispatch_keystroke(keystroke, cx);
         });
