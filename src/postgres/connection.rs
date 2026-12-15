@@ -243,8 +243,7 @@ impl Session {
             config.password(password);
         }
 
-        let (mut client, connection) = config
-            .connect(tls)
+        let (mut client, connection) = connect_each_address(&config, endpoint, tls)
             .await
             .map_err(|err| connect_error(err, password.is_empty()))?;
         #[cfg(feature = "trace")]
@@ -434,10 +433,53 @@ fn tls_connector(ca_file: Option<&Path>) -> Result<MakeTlsConnector, String> {
         .map_err(|_| "Could not initialize verified TLS.".into())
 }
 
+/// Tries each address the host resolves to, one at a time, and stops at the
+/// first one that answers. tokio-postgres would try them all and report the
+/// last failure, so a server that rejected the login on `127.0.0.1` would be
+/// reported as "connection refused" from `::1`.
+async fn connect_each_address(
+    config: &Config,
+    endpoint: &Endpoint,
+    tls: MakeTlsConnector,
+) -> Result<
+    (
+        Client,
+        tokio_postgres::Connection<
+            tokio_postgres::Socket,
+            postgres_native_tls::TlsStream<tokio_postgres::Socket>,
+        >,
+    ),
+    tokio_postgres::Error,
+> {
+    let addresses: Vec<IpAddr> = match endpoint.host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map(|found| found.map(|address| address.ip()).collect())
+            .unwrap_or_default(),
+    };
+    if addresses.is_empty() {
+        // Let tokio-postgres produce its own resolution error.
+        return config.connect(tls).await;
+    }
+    let mut first_error = None;
+    for ip in addresses {
+        let mut config = config.clone();
+        config.hostaddr(ip);
+        match config.connect(tls.clone()).await {
+            Ok(connected) => return Ok(connected),
+            // The server answered, so another address will not change it.
+            Err(err) if err.code().is_some() => return Err(err),
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    Err(first_error.expect("at least one address was tried"))
+}
+
 fn connect_error(err: tokio_postgres::Error, password_empty: bool) -> ConnectError {
     use tokio_postgres::error::SqlState;
-    #[cfg(test)]
-    eprintln!("connect_error debug: {err:?} closed={}", err.is_closed());
     // Without a SQLSTATE, an I/O source or a closed socket, the failure is in
     // TLS or the protocol. With no password given, the likeliest cause is that
     // the server wants one. Everything else needs the user to look.
