@@ -555,12 +555,21 @@ mod tests {
         }
     }
 
+    fn fixture_password() -> Password {
+        Password::new(
+            std::env::var("RUSTBASE_TEST_PG_PASSWORD")
+                .unwrap()
+                .into_bytes(),
+        )
+    }
+
     #[test]
     #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
     fn browses_postgres_over_verified_tls() {
         let mut endpoint = fixture_endpoint();
+        let password = fixture_password();
         runtime().unwrap().block_on(async {
-            let (session, ended) = Session::connect(&endpoint, b"fixture-only").await.unwrap();
+            let (session, ended) = Session::connect(&endpoint, &password).await.unwrap();
             assert_eq!(session.role, "rustbase_reader");
             assert!(!session.catalog_truncated);
             {
@@ -668,10 +677,10 @@ mod tests {
                 .unwrap_err();
 
             endpoint.host = "127.0.0.1".into();
-            assert!(Session::connect(&endpoint, b"fixture-only").await.is_err());
+            assert!(Session::connect(&endpoint, &password).await.is_err());
             endpoint.host = "localhost".into();
             endpoint.ca_file = None;
-            assert!(Session::connect(&endpoint, b"fixture-only").await.is_err());
+            assert!(Session::connect(&endpoint, &password).await.is_err());
         });
     }
     fn table_named<'a>(session: &'a Session, name: &str) -> &'a TableRef {
@@ -718,13 +727,14 @@ mod tests {
     #[test]
     #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
     fn recovers_from_interrupted_reads() {
+        let password = fixture_password();
         runtime().unwrap().block_on(async {
             let direct = fixture_endpoint();
             for interrupt in ["deadline", "cancel", "network"] {
                 let mut endpoint = fixture_endpoint();
                 let (proxy_port, pause, paused, proxy) = pausable_proxy(direct.port).await;
                 endpoint.port = proxy_port;
-                let (session, ended) = Session::connect(&endpoint, b"fixture-only").await.unwrap();
+                let (session, ended) = Session::connect(&endpoint, &password).await.unwrap();
                 let table = table_named(&session, "Events \"archive\"");
                 pause.send(()).unwrap();
                 paused.await.unwrap();
@@ -751,12 +761,12 @@ mod tests {
                     Err(error) if error.reconnect
                 ));
 
-                let (fresh, _) = Session::connect(&direct, b"fixture-only").await.unwrap();
+                let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
                 let page = fresh.reader.load_page(table_named(&fresh, "Events \"archive\""), 0).await.unwrap();
                 assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
             }
 
-            let (session, ended) = Session::connect(&direct, b"fixture-only").await.unwrap();
+            let (session, ended) = Session::connect(&direct, &password).await.unwrap();
             let result = session
                 .reader
                 .run(QUERY_TIMEOUT, async {
@@ -775,7 +785,7 @@ mod tests {
                 .await;
             assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("57014")));
             let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
-            let (fresh, _) = Session::connect(&direct, b"fixture-only").await.unwrap();
+            let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
             assert_eq!(fresh.role, "rustbase_reader");
         });
     }

@@ -1,7 +1,7 @@
 //! Native-window checks and timing markers for the disposable fixture.
 use std::time::{Duration, Instant};
 
-use super::{PostgresPane, ReadError};
+use super::{Password, PostgresPane, ReadError};
 use crate::{grid::Cell, metrics};
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
@@ -66,6 +66,12 @@ impl Fixture {
         let port = std::env::var("RUSTBASE_TEST_PG_PORT")
             .map_err(|_| "Missing fixture PostgreSQL port.")?;
         let ca = std::env::var("RUSTBASE_TEST_PG_CA").map_err(|_| "Missing fixture CA path.")?;
+        let password = Password::new(
+            std::env::var("RUSTBASE_TEST_PG_PASSWORD")
+                .map_err(|_| "Missing fixture password.")?
+                .into_bytes(),
+        );
+        let password = std::str::from_utf8(&password).map_err(|_| "Invalid fixture password.")?;
         let suffix = std::env::var("RUSTBASE_TEST_PG_TENANT")
             .ok()
             .map(|tenant| format!(".{tenant}"))
@@ -81,7 +87,7 @@ impl Fixture {
                 (&pane.form.host, "localhost"),
                 (&pane.form.port, &port),
                 (&pane.form.user, &reader),
-                (&pane.form.password, "fixture-only"),
+                (&pane.form.password, password),
                 (&pane.form.ca_file, &ca),
             ] {
                 field.update(cx, |state, cx| state.set_value(value, window, cx));
@@ -148,7 +154,7 @@ impl Fixture {
                 .update(cx, |state, cx| state.set_value(other, window, cx));
             pane.form
                 .password
-                .update(cx, |state, cx| state.set_value("fixture-only", window, cx));
+                .update(cx, |state, cx| state.set_value(password, window, cx));
             pane.connect(window, cx);
             pane.finish_page(
                 generation,

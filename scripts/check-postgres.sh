@@ -38,6 +38,8 @@ printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' >"$fixture/
 openssl x509 -req -in "$fixture/server.csr" -CA "$fixture/ca.pem" -CAkey "$fixture/ca.key" \
     -CAcreateserial -out "$fixture/server.pem" -days 2 -extfile "$fixture/server.ext" 2>>"$fixture/openssl.log"
 chmod 600 "$fixture/server.key"
+RUSTBASE_TEST_PG_PASSWORD=$(openssl rand -hex 24)
+export RUSTBASE_TEST_PG_PASSWORD
 
 if [[ -n "${POSTGRES_IMAGE:-}" ]]; then
     container="${fixture##*/}"
@@ -64,7 +66,7 @@ if [[ -n "${POSTGRES_IMAGE:-}" ]]; then
         docker logs --tail 20 "$container" >&2
         exit 1
     fi
-    fixture_psql=(docker exec -i "$container" psql -U postgres)
+    fixture_psql=(docker exec -i --env RUSTBASE_TEST_PG_PASSWORD "$container" psql -U postgres)
 else
     initdb -D "$fixture/data" --auth-local=trust --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
     port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -75,8 +77,9 @@ else
 fi
 
 "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
-CREATE ROLE rustbase_reader LOGIN PASSWORD 'fixture-only';
-CREATE ROLE rustbase_other LOGIN PASSWORD 'fixture-only';
+\getenv fixture_password RUSTBASE_TEST_PG_PASSWORD
+CREATE ROLE rustbase_reader LOGIN PASSWORD :'fixture_password';
+CREATE ROLE rustbase_other LOGIN PASSWORD :'fixture_password';
 CREATE SCHEMA "Demo Space";
 CREATE TABLE "Demo Space"."Events ""archive""" (id integer PRIMARY KEY, note text, extra jsonb);
 INSERT INTO "Demo Space"."Events ""archive"""
