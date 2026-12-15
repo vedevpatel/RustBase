@@ -139,6 +139,7 @@ pub(crate) fn runtime() -> Result<&'static Runtime, String> {
         .map_err(|_| "Could not start PostgreSQL workers.".into())
 }
 
+#[derive(Clone)]
 pub(crate) struct Endpoint {
     pub host: String,
     pub port: u16,
@@ -190,6 +191,14 @@ pub(super) struct TableRef {
 }
 
 impl TableRef {
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn label(&self) -> String {
         format!("{}.{}", self.schema, self.name)
     }

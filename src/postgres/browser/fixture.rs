@@ -1,4 +1,5 @@
 //! Native-window checks and timing markers for the disposable fixture.
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{Link, Password, PostgresPane, ReadError};
@@ -10,7 +11,7 @@ pub fn run_fixture(pane: WeakEntity<PostgresPane>, window: AnyWindowHandle, cx: 
     let fixture = Fixture { pane, window };
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
-            Ok(()) => eprintln!("postgres fixture: pages drawn and stale session results rejected"),
+            Ok(()) => eprintln!("postgres fixture: pages drawn, stale session results rejected, saved projects connect and fall back"),
             Err(error) => {
                 eprintln!("postgres fixture failed: {error}");
                 std::process::exit(1);
@@ -192,7 +193,9 @@ impl Fixture {
         }
         self.wait_for_cell(cx, 0, 1, "second role only").await?;
         self.update(cx, |pane, _, cx| pane.disconnect(cx))?;
-        self.check_failure_states(cx, &reader_name, password).await
+        self.check_failure_states(cx, &reader_name, password)
+            .await?;
+        self.check_projects(cx, &reader_name, password).await
     }
 
     /// Real failures drive the same states the project switcher uses: a
@@ -258,6 +261,217 @@ impl Fixture {
                 }
             }
             self.update(cx, |pane, _, cx| pane.disconnect(cx))?;
+        }
+        Ok(())
+    }
+
+    /// Saved projects: a missing password asks instead of guessing, a saved
+    /// one connects by itself, and the tables from last time stay visible
+    /// while the server is unreachable.
+    async fn check_projects(
+        &self,
+        cx: &mut AsyncApp,
+        user: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::{Endpoint, PaneEvent};
+        use crate::supabase::cache::CatalogSnapshot;
+        use crate::supabase::credentials::SecretStore as _;
+        use crate::supabase::store::Profile;
+
+        let (port, ca, secrets) = self.update(cx, |pane, _, cx| {
+            (
+                pane.form.port.read(cx).value().to_string(),
+                pane.form.ca_file.read(cx).value().to_string(),
+                pane.secrets.clone(),
+            )
+        })?;
+        let closed_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|_| "No free port for the unreachable-server check.")?
+            .port();
+        let endpoint = |port: &str| Endpoint {
+            host: "localhost".into(),
+            port: port.parse().unwrap(),
+            database: "postgres".into(),
+            user: user.to_owned(),
+            ca_file: Some(ca.clone().into()),
+        };
+        let profile = |port: &str| Profile::new(None, None, "fixture project", &endpoint(port));
+        type Seen = Rc<RefCell<(Vec<Link>, Vec<CatalogSnapshot>)>>;
+
+        // Opens a project pane and records what it announces.
+        let open = |profile: Profile,
+                    saved: Option<(Arc<CatalogSnapshot>, i64)>,
+                    cx: &mut AsyncApp| {
+            let secrets = secrets.clone();
+            let seen: Seen = Rc::default();
+            let watcher = seen.clone();
+            let pane = cx
+                .update_window(self.window, |_, window, cx| {
+                    let pane = cx.new(|cx| {
+                        PostgresPane::for_profile(&profile, saved, Link::Idle, secrets, window, cx)
+                    });
+                    cx.subscribe(&pane, move |_, event: &PaneEvent, _| match event {
+                        PaneEvent::Link(link) => watcher.borrow_mut().0.push(*link),
+                        PaneEvent::Catalog(snapshot) => {
+                            watcher.borrow_mut().1.push(snapshot.clone())
+                        }
+                        PaneEvent::Save(_) => {}
+                    })
+                    .detach();
+                    pane
+                })
+                .map_err(|_| "The fixture window closed.".to_string())?;
+            Ok::<_, String>((pane, seen))
+        };
+        let settle =
+            async |pane: &Entity<PostgresPane>, cx: &mut AsyncApp| -> Result<Link, String> {
+                let started = Instant::now();
+                loop {
+                    let state = cx.update(|cx| {
+                        let pane = pane.read(cx);
+                        (pane.pending.is_some(), pane.link)
+                    });
+                    if !state.0 && !matches!(state.1, Link::Idle | Link::Connecting { .. }) {
+                        return Ok(state.1);
+                    }
+                    if started.elapsed() > Duration::from_secs(20) {
+                        return Err("Timed out waiting for a project to settle.".into());
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                }
+            };
+        let activate = |pane: &Entity<PostgresPane>, active: bool, cx: &mut AsyncApp| {
+            cx.update_window(self.window, |_, window, cx| {
+                pane.update(cx, |pane, cx| pane.set_active(active, window, cx))
+            })
+            .map_err(|_| "The fixture window closed.".to_string())
+        };
+
+        // 1. Nothing saved: ask for the password, do not try an empty one.
+        let (first, first_seen) = open(profile(&port), None, cx)?;
+        activate(&first, true, cx)?;
+        let link = settle(&first, cx).await?;
+        let asked = cx.update(|cx| {
+            let pane = first.read(cx);
+            link == Link::NeedsPassword
+                && pane.session.is_none()
+                && !link.due(crate::supabase::store::now() + 3_600)
+        });
+        if !asked {
+            return Err(format!("A project without a saved password was {link:?}."));
+        }
+
+        // 2. Typing it connects, saves it, and announces the tables.
+        let typed = password.to_owned();
+        cx.update_window(self.window, |_, window, cx| {
+            first.update(cx, |pane, cx| {
+                pane.form
+                    .password
+                    .update(cx, |state, cx| state.set_value(typed, window, cx));
+                pane.connect(window, cx);
+            })
+        })
+        .map_err(|_| "The fixture window closed.".to_string())?;
+        let link = settle(&first, cx).await?;
+        if !link.is_online() {
+            return Err(format!("A project with its password was {link:?}."));
+        }
+        let key = endpoint(&port).keychain_key();
+        let stored = secrets
+            .read(&key)
+            .await
+            .map_err(|error| error.to_string())?;
+        if stored
+            .is_none_or(|(owner, secret)| owner != user || secret.as_slice() != password.as_bytes())
+        {
+            return Err("The typed password was not saved for the project.".into());
+        }
+        let snapshot = first_seen
+            .borrow()
+            .1
+            .last()
+            .cloned()
+            .ok_or("A live project did not announce its tables.")?;
+        if !snapshot
+            .tables
+            .iter()
+            .any(|t| t.schema == "Demo Space" && t.name == "Payloads")
+        {
+            return Err("The announced tables are missing the demo table.".into());
+        }
+        let links = first_seen.borrow().0.clone();
+        if !matches!(links.first(), Some(Link::Connecting { .. }))
+            || links.last() != Some(&Link::Online)
+        {
+            return Err(format!("Unexpected link sequence {links:?}."));
+        }
+
+        // 3. The next pane for the same project connects with the saved password.
+        let cached = Arc::new(snapshot);
+        let (second, _) = open(
+            profile(&port),
+            Some((cached.clone(), crate::supabase::store::now() - 120)),
+            cx,
+        )?;
+        let cached_shown = cx.update(|cx| second.read(cx).saved.is_some());
+        activate(&second, true, cx)?;
+        let link = settle(&second, cx).await?;
+        if !cached_shown || !link.is_online() {
+            return Err(format!("A project with a saved password was {link:?}."));
+        }
+
+        // 4. Unreachable: the last tables stay, and a project in the
+        //    background does not retry.
+        let (offline, offline_seen) = open(
+            profile(&closed_port.to_string()),
+            Some((cached.clone(), crate::supabase::store::now() - 60)),
+            cx,
+        )?;
+        let key = endpoint(&closed_port.to_string()).keychain_key();
+        secrets
+            .write(&key, user, password.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        activate(&offline, true, cx)?;
+        let link = settle(&offline, cx).await?;
+        activate(&offline, false, cx)?;
+        let kept = cx.update(|cx| {
+            let pane = offline.read(cx);
+            pane.saved
+                .as_ref()
+                .is_some_and(|saved| saved.snapshot.tables.len() == cached.tables.len())
+                && pane.session.is_none()
+        });
+        if !matches!(link, Link::Offline { attempts: 1, .. }) || !kept {
+            return Err(format!(
+                "An unreachable project was {link:?}, kept tables: {kept}."
+            ));
+        }
+        if offline_seen.borrow().0.last() != Some(&link) {
+            return Err("The offline state was not announced.".into());
+        }
+
+        // 5. A saved password the server rejects waits for the user.
+        let (rejected, _) = open(profile(&port), None, cx)?;
+        secrets
+            .write(
+                &endpoint(&port).keychain_key(),
+                user,
+                b"definitely-not-the-password",
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        activate(&rejected, true, cx)?;
+        let link = settle(&rejected, cx).await?;
+        if link != Link::NeedsPassword || link.due(crate::supabase::store::now() + 3_600) {
+            return Err(format!("A rejected saved password was {link:?}."));
         }
         Ok(())
     }

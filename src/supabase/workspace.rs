@@ -215,6 +215,19 @@ impl Workspace {
         })
     }
 
+    /// The project after the active one in list order, wrapping around, or
+    /// the first when none is active.
+    pub fn next_after_active(&self) -> Option<String> {
+        let next = match self.active.as_deref() {
+            Some(id) => {
+                let index = self.profiles.iter().position(|profile| profile.id == id);
+                index.map_or(0, |index| index + 1) % self.profiles.len().max(1)
+            }
+            None => 0,
+        };
+        self.profiles.get(next).map(|profile| profile.id.clone())
+    }
+
     /// Cycles to the next project in list order, starting from the first.
     pub fn next_project(&mut self) -> Option<Switched> {
         let next = match self.active.as_deref() {
