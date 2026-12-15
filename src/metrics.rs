@@ -30,6 +30,8 @@ pub enum Script {
     Check,
     #[cfg(feature = "trace")]
     PostgresFixture,
+    #[cfg(feature = "trace")]
+    KeychainFixture,
 }
 
 impl Script {
@@ -45,6 +47,8 @@ impl Script {
             ("check", []) => Some(Script::Check),
             #[cfg(feature = "trace")]
             ("postgres-fixture", []) => Some(Script::PostgresFixture),
+            #[cfg(feature = "trace")]
+            ("keychain-fixture", []) => Some(Script::KeychainFixture),
             ("idle", []) => Some(Script::Idle(60)),
             ("idle", [secs]) => Some(Script::Idle(*secs)),
             ("diagonal", []) => Some(Script::Diagonal(60, 0)),
@@ -150,6 +154,8 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         Script::Check => {}
         #[cfg(feature = "trace")]
         Script::PostgresFixture => {}
+        #[cfg(feature = "trace")]
+        Script::KeychainFixture => {}
         Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on
