@@ -17,6 +17,10 @@ tokio-postgres = "0.7"
 zeroize = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+url = "2.5.9"
 
 [features]
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
@@ -24,4 +28,4 @@ tokio-util = { version = "0.7", features = ["rt"] }
 trace = ["dep:gpui-pre"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros"] }
+tokio = { version = "1", features = ["macros", "net", "io-util"] }
