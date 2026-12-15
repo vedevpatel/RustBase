@@ -93,6 +93,8 @@ jobs:
         run: target/release/rustbase --script supabase-fixture
       - name: Project switcher keyboard flow
         run: target/release/rustbase --script switcher-fixture
+      - name: Application shell, launch screen and responsive drawer
+        run: target/release/rustbase --script shell-fixture
       - uses: actions/upload-artifact@v4
         if: always()
         with:

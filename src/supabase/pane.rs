@@ -35,6 +35,7 @@ use super::store::{Account, now};
 use super::token::AccessToken;
 use super::workspace::Workspace;
 use crate::postgres::{Endpoint, runtime};
+use crate::theme::text;
 
 #[cfg(feature = "trace")]
 mod fixture;
@@ -726,7 +727,7 @@ impl SupabasePane {
                     .w(px(440.))
                     .max_w_full()
                     .gap_3()
-                    .child(div().text_xl().child(title))
+                    .child(div().text_size(px(text::DIALOG)).child(title))
                     .child(div().text_sm().text_color(muted).child(
                         "RustBase lists your organizations and projects with a personal \
                              access token. It is kept in your OS keychain and sent only to \
@@ -1289,7 +1290,11 @@ impl SupabasePane {
             .p_6()
             .gap_3()
             .max_w(px(460.))
-            .child(div().text_lg().child("Enter a new access token"))
+            .child(
+                div()
+                    .text_size(px(text::DIALOG))
+                    .child("Enter a new access token"),
+            )
             .child(
                 div()
                     .text_sm()

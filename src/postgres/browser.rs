@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -16,9 +17,11 @@ use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::grid::{GridPane, GridSource};
+use crate::theme::{size, space, text};
+use crate::ui::icon;
 
 use super::connection::{
-    self, ConnectError, ConnectKind, Endpoint, Password, ReadError, Session, TablePage, TableRef,
+    self, ConnectError, ConnectKind, Endpoint, Password, ReadError, Session, TablePage,
 };
 use crate::supabase::cache::{CachedTable, CatalogSnapshot};
 use crate::supabase::credentials::SecretStore as _;
@@ -146,6 +149,8 @@ pub struct PostgresPane {
     editing: bool,
     saved: Option<Saved>,
     ticker: Option<Task<()>>,
+    /// Move focus into the grid when the next page arrives.
+    focus_grid_on_load: bool,
     cached_scroll: UniformListScrollHandle,
     /// The rows of the cached list built for the last frame, and the label
     /// of the last of them, for the fixture.
@@ -154,7 +159,7 @@ pub struct PostgresPane {
 }
 
 /// Height of one row in the cached table list.
-const CACHED_ROW: f32 = 28.;
+const CACHED_ROW: f32 = size::ROW;
 
 impl PostgresPane {
     /// How many tables the cached list holds, the rows it built for the last
@@ -201,6 +206,7 @@ impl PostgresPane {
             editing: false,
             saved: None,
             ticker: None,
+            focus_grid_on_load: false,
             cached_scroll: UniformListScrollHandle::new(),
             #[cfg(feature = "trace")]
             cached_built: Rc::default(),
@@ -583,8 +589,14 @@ impl PostgresPane {
                     preview_limit_reached: page.preview_limit_reached,
                     grid: cx.new(|cx| GridPane::from_source(page, window, cx)),
                 });
+                if std::mem::take(&mut self.focus_grid_on_load)
+                    && let Some(page) = &self.page
+                {
+                    window.focus(&page.grid.read(cx).focus_handle(cx), cx);
+                }
             }
             Err(error) => {
+                self.focus_grid_on_load = false;
                 if error.reconnect {
                     self.disconnect(cx);
                     self.link.lost(now());
@@ -603,7 +615,7 @@ impl PostgresPane {
         let busy = self.pending.is_some();
         let field = |label: &'static str, input: Input| {
             v_flex()
-                .gap_1()
+                .gap(px(space::XS))
                 .child(div().text_sm().child(label))
                 .child(input.aria_label(label).disabled(busy))
         };
@@ -618,7 +630,11 @@ impl PostgresPane {
                 v_flex()
                     .max_w(px(480.))
                     .gap_3()
-                    .child(div().text_xl().child("Connect to PostgreSQL"))
+                    .child(
+                        div()
+                            .text_size(px(text::DIALOG))
+                            .child("Connect to PostgreSQL"),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -694,60 +710,6 @@ impl PostgresPane {
             Alert::info("project-cached", text).banner()
         });
 
-        let tables = self.saved.as_ref().map(|saved| {
-            let snapshot = saved.snapshot.clone();
-            let count = snapshot.tables.len();
-            let list = if count == 0 {
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("No readable tables")
-                    .into_any_element()
-            } else {
-                // Only the rows in view are built, so a project with hundreds
-                // of tables draws as fast as one with a few.
-                #[cfg(feature = "trace")]
-                let built = self.cached_built.clone();
-                uniform_list("project-cached-tables", count, move |range, _, _| {
-                    #[cfg(feature = "trace")]
-                    if let Some(last) = range.end.checked_sub(1) {
-                        let table = &snapshot.tables[last];
-                        *built.borrow_mut() =
-                            (range.clone(), format!("{}.{}", table.schema, table.name));
-                    }
-                    range
-                        .map(|ix| {
-                            let table = &snapshot.tables[ix];
-                            div()
-                                .id(("cached-table", ix))
-                                .h(px(CACHED_ROW))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .truncate()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(format!("{}.{}", table.schema, table.name))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .track_scroll(&self.cached_scroll)
-                .size_full()
-                .into_any_element()
-            };
-            div()
-                .w(px(250.))
-                .h_full()
-                .min_h_0()
-                .flex_shrink_0()
-                .border_r_1()
-                .border_color(theme.border)
-                .p_2()
-                .child(list)
-        });
-
         let message = self.error.clone();
         let card = match self.link {
             Link::Connecting { attempts } => v_flex()
@@ -771,7 +733,11 @@ impl PostgresPane {
             Link::NeedsPassword => v_flex()
                 .gap_3()
                 .max_w(px(380.))
-                .child(div().text_lg().child("Database password needed"))
+                .child(
+                    div()
+                        .text_size(px(text::DIALOG))
+                        .child("Database password needed"),
+                )
                 .child(div().text_sm().text_color(muted).child(
                     message.unwrap_or_else(|| format!("Enter the password for {user} on {host}.")),
                 ))
@@ -876,7 +842,7 @@ impl PostgresPane {
                 .into_any_element(),
             Link::Idle | Link::Online => v_flex()
                 .gap_3()
-                .child(div().text_lg().child("Not connected"))
+                .child(div().text_size(px(text::DIALOG)).child("Not connected"))
                 .child(
                     div()
                         .text_sm()
@@ -895,192 +861,304 @@ impl PostgresPane {
                 .into_any_element(),
         };
 
-        v_flex().size_full().min_h_0().children(banner).child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .items_stretch()
-                .children(tables)
-                .child(div().flex_1().min_w_0().p_6().child(card)),
-        )
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .children(banner)
+            .child(div().flex_1().min_w_0().p_6().child(card))
     }
 
-    fn render_session(
-        &self,
-        session: &Session,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let busy = self.pending.is_some();
-        let border = cx.theme().border;
-        let table_buttons: Vec<_> =
-            session
-                .tables
-                .iter()
-                .enumerate()
-                .map(|(index, table)| {
-                    Button::new(("postgres-table", index))
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .selected(self.selected_table == Some(index))
-                        .label(table.label())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |pane, _, window, cx| {
-                            pane.load_page(index, 0, window, cx)
-                        }))
-                })
-                .collect();
-        let list = v_flex()
-            .id("postgres-tables")
-            .min_h_0()
-            .overflow_y_scroll()
-            .w(px(250.))
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(border)
-            .p_2()
-            .when(session.tables.is_empty(), |list| {
-                list.child("No readable tables")
-            })
-            .when(session.catalog_truncated, |list| {
-                list.child("Showing the first 1,000 tables")
-            })
-            .children(table_buttons);
-        let body = match self.selected_table {
-            Some(index) => self
-                .render_table(index, &session.tables[index], cx)
+    /// The work area of a live session: the open table, or a prompt to pick one.
+    /// The table list, its path, paging and connection details belong to the
+    /// window around it (see `catalog` and `status`).
+    fn render_session(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let body = match &self.page {
+            Some(page) => div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(page.grid.clone())
                 .into_any_element(),
             None => div()
                 .flex_1()
-                .p_4()
-                .child("Select a table to browse.")
+                .p(px(space::XL))
+                .text_color(muted)
+                .child(if self.pending.is_some() {
+                    "Loading rows…"
+                } else if self.session.as_ref().is_some_and(|s| s.tables.is_empty()) {
+                    "No readable tables."
+                } else {
+                    "Select a table to browse."
+                })
                 .into_any_element(),
         };
         v_flex()
             .size_full()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("Role: {} · Read-only · Verified TLS", session.role)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .when(self.profile_id.is_none(), |row| {
-                                row.child(
-                                    Button::new("save-postgres-project")
-                                        .small()
-                                        .label("Save as project")
-                                        .on_click(cx.listener(|pane, _, _, cx| {
-                                            if let Ok(endpoint) = pane.form.endpoint(cx) {
-                                                cx.emit(PaneEvent::Save(endpoint));
-                                            }
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("disconnect-postgres")
-                                    .small()
-                                    .label(if busy {
-                                        "Cancel and disconnect"
-                                    } else {
-                                        "Disconnect"
-                                    })
-                                    .on_click(cx.listener(|pane, _, _, cx| pane.disconnect(cx))),
-                            ),
-                    ),
-            )
             .children(
                 self.keychain_status
                     .map(|status| div().px_3().py_1().text_sm().child(status)),
             )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .items_stretch()
-                    .child(list)
-                    .child(body),
-            )
+            .child(body)
     }
+}
 
-    fn render_table(
-        &self,
-        index: usize,
-        table: &TableRef,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+/// What the shell runs after a table is chosen from the drawer.
+pub type OnOpen = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// What the window around a project needs from its pane: the table list,
+/// the open table and the figures for the status bar.
+pub struct Status {
+    /// "Verified TLS · role" while a session is live.
+    pub connection: Option<String>,
+    pub busy: bool,
+    /// A note about the rows on screen.
+    pub caption: Option<&'static str>,
+    pub pages: Option<Pages>,
+    /// Whether the open table can be reloaded.
+    pub can_refresh: bool,
+    /// A manual connection that could be kept as a project.
+    pub can_save: bool,
+    /// Whether there is a session to close.
+    pub can_disconnect: bool,
+}
+
+pub struct Pages {
+    pub label: String,
+    /// Previous and next are shown only when the table has a stable order.
+    pub paged: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub limit_reached: bool,
+}
+
+impl PostgresPane {
+    pub fn status(&self) -> Status {
+        let connection = self
+            .session
+            .as_ref()
+            .map(|session| format!("Verified TLS · {}", session.role));
         let busy = self.pending.is_some();
-        let mut body = v_flex().flex_1().min_h_0().min_w_0();
-        let status = if busy {
-            "Loading rows…"
-        } else {
-            "Cells preview up to 512 characters"
-        };
-        body = body.child(
-            v_flex()
-                .px_3()
-                .py_2()
-                .gap_1()
-                .child(div().truncate().child(table.label()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(status),
-                ),
-        );
-        if let Some(page) = &self.page {
-            let range = match (page.rows, page.ordered) {
+        let pages = self.page.as_ref().map(|page| {
+            let label = match (page.rows, page.ordered) {
                 (0, _) => "No visible rows".into(),
                 (rows, false) => format!("{rows} rows · preview without a readable primary key"),
                 (rows, true) => format!("Rows {}–{}", page.offset + 1, page.offset + rows),
             };
-            let prev = page.offset.saturating_sub(page.limit);
-            let next = page.offset + page.limit;
-            body = body
-                .child(
-                    h_flex()
-                        .px_3()
-                        .pb_2()
-                        .gap_2()
-                        .child(div().text_sm().child(range))
-                        .when(page.preview_limit_reached, |bar| {
-                            bar.child(div().text_sm().child("Preview limit reached"))
-                        })
-                        .when(page.ordered, |bar| {
-                            bar.child(
-                                Button::new("postgres-previous")
-                                    .small()
-                                    .label("Previous")
-                                    .disabled(busy || page.offset == 0)
-                                    .on_click(cx.listener(move |pane, _, window, cx| {
-                                        pane.load_page(index, prev, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("postgres-next")
-                                    .small()
-                                    .label("Next")
-                                    .disabled(busy || !page.has_more)
-                                    .on_click(cx.listener(move |pane, _, window, cx| {
-                                        pane.load_page(index, next, window, cx)
-                                    })),
-                            )
-                        }),
-                )
-                .child(div().flex_1().min_h_0().min_w_0().child(page.grid.clone()));
+            Pages {
+                label,
+                paged: page.ordered,
+                can_go_back: !busy && page.offset > 0,
+                can_go_forward: !busy && page.has_more,
+                limit_reached: page.preview_limit_reached,
+            }
+        });
+        Status {
+            caption: match (&self.session, busy, &self.page) {
+                (None, ..) => None,
+                (_, true, _) => Some("Loading rows…"),
+                (_, _, Some(_)) => Some("Cells preview up to 512 characters"),
+                _ => None,
+            },
+            connection,
+            busy,
+            pages,
+            can_refresh: self.session.is_some() && !busy && self.selected_table.is_some(),
+            can_save: self.session.is_some() && self.profile_id.is_none(),
+            can_disconnect: self.session.is_some() || busy,
         }
-        body
+    }
+
+    pub fn link(&self) -> Link {
+        self.link
+    }
+
+    /// How many tables the list holds, live or saved.
+    pub fn table_count(&self) -> Option<usize> {
+        match (&self.session, &self.saved) {
+            (Some(session), _) => Some(session.tables.len()),
+            (None, Some(saved)) => Some(saved.snapshot.tables.len()),
+            _ => None,
+        }
+    }
+
+    /// The schema and name of the open table.
+    pub fn open_table(&self) -> Option<(&str, &str)> {
+        let table = self.session.as_ref()?.tables.get(self.selected_table?)?;
+        Some((table.schema(), table.name()))
+    }
+
+    /// Reloads the open table where the reader is.
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(index), Some(page)) = (self.selected_table, &self.page) {
+            let offset = page.offset;
+            self.load_page(index, offset, window, cx);
+        }
+    }
+
+    pub fn step_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(index), Some(page)) = (self.selected_table, &self.page) {
+            let offset = if forward {
+                page.offset + page.limit
+            } else {
+                page.offset.saturating_sub(page.limit)
+            };
+            self.load_page(index, offset, window, cx);
+        }
+    }
+
+    /// Ends the session, or cancels one being opened.
+    pub fn close_session(&mut self, cx: &mut Context<Self>) {
+        self.disconnect(cx);
+    }
+
+    /// Asks the app to keep this manual connection as a project.
+    pub fn request_save(&mut self, cx: &mut Context<Self>) {
+        if self.profile_id.is_none()
+            && let Ok(endpoint) = self.form.endpoint(cx)
+        {
+            cx.emit(PaneEvent::Save(endpoint));
+        }
+    }
+
+    /// Whether this pane is the manual form with no session.
+    pub fn is_form(&self) -> bool {
+        self.session.is_none() && (self.profile_id.is_none() || self.editing)
+    }
+
+    /// The table list for the sidebar. Live tables open on click; the saved
+    /// list from the last session is for reading only.
+    pub fn catalog(&self, on_open: Option<OnOpen>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let note = |message: &'static str| {
+            div()
+                .px(px(space::M))
+                .py(px(space::S))
+                .text_size(px(text::META))
+                .text_color(muted)
+                .child(message)
+        };
+        if let Some(session) = &self.session {
+            let count = session.tables.len();
+            if count == 0 {
+                return note("No readable tables").into_any_element();
+            }
+            let truncated = session.catalog_truncated;
+            // Only the rows in view are built, so opening or resizing the
+            // sidebar costs the same for 1,000 tables as for ten.
+            let list = uniform_list(
+                "postgres-tables",
+                count,
+                cx.processor(move |pane, range: std::ops::Range<usize>, _, cx| {
+                    let Some(session) = pane.session.as_ref() else {
+                        return Vec::new();
+                    };
+                    let busy = pane.pending.is_some();
+                    let selected = pane.selected_table;
+                    range
+                        .filter_map(|index| {
+                            let table = session.tables.get(index)?;
+                            Some(
+                                Button::new(("postgres-table", index))
+                                    .ghost()
+                                    .w_full()
+                                    .h(px(size::ROW))
+                                    .px(px(space::S))
+                                    .selected(selected == Some(index))
+                                    .disabled(busy)
+                                    .accessibility_label(table.label())
+                                    .on_click({
+                                        let on_open = on_open.clone();
+                                        cx.listener(move |pane, _, window, cx| {
+                                            pane.load_page(index, 0, window, cx);
+                                            // From the drawer, the grid takes focus once it has rows.
+                                            if let Some(on_open) = &on_open {
+                                                pane.focus_grid_on_load = true;
+                                                on_open(window, cx);
+                                            }
+                                        })
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(px(space::S))
+                                            .items_center()
+                                            .child(icon(IconName::Table).text_color(muted))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(text::BODY))
+                                                    .text_left()
+                                                    .child(table.label()),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.cached_scroll)
+            .flex_1()
+            .min_h_0()
+            .w_full();
+            return v_flex()
+                .id("postgres-tables")
+                .size_full()
+                .min_h_0()
+                .p(px(space::S))
+                .child(list)
+                .when(truncated, |column| {
+                    column.child(note("Showing the first 1,000 tables"))
+                })
+                .into_any_element();
+        }
+        if let Some(saved) = &self.saved {
+            let snapshot = saved.snapshot.clone();
+            let count = snapshot.tables.len();
+            if count == 0 {
+                return note("No readable tables").into_any_element();
+            }
+            // Only the rows in view are built, so a project with hundreds
+            // of tables draws as fast as one with a few.
+            #[cfg(feature = "trace")]
+            let built = self.cached_built.clone();
+            return uniform_list("project-cached-tables", count, move |range, _, _| {
+                #[cfg(feature = "trace")]
+                if let Some(last) = range.end.checked_sub(1) {
+                    let table = &snapshot.tables[last];
+                    *built.borrow_mut() =
+                        (range.clone(), format!("{}.{}", table.schema, table.name));
+                }
+                range
+                    .map(|ix| {
+                        let table = &snapshot.tables[ix];
+                        h_flex()
+                            .id(("cached-table", ix))
+                            .h(px(CACHED_ROW))
+                            .px(px(space::M))
+                            .gap(px(space::S))
+                            .items_center()
+                            .text_size(px(text::BODY))
+                            .text_color(muted)
+                            .child(icon(IconName::Table))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("{}.{}", table.schema, table.name)),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .track_scroll(&self.cached_scroll)
+            .size_full()
+            .p(px(space::S))
+            .into_any_element();
+        }
+        note("No tables yet").into_any_element()
     }
 }
 
@@ -1098,7 +1176,7 @@ impl Render for PostgresPane {
             });
         }
         let content = match &self.session {
-            Some(session) => self.render_session(session, cx).into_any_element(),
+            Some(_) => self.render_session(cx).into_any_element(),
             None if self.profile_id.is_some() && !self.editing => {
                 self.render_project_status(cx).into_any_element()
             }

@@ -1,0 +1,108 @@
+//! Small shared pieces of the visual language. Anything used by more than one
+//! screen lives here; one-off layout stays with its screen.
+
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
+use gpui_kit::*;
+
+use crate::supabase::workspace::Link;
+use crate::theme::{Tone, size, text};
+
+/// A 16 px outline icon in the current text color.
+pub fn icon(name: IconName) -> Icon {
+    Icon::new(name).size(px(size::ICON))
+}
+
+/// Digits of equal width (OpenType `tnum`), for any number that changes or
+/// lines up with others.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// A filled status dot. Callers always pair it with a text label.
+pub fn dot(tone: Tone, cx: &App) -> Div {
+    div()
+        .size(px(6.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(tone.color(cx))
+}
+
+/// The stacked-layer mark with the product name.
+pub fn wordmark(cx: &App) -> impl IntoElement {
+    let accent = cx.theme().primary;
+    h_flex()
+        .gap_2()
+        .items_center()
+        .text_color(accent)
+        .child(icon(IconName::Layers).size(px(22.)))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("RustBase"),
+        )
+}
+
+/// What to show for a project's connection, with the tone of its dot.
+pub fn link_status(link: Link) -> (Tone, &'static str) {
+    match link {
+        Link::Idle => (Tone::Neutral, "Not connected"),
+        Link::Online => (Tone::Connected, "Connected"),
+        Link::Connecting { .. } => (Tone::Neutral, "Connecting…"),
+        Link::Offline { .. } => (Tone::Warning, "Offline"),
+        Link::NeedsPassword => (Tone::Warning, "Password needed"),
+        Link::Misconfigured => (Tone::Warning, "Check settings"),
+    }
+}
+
+/// Button text at the standard 13 px. The stock button sizes its own label at
+/// 14 px, so ours goes in as content instead of `label`; give the button an
+/// `accessibility_label` so it is still announced by name.
+pub fn button_text(label: impl Into<SharedString>) -> Div {
+    div().text_size(px(text::BODY)).child(label.into())
+}
+
+/// Secondary text: 12 px in the secondary color.
+pub fn meta(cx: &App) -> Div {
+    div()
+        .text_size(px(text::META))
+        .text_color(cx.theme().muted_foreground)
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: that would bring GPUI's own `test` attribute into scope.
+    use super::{Link, Tone, link_status};
+
+    #[test]
+    fn every_link_state_has_words_and_a_tone() {
+        let states = [
+            Link::Idle,
+            Link::Online,
+            Link::Connecting { attempts: 0 },
+            Link::Offline {
+                attempts: 1,
+                retry_at: 0,
+            },
+            Link::NeedsPassword,
+            Link::Misconfigured,
+        ];
+        for link in states {
+            let (_, label) = link_status(link);
+            assert!(!label.is_empty());
+        }
+        assert_eq!(link_status(Link::Online), (Tone::Connected, "Connected"));
+        assert_eq!(link_status(Link::Idle), (Tone::Neutral, "Not connected"));
+        assert_eq!(
+            link_status(Link::Offline {
+                attempts: 1,
+                retry_at: 0
+            })
+            .0,
+            Tone::Warning
+        );
+    }
+}
