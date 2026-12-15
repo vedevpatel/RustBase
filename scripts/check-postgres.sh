@@ -19,6 +19,13 @@ done
 fixture=$(mktemp -d /tmp/rustbase-postgres.XXXXXX)
 container=
 cleanup() {
+    local status=$?
+    # The server log is deleted with the fixture, so show its end when a run
+    # fails. It holds no secrets: the fixture is disposable and logs no passwords.
+    if [[ $status -ne 0 && -f "$fixture/server.log" ]]; then
+        echo "--- PostgreSQL server log, last 80 lines ---" >&2
+        tail -n 80 "$fixture/server.log" >&2
+    fi
     if [[ -n "$container" ]]; then
         docker stop --time 3 "$container" >/dev/null 2>&1 || true
         docker rm -v "$container" >/dev/null 2>&1 || true
@@ -142,7 +149,7 @@ if [[ $# -gt 0 ]]; then
     "$@"
 else
     cargo test --locked --color never postgres::connection::tests:: -- --ignored | tee "$fixture/results"
-    for test in browses_postgres_over_verified_tls recovers_from_interrupted_reads; do
+    for test in browses_postgres_over_verified_tls recovers_from_interrupted_reads classifies_connection_failures; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2
             exit 1
