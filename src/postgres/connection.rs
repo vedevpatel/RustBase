@@ -1,0 +1,792 @@
+use std::fs::File;
+use std::io::Read as _;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use native_tls::{Certificate, TlsConnector};
+use postgres_native_tls::MakeTlsConnector;
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::AbortHandle;
+use tokio_postgres::{Client, Config, config::SslMode};
+use tokio_util::task::AbortOnDropHandle;
+use zeroize::Zeroizing;
+
+use crate::grid::{Cell, GridSource};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// Leave the server's 10s statement timeout active as a backstop. The client
+// limit covers the whole read, including transaction setup and network I/O.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_TABLES: usize = 1_000;
+const MAX_PREVIEW_ROWS: usize = 10_000;
+const MAX_CELL_CHARS: usize = 512;
+
+const TABLES_SQL: &str = "
+    SELECT c.oid, n.nspname::text, c.relname::text
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p')
+      AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+      AND has_schema_privilege(n.oid, 'USAGE')
+      AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))
+    ORDER BY n.nspname, c.relname
+    LIMIT $1
+";
+
+const COLUMNS_SQL: &str = "
+    WITH primary_key AS (
+        SELECT array_agg(k.attnum ORDER BY k.position) AS columns
+        FROM pg_index i
+        CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
+        WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid
+          AND k.position <= i.indnkeyatts
+    )
+    SELECT a.attname::text, t.typcategory = 'N',
+           array_position(primary_key.columns, a.attnum),
+           coalesce(cardinality(primary_key.columns), 0)
+    FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    CROSS JOIN primary_key
+    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+      AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
+    ORDER BY a.attnum
+";
+
+pub(super) fn runtime() -> Result<&'static Runtime, String> {
+    static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .thread_name("rustbase-postgres")
+                .worker_threads(2)
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| "Could not start PostgreSQL workers.".into())
+}
+
+pub(super) struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Endpoint {
+    pub fn validate(&self) -> Result<(), String> {
+        let dns_name = !self.host.is_empty()
+            && self
+                .host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        if !dns_name && self.host.parse::<IpAddr>().is_err() {
+            return Err("Enter a single PostgreSQL hostname or IP address.".into());
+        }
+        if self.port == 0 {
+            return Err("Enter a port from 1 to 65535.".into());
+        }
+        if self.database.is_empty() || self.user.is_empty() {
+            return Err("Enter a database name and PostgreSQL user.".into());
+        }
+        Ok(())
+    }
+
+    // GPUI's Keychain lookup is by server key. Length-prefix every text
+    // field so different endpoints and users cannot share the same entry.
+    pub fn keychain_key(&self) -> String {
+        format!(
+            "rustbase-postgres:{}:{}:{}:{}:{}:{}:{}",
+            self.host.len(),
+            self.host,
+            self.port,
+            self.database.len(),
+            self.database,
+            self.user.len(),
+            self.user
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TableRef {
+    oid: u32,
+    schema: String,
+    name: String,
+}
+
+impl TableRef {
+    pub fn label(&self) -> String {
+        format!("{}.{}", self.schema, self.name)
+    }
+}
+
+pub(super) struct Session {
+    pub reader: Arc<ReadConnection>,
+    pub role: String,
+    pub tables: Vec<TableRef>,
+    pub catalog_truncated: bool,
+    #[cfg(feature = "trace")]
+    pub connected_at: std::time::Instant,
+    #[cfg(feature = "trace")]
+    pub catalog_ready_at: std::time::Instant,
+    _driver: AbortOnDropHandle<()>,
+}
+
+impl Session {
+    pub async fn connect(
+        endpoint: &Endpoint,
+        password: &[u8],
+    ) -> Result<(Self, oneshot::Receiver<()>), String> {
+        tokio::time::timeout(CONNECT_TIMEOUT, Self::open(endpoint, password))
+            .await
+            .map_err(|_| "The PostgreSQL connection timed out.".to_string())?
+    }
+
+    async fn open(
+        endpoint: &Endpoint,
+        password: &[u8],
+    ) -> Result<(Self, oneshot::Receiver<()>), String> {
+        let ca_file = endpoint.ca_file.clone();
+        let tls = tokio::task::spawn_blocking(move || tls_connector(ca_file.as_deref()))
+            .await
+            .map_err(|_| "Could not initialize PostgreSQL TLS.".to_string())??;
+        let mut config = Config::new();
+        config
+            .host(&endpoint.host)
+            .port(endpoint.port)
+            .dbname(&endpoint.database)
+            .user(&endpoint.user)
+            .application_name("RustBase")
+            .ssl_mode(SslMode::Require)
+            .connect_timeout(CONNECT_TIMEOUT);
+        if !password.is_empty() {
+            config.password(password);
+        }
+
+        let (mut client, connection) = config.connect(tls).await.map_err(connect_error)?;
+        #[cfg(feature = "trace")]
+        let connected_at = std::time::Instant::now();
+        let (ended, connection_ended) = oneshot::channel();
+        let driver = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = connection.await;
+            let _ = ended.send(());
+        }));
+
+        let (role, tables, catalog_truncated) =
+            tokio::time::timeout(QUERY_TIMEOUT, discover_catalog(&mut client))
+                .await
+                .map_err(|_| "PostgreSQL schema discovery timed out.".to_string())??;
+        let session = Self {
+            reader: Arc::new(ReadConnection {
+                client: Mutex::new(client),
+                driver: driver.abort_handle(),
+                retired: AtomicBool::new(false),
+            }),
+            role,
+            tables,
+            catalog_truncated,
+            #[cfg(feature = "trace")]
+            connected_at,
+            #[cfg(feature = "trace")]
+            catalog_ready_at: std::time::Instant::now(),
+            _driver: driver,
+        };
+        Ok((session, connection_ended))
+    }
+}
+
+pub(super) struct ReadConnection {
+    client: Mutex<Client>,
+    driver: AbortHandle,
+    retired: AtomicBool,
+}
+
+#[derive(Debug)]
+pub(super) struct ReadError {
+    pub message: String,
+    pub reconnect: bool,
+}
+
+impl ReadError {
+    pub fn disconnected(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reconnect: true,
+        }
+    }
+
+    fn postgres(action: &str, err: tokio_postgres::Error) -> Self {
+        let reconnect = err.code().is_none_or(|code| {
+            code.code().starts_with("08")
+                || matches!(code.code(), "57014" | "57P01" | "57P02" | "57P03")
+        });
+        Self {
+            message: query_error(action, err),
+            reconnect,
+        }
+    }
+}
+
+impl ReadConnection {
+    pub async fn load_page(&self, table: &TableRef, offset: usize) -> Result<TablePage, ReadError> {
+        self.run(QUERY_TIMEOUT, TablePage::load(&self.client, table, offset))
+            .await
+    }
+
+    async fn run<T>(
+        &self,
+        deadline: Duration,
+        read: impl Future<Output = Result<T, ReadError>>,
+    ) -> Result<T, ReadError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ReadError::disconnected(
+                "The PostgreSQL connection has closed.",
+            ));
+        }
+        let mut guard = RetireOnDrop(Some(self));
+        let result = tokio::time::timeout(deadline, read)
+            .await
+            .unwrap_or_else(|_| Err(ReadError::disconnected("The PostgreSQL read timed out.")));
+        if !result.as_ref().is_err_and(|error| error.reconnect) {
+            guard.0 = None;
+        }
+        result
+    }
+}
+
+/// Dropping a query future can leave an outstanding request on the wire.
+/// Retire that transport before a subsequent request can use it.
+struct RetireOnDrop<'a>(Option<&'a ReadConnection>);
+
+impl Drop for RetireOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0 {
+            connection.retired.store(true, Ordering::Release);
+            connection.driver.abort();
+        }
+    }
+}
+
+async fn discover_catalog(client: &mut Client) -> Result<(String, Vec<TableRef>, bool), String> {
+    client
+        .batch_execute(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+             SET search_path TO pg_catalog;
+             SET statement_timeout TO '10s';",
+        )
+        .await
+        .map_err(|err| query_error("Could not set up the read-only session", err))?;
+    let transaction = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|err| query_error("Could not start a read-only transaction", err))?;
+    let settings = transaction
+        .query_one(
+            "SELECT current_user::text, current_setting('transaction_read_only')",
+            &[],
+        )
+        .await
+        .map_err(|err| query_error("Could not verify the read-only session", err))?;
+    let role = settings.get(0);
+    if settings.get::<_, &str>(1) != "on" {
+        return Err("PostgreSQL did not confirm read-only mode.".into());
+    }
+
+    let limit = (MAX_TABLES + 1) as i64;
+    let rows = transaction
+        .query(TABLES_SQL, &[&limit])
+        .await
+        .map_err(|err| query_error("Could not list tables", err))?;
+    let catalog_truncated = rows.len() > MAX_TABLES;
+    let tables = rows
+        .into_iter()
+        .take(MAX_TABLES)
+        .map(|row| TableRef {
+            oid: row.get(0),
+            schema: row.get(1),
+            name: row.get(2),
+        })
+        .collect();
+    transaction
+        .commit()
+        .await
+        .map_err(|err| query_error("Could not finish reading the table catalog", err))?;
+    Ok((role, tables, catalog_truncated))
+}
+
+fn tls_connector(ca_file: Option<&Path>) -> Result<MakeTlsConnector, String> {
+    let mut builder = TlsConnector::builder();
+    if let Some(path) = ca_file {
+        const MAX_PEM_BYTES: u64 = 128 * 1024;
+        let regular_file = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file());
+        if !regular_file {
+            return Err("The TLS CA path must point to a readable PEM certificate.".into());
+        }
+        let mut pem = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(MAX_PEM_BYTES + 1).read_to_end(&mut pem))
+            .map_err(|_| "Could not read the TLS CA certificate.".to_string())?;
+        if pem.len() as u64 > MAX_PEM_BYTES {
+            return Err("The TLS CA certificate exceeds 128 KiB.".into());
+        }
+        let ca = Certificate::from_pem(&pem)
+            .map_err(|_| "The TLS CA file must contain a PEM certificate.".to_string())?;
+        builder.add_root_certificate(ca);
+    }
+    builder
+        .build()
+        .map(MakeTlsConnector::new)
+        .map_err(|_| "Could not initialize verified TLS.".into())
+}
+
+fn connect_error(err: tokio_postgres::Error) -> String {
+    use tokio_postgres::error::SqlState;
+    match err.code() {
+        Some(&SqlState::INVALID_PASSWORD | &SqlState::INVALID_AUTHORIZATION_SPECIFICATION) => {
+            "PostgreSQL rejected the login. Check the user and password.".into()
+        }
+        Some(&SqlState::INVALID_CATALOG_NAME) => "PostgreSQL could not find that database.".into(),
+        Some(_) => query_error("PostgreSQL rejected the connection", err),
+        None => "Could not connect over verified TLS. Check the address, certificate and hostname."
+            .into(),
+    }
+}
+
+fn query_error(action: &str, err: tokio_postgres::Error) -> String {
+    match err.code() {
+        Some(code) => format!("{action} (SQLSTATE {}).", code.code()),
+        None => format!("{action}. The PostgreSQL connection may have closed."),
+    }
+}
+
+struct PreviewColumn {
+    name: String,
+    numeric: bool,
+}
+
+pub(super) struct TablePage {
+    columns: Vec<PreviewColumn>,
+    rows: Vec<Vec<Cell>>,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+    pub ordered: bool,
+    pub preview_limit_reached: bool,
+}
+
+impl TablePage {
+    async fn load(
+        client: &Mutex<Client>,
+        table: &TableRef,
+        offset: usize,
+    ) -> Result<Self, ReadError> {
+        let mut client = client.lock().await;
+        let transaction = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|err| ReadError::postgres("Could not start a read-only transaction", err))?;
+        let metadata = transaction
+            .query(COLUMNS_SQL, &[&table.oid])
+            .await
+            .map_err(|err| ReadError::postgres("Could not list columns", err))?;
+        let mut key = Vec::new();
+        let columns: Vec<_> = metadata
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                if let Some(position) = row.get::<_, Option<i32>>(2) {
+                    key.push((position, index));
+                }
+                PreviewColumn {
+                    name: row.get(0),
+                    numeric: row.get(1),
+                }
+            })
+            .collect();
+        if columns.is_empty() {
+            return Err(ReadError {
+                message: "This table has no readable columns.".into(),
+                reconnect: false,
+            });
+        }
+        key.sort_unstable();
+        let key_len: i32 = metadata[0].get(3);
+        let ordered = key_len > 0 && key.len() == key_len as usize;
+        // Bound the number of cells as well as the per-cell preview. Regular
+        // tables get 100 rows; very wide tables get smaller pages.
+        let limit = (6_400 / columns.len()).clamp(1, 100);
+        let names: Vec<_> = columns
+            .iter()
+            .map(|column| identifier(&column.name))
+            .collect();
+        let previews = names
+            .iter()
+            .map(|name| format!("left(source.{name}::text, {})", MAX_CELL_CHARS + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let schema = identifier(&table.schema);
+        let name = identifier(&table.name);
+        let order = if ordered {
+            let keys = key
+                .into_iter()
+                .map(|(_, index)| format!("source.{}", names[index]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ORDER BY {keys}")
+        } else {
+            String::new()
+        };
+        // Apply the page boundary before formatting large values, so rows
+        // skipped by OFFSET never pass through the text preview conversion.
+        let readable_columns = names.join(", ");
+        let select = format!(
+            "SELECT {previews} FROM (
+                SELECT {readable_columns} FROM {schema}.{name} AS source{order} LIMIT $1 OFFSET $2
+             ) AS source{order}"
+        );
+        let offset = if ordered {
+            offset.min(MAX_PREVIEW_ROWS - 1)
+        } else {
+            0
+        };
+        let page_rows = limit.min(MAX_PREVIEW_ROWS - offset);
+        let result = transaction
+            .query(&select, &[&((page_rows + 1) as i64), &(offset as i64)])
+            .await
+            .map_err(|err| ReadError::postgres("Could not load rows", err))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ReadError::postgres("Could not finish reading rows", err))?;
+        let more_rows = ordered && result.len() > page_rows;
+        let preview_limit_reached = more_rows && offset + page_rows == MAX_PREVIEW_ROWS;
+        let has_more = more_rows && !preview_limit_reached;
+        let rows = result
+            .iter()
+            .take(page_rows)
+            .map(|row| {
+                (0..columns.len())
+                    .map(|index| match row.get::<_, Option<&str>>(index) {
+                        Some(text) => Cell::Text(preview(text)),
+                        None => Cell::Null,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            columns,
+            rows,
+            offset,
+            limit,
+            has_more,
+            ordered,
+            preview_limit_reached,
+        })
+    }
+}
+
+impl GridSource for TablePage {
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn column_name(&self, col: usize) -> &str {
+        &self.columns[col].name
+    }
+
+    fn numeric(&self, col: usize) -> bool {
+        self.columns[col].numeric
+    }
+
+    fn cell(&self, row: usize, col: usize) -> Cell {
+        self.rows[row][col].clone()
+    }
+}
+
+fn identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn preview(text: &str) -> String {
+    match text.char_indices().nth(MAX_CELL_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+pub(super) type Password = Zeroizing<Vec<u8>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_catalog_identifiers_and_bounds_unicode_previews() {
+        assert_eq!(identifier("demo.\"table\""), "\"demo.\"\"table\"\"\"");
+        let text = "🦀".repeat(MAX_CELL_CHARS);
+        assert_eq!(preview(&text), text);
+        assert_eq!(preview(&format!("{text}🦀")), format!("{text}…"));
+    }
+
+    fn fixture_endpoint() -> Endpoint {
+        Endpoint {
+            host: "localhost".into(),
+            port: std::env::var("RUSTBASE_TEST_PG_PORT")
+                .unwrap()
+                .parse()
+                .unwrap(),
+            database: "postgres".into(),
+            user: "rustbase_reader".into(),
+            ca_file: Some(std::env::var_os("RUSTBASE_TEST_PG_CA").unwrap().into()),
+        }
+    }
+
+    fn fixture_password() -> Password {
+        Password::new(
+            std::env::var("RUSTBASE_TEST_PG_PASSWORD")
+                .unwrap()
+                .into_bytes(),
+        )
+    }
+
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn browses_postgres_over_verified_tls() {
+        let mut endpoint = fixture_endpoint();
+        let password = fixture_password();
+        runtime().unwrap().block_on(async {
+            let (session, ended) = Session::connect(&endpoint, &password).await.unwrap();
+            assert_eq!(session.role, "rustbase_reader");
+            assert!(!session.catalog_truncated);
+            {
+                let client = session.reader.client.lock().await;
+                let tls = client
+                    .query_one(
+                        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert!(tls.get::<_, bool>(0));
+                let write = client
+                    .execute(
+                        "INSERT INTO \"Demo Space\".\"Events \"\"archive\"\"\" (id) VALUES (999)",
+                        &[],
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    write.code(),
+                    Some(&tokio_postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION)
+                );
+            }
+            let table = session
+                .tables
+                .iter()
+                .find(|table| table.name == "Events \"archive\"")
+                .unwrap();
+            let page = session.reader.load_page(table, 0).await.unwrap();
+            assert_eq!(page.row_count(), 100);
+            assert_eq!(page.column_count(), 3);
+            assert_eq!(page.column_name(0), "id");
+            assert!(page.numeric(0) && page.has_more && page.ordered);
+            assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
+            assert_eq!(page.cell(0, 1), Cell::Null);
+            assert_eq!(page.cell(1, 1), Cell::Text(String::new()));
+            assert_eq!(page.cell(2, 1).text().chars().count(), MAX_CELL_CHARS + 1);
+            let end = session.reader.load_page(table, 200).await.unwrap();
+            assert_eq!(end.cell(0, 0), Cell::Text("201".into()));
+            assert_eq!(end.row_count(), 4); // Row 205 is hidden by the role's policy.
+            assert!(!end.has_more);
+
+            let restricted = session
+                .tables
+                .iter()
+                .find(|table| table.name == "Restricted")
+                .unwrap();
+            let page = session.reader.load_page(restricted, 0).await.unwrap();
+            assert_eq!(page.column_count(), 1);
+            assert_eq!(page.column_name(0), "public_value");
+            assert_eq!(page.row_count(), 1);
+            assert_eq!(page.cell(0, 0), Cell::Text("visible".into()));
+            assert!(!page.has_more && !page.ordered);
+            assert!(
+                !session
+                    .tables
+                    .iter()
+                    .any(|table| table.name == "Other session")
+            );
+
+            let empty = session
+                .reader
+                .load_page(table_named(&session, "Empty"), 0)
+                .await
+                .unwrap();
+            assert_eq!(empty.row_count(), 0);
+            assert_eq!(empty.column_count(), 2);
+            assert!(empty.ordered && !empty.has_more);
+
+            let payloads = session
+                .reader
+                .load_page(table_named(&session, "Payloads"), 0)
+                .await
+                .unwrap();
+            assert_eq!(payloads.row_count(), 100);
+            let json = payloads.cell(0, 1).text();
+            assert!(json.starts_with("{\"large\": \"🦀") && json.ends_with('…'));
+            assert_eq!(json.chars().count(), MAX_CELL_CHARS + 1);
+            let bytes = payloads.cell(0, 2).text();
+            assert!(bytes.starts_with("\\x00ab") && bytes.ends_with('…'));
+            assert_eq!(bytes.chars().count(), MAX_CELL_CHARS + 1);
+
+            let table = table_named(&session, "Wide");
+            let page = session.reader.load_page(table, 0).await.unwrap();
+            assert_eq!((page.row_count(), page.column_count()), (50, 128));
+            assert!(page.has_more);
+            let end = session.reader.load_page(table, 100).await.unwrap();
+            assert_eq!(end.row_count(), 20);
+            assert_eq!(end.cell(0, 0), Cell::Text("101".into()));
+            assert!(!end.has_more);
+
+            let table = table_named(&session, "Composite");
+            let page = session.reader.load_page(table, 0).await.unwrap();
+            assert_eq!(key_at(&page, 0), ("1".into(), "1".into()));
+            assert_eq!(key_at(&page, 99), ("2".into(), "25".into()));
+            let next = session.reader.load_page(table, 100).await.unwrap();
+            assert_eq!(key_at(&next, 0), ("2".into(), "26".into()));
+            assert_eq!(key_at(&next, 99), ("3".into(), "50".into()));
+
+            drop(session);
+            tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .unwrap()
+                .unwrap_err();
+
+            endpoint.host = "127.0.0.1".into();
+            assert!(Session::connect(&endpoint, &password).await.is_err());
+            endpoint.host = "localhost".into();
+            endpoint.ca_file = None;
+            assert!(Session::connect(&endpoint, &password).await.is_err());
+        });
+    }
+    fn table_named<'a>(session: &'a Session, name: &str) -> &'a TableRef {
+        session
+            .tables
+            .iter()
+            .find(|table| table.name == name)
+            .unwrap()
+    }
+
+    fn key_at(page: &TablePage, row: usize) -> (String, String) {
+        (page.cell(row, 1).text(), page.cell(row, 0).text())
+    }
+
+    // Relay a real TLS handshake, then keep the sockets open while dropping
+    // traffic or explicitly close them to simulate an interrupted network.
+    async fn pausable_proxy(
+        port: u16,
+    ) -> (
+        u16,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+        AbortOnDropHandle<()>,
+    ) {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listen_port = listener.local_addr().unwrap().port();
+        let (pause, paused) = oneshot::channel();
+        let (ack, acknowledged) = oneshot::channel();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => (),
+                Ok(()) = paused => {
+                    let _ = ack.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+        }));
+        (listen_port, pause, acknowledged, task)
+    }
+
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn recovers_from_interrupted_reads() {
+        let password = fixture_password();
+        runtime().unwrap().block_on(async {
+            let direct = fixture_endpoint();
+            for interrupt in ["deadline", "cancel", "network"] {
+                let mut endpoint = fixture_endpoint();
+                let (proxy_port, pause, paused, proxy) = pausable_proxy(direct.port).await;
+                endpoint.port = proxy_port;
+                let (session, ended) = Session::connect(&endpoint, &password).await.unwrap();
+                let table = table_named(&session, "Events \"archive\"");
+                pause.send(()).unwrap();
+                paused.await.unwrap();
+
+                let deadline = Duration::from_millis(100);
+                let read = TablePage::load(&session.reader.client, table, 0);
+                if interrupt == "deadline" {
+                    let result = session.reader.run(deadline, read).await;
+                    assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("timed out")));
+                } else {
+                    let mut request = Box::pin(session.reader.run(QUERY_TIMEOUT, read));
+                    assert!(tokio::time::timeout(deadline, request.as_mut()).await.is_err());
+                    if interrupt == "network" {
+                        proxy.abort();
+                        let result = tokio::time::timeout(Duration::from_secs(2), request.as_mut())
+                            .await.unwrap();
+                        assert!(matches!(result, Err(error) if error.reconnect));
+                    }
+                    drop(request);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+                assert!(matches!(
+                    session.reader.load_page(table, 0).await,
+                    Err(error) if error.reconnect
+                ));
+
+                let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
+                let page = fresh.reader.load_page(table_named(&fresh, "Events \"archive\""), 0).await.unwrap();
+                assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
+            }
+
+            let (session, ended) = Session::connect(&direct, &password).await.unwrap();
+            let result = session
+                .reader
+                .run(QUERY_TIMEOUT, async {
+                    let mut client = session.reader.client.lock().await;
+                    let transaction = client
+                        .build_transaction()
+                        .read_only(true)
+                        .start()
+                        .await
+                        .unwrap();
+                    transaction
+                        .batch_execute("SET LOCAL statement_timeout TO '20ms'; SELECT pg_sleep(1)")
+                        .await
+                        .map_err(|err| ReadError::postgres("Read stopped", err))
+                })
+                .await;
+            assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("57014")));
+            let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+            let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
+            assert_eq!(fresh.role, "rustbase_reader");
+        });
+    }
+}

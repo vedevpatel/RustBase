@@ -9,6 +9,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::grid::{GridConfig, GridPane};
+use crate::postgres::PostgresPane;
 
 const CONTEXT: &str = "RustBase";
 
@@ -49,6 +50,7 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Tables,
+    Postgres,
     Sql,
     Storage,
     Auth,
@@ -57,7 +59,7 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const PROJECT_SECTIONS: [Section; 6] = [
         Section::Tables,
         Section::Sql,
         Section::Storage,
@@ -69,6 +71,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Section::Tables => "Tables",
+            Section::Postgres => "PostgreSQL",
             Section::Sql => "SQL Editor",
             Section::Storage => "Storage",
             Section::Auth => "Auth",
@@ -80,6 +83,7 @@ impl Section {
     fn icon(self) -> IconName {
         match self {
             Section::Tables => IconName::Table,
+            Section::Postgres => IconName::Database,
             Section::Sql => IconName::SquareTerminal,
             Section::Storage => IconName::HardDrive,
             Section::Auth => IconName::Users,
@@ -91,6 +95,7 @@ impl Section {
     fn milestone(self) -> &'static str {
         match self {
             Section::Tables => "P0.2 synthetic grid, then P1.1 read-only Postgres",
+            Section::Postgres => "P1.1",
             Section::Sql => "P2.2",
             Section::Storage | Section::Auth | Section::Functions => "P3",
             Section::Logs => "P4",
@@ -192,6 +197,7 @@ pub struct RustBase {
     focus: FocusHandle,
     shell: Shell,
     grid: Entity<GridPane>,
+    postgres: Option<Entity<PostgresPane>>,
 }
 
 impl RustBase {
@@ -216,6 +222,7 @@ impl RustBase {
                 focus: cx.focus_handle(),
                 shell,
                 grid,
+                postgres: None,
             }
         })
     }
@@ -224,9 +231,24 @@ impl RustBase {
         &self.grid
     }
 
+    #[cfg(feature = "trace")]
+    pub fn open_postgres_fixture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PostgresPane> {
+        self.apply(cx, |shell| shell.open(Section::Postgres));
+        self.postgres
+            .get_or_insert_with(|| cx.new(|cx| PostgresPane::new(window, cx)))
+            .clone()
+    }
+
     /// Applies a state change and redraws.
     fn apply(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Shell)) {
         change(&mut self.shell);
+        if !self.shell.tabs.contains(&Section::Postgres) {
+            self.postgres = None;
+        }
         cx.notify();
     }
 
@@ -260,22 +282,23 @@ impl RustBase {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.shell.active_section();
         let switcher = self.render_project_switcher(cx);
-        let items: Vec<_> = Section::ALL
-            .into_iter()
-            .map(|section| {
-                SidebarMenuItem::new(section.label())
-                    .icon(section.icon())
-                    .active(active == Some(section))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.open(section))),
-                    )
-            })
-            .collect();
+        let item = |section: Section| {
+            SidebarMenuItem::new(section.label())
+                .icon(section.icon())
+                .active(active == Some(section))
+                .on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.open(section))))
+        };
 
         Sidebar::new("sidebar")
             .collapsed(self.shell.sidebar_collapsed)
             .header(SidebarHeader::new().child(switcher))
-            .child(SidebarGroup::new("Project").child(SidebarMenu::new().children(items)))
+            .child(SidebarGroup::new("Project").child(
+                SidebarMenu::new().children(Section::PROJECT_SECTIONS.into_iter().map(&item)),
+            ))
+            .child(
+                SidebarGroup::new("Connections")
+                    .child(SidebarMenu::new().child(item(Section::Postgres))),
+            )
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -293,6 +316,15 @@ impl RustBase {
 
     fn render_work_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        if self.shell.active_section() == Some(Section::Postgres) {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .children(self.postgres.clone())
+                .into_any_element();
+        }
         if self.shell.active_section() == Some(Section::Tables) {
             return div()
                 .flex_1()
@@ -339,6 +371,9 @@ impl RustBase {
 
 impl Render for RustBase {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.shell.active_section() == Some(Section::Postgres) && self.postgres.is_none() {
+            self.postgres = Some(cx.new(|cx| PostgresPane::new(window, cx)));
+        }
         // Closing the focused tab drops focus; take it back so shortcuts keep working.
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);

@@ -125,7 +125,7 @@ impl Driver {
             let table = pane.table.read(cx);
             let source = &table.delegate().source;
             Snapshot {
-                workload: pane.config.workload,
+                workload: pane.config.expect("checks use the synthetic grid").workload,
                 selected: table.selected_cell(),
                 rows: table.visible_range().rows().clone(),
                 cols: table.visible_range().cols().clone(),

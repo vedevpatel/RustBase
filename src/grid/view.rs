@@ -30,6 +30,8 @@ pub struct GridDelegate {
     /// Cells requested from the source since this delegate was created,
     /// split by caller: drawing, and labels for assistive technology.
     drawn: std::cell::Cell<u64>,
+    #[cfg(feature = "trace")]
+    trace_first_cell: bool,
     labelled: std::cell::Cell<u64>,
     visible_rows: Range<usize>,
     visible_cols: Range<usize>,
@@ -51,6 +53,8 @@ impl GridDelegate {
             widths,
             source,
             drawn: Default::default(),
+            #[cfg(feature = "trace")]
+            trace_first_cell: false,
             labelled: Default::default(),
             visible_rows: 0..0,
             visible_cols: 0..0,
@@ -103,6 +107,10 @@ impl TableDelegate for GridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         FIRST_CELL.get_or_init(Instant::now);
+        #[cfg(feature = "trace")]
+        if std::mem::take(&mut self.trace_first_cell) {
+            crate::metrics::mark("postgres page first cell drawn");
+        }
         let muted = cx.theme().muted_foreground;
         let width = self.widths.get(col_ix).copied().unwrap_or(f32::MAX);
         match self.cell(row_ix, col_ix, &self.drawn) {
@@ -181,7 +189,7 @@ impl TableDelegate for GridDelegate {
 /// The table view: workload switcher, grid and status bar.
 pub struct GridPane {
     table: Entity<TableState<GridDelegate>>,
-    config: GridConfig,
+    config: Option<GridConfig>,
     /// Toolbar button bounds from the last frame, so `--script check` can
     /// click them like a pointer would.
     toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
@@ -194,14 +202,29 @@ pub struct GridPane {
 
 impl GridPane {
     pub fn new(config: GridConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut delegate = GridDelegate::new(
-            Box::new(Synthetic::with_rows(
-                config.workload,
-                config.rows,
-                config.seed,
-            )),
-            cx.entity().downgrade(),
-        );
+        let source = Synthetic::with_rows(config.workload, config.rows, config.seed);
+        Self::with_source(Box::new(source), Some(config), window, cx)
+    }
+
+    pub fn from_source(
+        source: impl GridSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_source(Box::new(source), None, window, cx)
+    }
+
+    fn with_source(
+        source: Box<dyn GridSource>,
+        config: Option<GridConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut delegate = GridDelegate::new(source, cx.entity().downgrade());
+        #[cfg(feature = "trace")]
+        {
+            delegate.trace_first_cell = config.is_none();
+        }
         // The stock table (gpui-component 0.13 and 1.0) treats every column
         // as visible until its first prepaint records its width, so its first
         // frame built all 500 header cells of the wide grid, and GPUI keeps
@@ -227,11 +250,14 @@ impl GridPane {
         });
         // Start with an active cell, so arrow keys move between cells from
         // the first key press.
-        let row = config.start_row.unwrap_or(0);
+        let row = config.and_then(|config| config.start_row).unwrap_or(0);
         table.update(cx, |table, cx| {
-            let row = row.min(table.delegate().source.row_count().saturating_sub(1));
-            table.set_selected_cell(row, 0, cx);
-            table.scroll_to_row(row, cx);
+            let source = &table.delegate().source;
+            if source.row_count() > 0 && source.column_count() > 0 {
+                let row = row.min(source.row_count() - 1);
+                table.set_selected_cell(row, 0, cx);
+                table.scroll_to_row(row, cx);
+            }
         });
         Self {
             table,
@@ -263,20 +289,26 @@ impl GridPane {
         self.table.focus_handle(cx)
     }
 
+    #[cfg(feature = "trace")]
+    pub(crate) fn first_rendered_cell(&self, column: usize, cx: &App) -> Option<Cell> {
+        let delegate = self.table.read(cx).delegate();
+        (delegate.drawn.get() > 0 && column < delegate.source.column_count())
+            .then(|| delegate.source.cell(0, column))
+    }
+
     /// Swaps the data and returns focus to the grid, so arrow keys work
     /// straight after clicking a workload button.
     fn set_workload(&mut self, workload: Workload, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle(cx), cx);
-        if workload == self.config.workload {
+        let Some(config) = &mut self.config else {
+            return;
+        };
+        if workload == config.workload {
             return;
         }
-        self.config.workload = workload;
+        config.workload = workload;
         crate::metrics::mark(workload.label());
-        let source = Box::new(Synthetic::with_rows(
-            workload,
-            self.config.rows,
-            self.config.seed,
-        ));
+        let source = Box::new(Synthetic::with_rows(workload, config.rows, config.seed));
         self.table.update(cx, |table, cx| {
             let pane = table.delegate().pane.clone();
             *table.delegate_mut() = GridDelegate::new(source, pane);
@@ -310,6 +342,9 @@ impl GridPane {
         };
         let rows = &delegate.visible_rows;
         let cols = &delegate.visible_cols;
+        if source.row_count() == 0 {
+            return format!("0 rows · {} columns", source.column_count());
+        }
         format!(
             "{selected} · {} rows × {} columns · visible rows {}–{}, columns {}–{} · cells drawn {}, labelled {}",
             thousands(source.row_count()),
@@ -322,52 +357,55 @@ impl GridPane {
             thousands(delegate.labelled.get() as usize),
         )
     }
-}
-
-impl Render for GridPane {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.restore_columns_after_first_frame(window, cx);
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
+    fn render_workloads(
+        &self,
+        config: GridConfig,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         let workload_button = |workload: Workload, id: &'static str| {
             Button::new(id)
                 .small()
                 .label(workload.label())
-                .selected(self.config.workload == workload)
+                .selected(config.workload == workload)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.set_workload(workload, window, cx)),
                 )
         };
 
         let toolbar = self.toolbar.clone();
+        h_flex()
+            .on_children_prepainted(move |bounds, _, _| *toolbar.borrow_mut() = bounds)
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(border)
+            .child(workload_button(Workload::Narrow, "narrow"))
+            .child(workload_button(Workload::Wide, "wide"))
+            .child(
+                Button::new("last-row")
+                    .small()
+                    .ghost()
+                    .label("Last row")
+                    .on_click(cx.listener(|this, _, window, cx| this.go_to_last_row(window, cx))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(format!("Synthetic data · seed {}", config.seed)),
+            )
+    }
+}
+
+impl Render for GridPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_columns_after_first_frame(window, cx);
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         v_flex()
             .size_full()
-            .child(
-                h_flex()
-                    .on_children_prepainted(move |bounds, _, _| *toolbar.borrow_mut() = bounds)
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(workload_button(Workload::Narrow, "narrow"))
-                    .child(workload_button(Workload::Wide, "wide"))
-                    .child(
-                        Button::new("last-row")
-                            .small()
-                            .ghost()
-                            .label("Last row")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.go_to_last_row(window, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("Synthetic data · seed {}", self.config.seed)),
-                    ),
-            )
+            .children(self.config.map(|config| self.render_workloads(config, cx)))
             .child(
                 div()
                     .relative()

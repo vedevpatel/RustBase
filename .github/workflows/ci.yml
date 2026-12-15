@@ -46,6 +46,10 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features trace
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: PostgreSQL TLS integration
+        run: |
+          brew list --versions postgresql@15 >/dev/null || brew install postgresql@15
+          POSTGRES_BIN="$(brew --prefix postgresql@15)/bin" scripts/check-postgres.sh
 
   release:
     runs-on: macos-latest
@@ -78,6 +82,10 @@ jobs:
           target/release/rustbase --grid wide --seed 42 --script diagonal:5 --trace diagonal-wide-2.json
           python3 scripts/trace-summary.py diagonal-wide.json
           python3 scripts/trace-compare.py diagonal-wide.json diagonal-wide-2.json
+      - name: PostgreSQL native window and connection isolation
+        run: |
+          brew list --versions postgresql@15 >/dev/null || brew install postgresql@15
+          POSTGRES_BIN="$(brew --prefix postgresql@15)/bin" scripts/check-postgres.sh target/release/rustbase --script postgres-fixture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
