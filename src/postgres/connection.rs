@@ -107,6 +107,19 @@ fn sqlstate_kind(code: &str) -> ConnectKind {
     }
 }
 
+/// The error came from the socket, before any server answered.
+fn is_unreachable(err: &tokio_postgres::Error) -> bool {
+    err.code().is_none() && {
+        let mut source = std::error::Error::source(err);
+        let mut io = false;
+        while let Some(cause) = source {
+            io |= cause.is::<std::io::Error>();
+            source = cause.source();
+        }
+        io
+    }
+}
+
 /// What the error's structure says, or `None` when it says nothing useful.
 fn structural_kind(err: &tokio_postgres::Error) -> Option<ConnectKind> {
     if let Some(code) = err.code() {
@@ -468,11 +481,12 @@ async fn connect_each_address(
         config.hostaddr(ip);
         match config.connect(tls.clone()).await {
             Ok(connected) => return Ok(connected),
-            // The server answered, so another address will not change it.
-            Err(err) if err.code().is_some() => return Err(err),
-            Err(err) => {
+            // Only a failed socket is worth another address. Anything else
+            // means the server answered or the request itself was wrong.
+            Err(err) if is_unreachable(&err) => {
                 first_error.get_or_insert(err);
             }
+            Err(err) => return Err(err),
         }
     }
     Err(first_error.expect("at least one address was tried"))
