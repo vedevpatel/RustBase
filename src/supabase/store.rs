@@ -175,16 +175,84 @@ impl Profile {
 
     /// Two profiles with the same identity are the same connection.
     fn identity(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.account_id.as_deref().unwrap_or(""),
-            self.project_ref.as_deref().unwrap_or(""),
-            self.host,
+        identity_of(
+            self.account_id.as_deref(),
+            self.project_ref.as_deref(),
+            &self.host,
             self.port,
-            self.database,
-            self.user
+            &self.database,
+            &self.user,
         )
     }
+}
+
+/// Marks identities written by `identity_of`. Older builds joined the fields
+/// with `|`, which let a database or user name containing `|` collide with a
+/// different connection.
+const IDENTITY_PREFIX: &str = "v2;";
+
+/// Every field is length-prefixed and an absent one is marked, so different
+/// connections never share an identity whatever characters a database or user
+/// name holds, and no account or project is confused with an empty one.
+fn identity_of(
+    account_id: Option<&str>,
+    project_ref: Option<&str>,
+    host: &str,
+    port: u16,
+    database: &str,
+    user: &str,
+) -> String {
+    let mut identity = String::from(IDENTITY_PREFIX);
+    for field in [
+        account_id,
+        project_ref,
+        Some(host),
+        Some(&port.to_string()),
+        Some(database),
+        Some(user),
+    ] {
+        match field {
+            Some(text) => identity.push_str(&format!("{}:{text};", text.len())),
+            None => identity.push_str("-;"),
+        }
+    }
+    identity
+}
+
+/// Rewrites identities saved under an older scheme, so profiles saved before
+/// the fix still dedupe and the unique index still holds. Each new identity is
+/// unique among profiles whose connections differ, and never starts like an old
+/// one, so no row can collide with another mid-way.
+fn rehash_identities(conn: &mut Connection) -> Result<(), StoreError> {
+    let transaction = conn.transaction()?;
+    let rows = {
+        let mut statement = transaction.prepare(
+            "SELECT id, account_id, project_ref, host, port, database, db_user, identity
+             FROM profiles WHERE identity NOT LIKE 'v2;%'",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    identity_of(
+                        row.get::<_, Option<String>>(1)?.as_deref(),
+                        row.get::<_, Option<String>>(2)?.as_deref(),
+                        &row.get::<_, String>(3)?,
+                        row.get::<_, u16>(4)?,
+                        &row.get::<_, String>(5)?,
+                        &row.get::<_, String>(6)?,
+                    ),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, identity) in rows {
+        transaction.execute(
+            "UPDATE profiles SET identity = ?1 WHERE id = ?2",
+            params![identity, id],
+        )?;
+    }
+    Ok(transaction.commit()?)
 }
 
 pub struct Store {
@@ -234,6 +302,7 @@ impl Store {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
         migrate(&mut conn)?;
+        rehash_identities(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -524,6 +593,109 @@ mod tests {
             first.endpoint().keychain_key(),
             again.endpoint().keychain_key()
         );
+    }
+
+    /// A profile for the same account and project, with free-form database and
+    /// user names, which are the only fields that may hold any character.
+    fn named(account: &Account, database: &str, user: &str) -> Profile {
+        let mut profile = profile(Some(account), "Prod", "db.example.com");
+        profile.database = database.into();
+        profile.user = user.into();
+        profile
+    }
+
+    #[test]
+    fn databases_and_users_that_share_a_separator_stay_apart() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.add_account("Work").unwrap();
+        // Joined with `|`, both of these were "...|a|b|c".
+        let first = store.save_profile(&named(&account, "a|b", "c")).unwrap();
+        let second = store.save_profile(&named(&account, "a", "b|c")).unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!((first.database.as_str(), first.user.as_str()), ("a|b", "c"));
+        assert_eq!(
+            (second.database.as_str(), second.user.as_str()),
+            ("a", "b|c")
+        );
+        assert_eq!(store.profiles().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn identity_is_unambiguous_for_awkward_names() {
+        // Separators of the old and new schemes, digits that look like a
+        // length, an absent marker and a whole encoded field. Names are every
+        // one or two of these joined, so a name can hold a separator in the
+        // middle, which is how the old scheme collided.
+        let parts = ["a", "b", "|", ";", ":", "1", "-", "1:a;", "v2;"];
+        let mut names = std::collections::BTreeSet::new();
+        for first in parts {
+            names.insert(first.to_owned());
+            for second in parts {
+                names.insert(format!("{first}{second}"));
+            }
+        }
+        let mut seen = std::collections::HashMap::new();
+        for database in &names {
+            for user in &names {
+                let identity = identity_of(Some("acct"), Some(REF), "h", 5432, database, user);
+                if let Some(other) = seen.insert(identity, (database.clone(), user.clone())) {
+                    panic!("{other:?} and {:?} share an identity", (database, user));
+                }
+            }
+        }
+        assert!(seen.len() > 5_000);
+    }
+
+    #[test]
+    fn an_absent_account_or_project_is_not_an_empty_one() {
+        assert_ne!(
+            identity_of(None, None, "h", 1, "d", "u"),
+            identity_of(Some(""), Some(""), "h", 1, "d", "u")
+        );
+        assert_ne!(
+            identity_of(None, Some("x"), "h", 1, "d", "u"),
+            identity_of(Some("x"), None, "h", 1, "d", "u")
+        );
+    }
+
+    #[test]
+    fn identities_saved_by_an_older_build_are_rewritten_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustbase.sqlite3");
+        let (account, saved) = {
+            let store = Store::open(&path).unwrap();
+            let account = store.add_account("Work").unwrap();
+            let saved = store.save_profile(&named(&account, "a|b", "c")).unwrap();
+            // What the old code stored for it.
+            store
+                .conn()
+                .execute(
+                    "UPDATE profiles SET identity = ?1 WHERE id = ?2",
+                    params![
+                        format!("{}|{REF}|db.example.com|5432|a|b|c", account.id),
+                        saved.id
+                    ],
+                )
+                .unwrap();
+            (account, saved)
+        };
+        let store = Store::open(&path).unwrap();
+        let identity: String = store
+            .conn()
+            .query_row("SELECT identity FROM profiles", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(identity, named(&account, "a|b", "c").identity());
+        // The same connection still dedupes, and the old collision partner no
+        // longer lands on it.
+        let again = store.save_profile(&named(&account, "a|b", "c")).unwrap();
+        assert_eq!(again.id, saved.id);
+        let other = store.save_profile(&named(&account, "a", "b|c")).unwrap();
+        assert_ne!(other.id, saved.id);
+        assert_eq!(store.profiles().unwrap().len(), 2);
+        // Opening again changes nothing.
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.profiles().unwrap().len(), 2);
     }
 
     #[test]

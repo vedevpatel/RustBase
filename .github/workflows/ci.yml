@@ -50,6 +50,9 @@ jobs:
         run: |
           brew list --versions postgresql@15 >/dev/null || brew install postgresql@15
           POSTGRES_BIN="$(brew --prefix postgresql@15)/bin" scripts/check-postgres.sh
+      - name: PostgreSQL representative workloads
+        run: |
+          POSTGRES_BIN="$(brew --prefix postgresql@15)/bin" RUSTBASE_FIXTURE_WORKLOADS=realistic scripts/check-postgres.sh
 
   release:
     runs-on: macos-latest

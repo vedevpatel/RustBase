@@ -107,6 +107,33 @@ fn sqlstate_kind(code: &str) -> ConnectKind {
     }
 }
 
+/// The TCP connect itself failed, so no server answered at this address and
+/// the next one is worth trying. A TLS or protocol failure is an answer, and
+/// so is anything with a SQLSTATE; those must reach the user unchanged.
+fn is_unreachable(err: &tokio_postgres::Error) -> bool {
+    use std::io::ErrorKind::{
+        AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkUnreachable, TimedOut,
+    };
+    if err.code().is_some() {
+        return false;
+    }
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ConnectionRefused
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | AddrNotAvailable
+                    | TimedOut
+            );
+        }
+        source = cause.source();
+    }
+    false
+}
+
 /// What the error's structure says, or `None` when it says nothing useful.
 fn structural_kind(err: &tokio_postgres::Error) -> Option<ConnectKind> {
     if let Some(code) = err.code() {
@@ -230,21 +257,9 @@ impl Session {
                 ConnectError::new(ConnectKind::Config, "Could not initialize PostgreSQL TLS.")
             })?
             .map_err(|message| ConnectError::new(ConnectKind::Config, message))?;
-        let mut config = Config::new();
-        config
-            .host(&endpoint.host)
-            .port(endpoint.port)
-            .dbname(&endpoint.database)
-            .user(&endpoint.user)
-            .application_name("RustBase")
-            .ssl_mode(SslMode::Require)
-            .connect_timeout(CONNECT_TIMEOUT);
-        if !password.is_empty() {
-            config.password(password);
-        }
+        let config = client_config(endpoint, password);
 
-        let (mut client, connection) = config
-            .connect(tls)
+        let (mut client, connection) = connect_each_address(&config, endpoint, tls)
             .await
             .map_err(|err| connect_error(err, password.is_empty()))?;
         #[cfg(feature = "trace")]
@@ -432,6 +447,73 @@ fn tls_connector(ca_file: Option<&Path>) -> Result<MakeTlsConnector, String> {
         .build()
         .map(MakeTlsConnector::new)
         .map_err(|_| "Could not initialize verified TLS.".into())
+}
+
+fn client_config(endpoint: &Endpoint, password: &[u8]) -> Config {
+    let mut config = Config::new();
+    config
+        .host(&endpoint.host)
+        .port(endpoint.port)
+        .dbname(&endpoint.database)
+        .user(&endpoint.user)
+        .application_name("RustBase")
+        .ssl_mode(SslMode::Require)
+        .connect_timeout(CONNECT_TIMEOUT);
+    if !password.is_empty() {
+        config.password(password);
+    }
+    config
+}
+
+type ConnectedSocket = tokio_postgres::Connection<
+    tokio_postgres::Socket,
+    postgres_native_tls::TlsStream<tokio_postgres::Socket>,
+>;
+
+/// Tries each address the host resolves to, one at a time, and stops at the
+/// first one that answers. tokio-postgres would try them all and report the
+/// last failure, so a server that rejected the login on `127.0.0.1` would be
+/// reported as "connection refused" from `::1`.
+async fn connect_each_address(
+    config: &Config,
+    endpoint: &Endpoint,
+    tls: MakeTlsConnector,
+) -> Result<(Client, ConnectedSocket), tokio_postgres::Error> {
+    let addresses: Vec<IpAddr> = match endpoint.host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map(|found| found.map(|address| address.ip()).collect())
+            .unwrap_or_default(),
+    };
+    if addresses.is_empty() {
+        // Let tokio-postgres produce its own resolution error.
+        return config.connect(tls).await;
+    }
+    connect_addresses(config, tls, &addresses).await
+}
+
+/// Tries `addresses` in order; see [`connect_each_address`].
+async fn connect_addresses(
+    config: &Config,
+    tls: MakeTlsConnector,
+    addresses: &[IpAddr],
+) -> Result<(Client, ConnectedSocket), tokio_postgres::Error> {
+    let mut first_error = None;
+    for &ip in addresses {
+        let mut config = config.clone();
+        config.hostaddr(ip);
+        match config.connect(tls.clone()).await {
+            Ok(connected) => return Ok(connected),
+            // Only a failed socket is worth another address. Anything else
+            // means the server answered or the request itself was wrong.
+            Err(err) if is_unreachable(&err) => {
+                first_error.get_or_insert(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(first_error.expect("at least one address was tried"))
 }
 
 fn connect_error(err: tokio_postgres::Error, password_empty: bool) -> ConnectError {
@@ -759,6 +841,127 @@ mod tests {
         });
     }
 
+    /// What `connect_addresses` reports for `addresses`, in that order.
+    async fn kind_via(
+        addresses: &[IpAddr],
+        endpoint: Endpoint,
+        password: &[u8],
+    ) -> Option<ConnectKind> {
+        let tls = tls_connector(endpoint.ca_file.as_deref()).unwrap();
+        let config = client_config(&endpoint, password);
+        connect_addresses(&config, tls, addresses)
+            .await
+            .err()
+            .map(|err| connect_error(err, password.is_empty()).kind)
+    }
+
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn address_order_never_hides_what_a_server_said() {
+        runtime().unwrap().block_on(async {
+            let password = fixture_password();
+            let live: IpAddr = "127.0.0.1".parse().unwrap();
+            let dead: IpAddr = "::1".parse().unwrap();
+            let both = [[live, dead], [dead, live]];
+
+            // Precondition: nothing answers on the IPv6 loopback at this port.
+            assert_eq!(
+                kind_via(&[dead], fixture_endpoint(), &password).await,
+                Some(ConnectKind::Network),
+                "the fixture must listen on IPv4 only for this test to mean anything"
+            );
+
+            for order in both {
+                // A rejected login is Auth whichever address is tried first.
+                assert_eq!(
+                    kind_via(&order, fixture_endpoint(), b"not-the-password").await,
+                    Some(ConnectKind::Auth),
+                    "wrong password, order {order:?}"
+                );
+                let mut unknown_role = fixture_endpoint();
+                unknown_role.user = "no_such_role".into();
+                assert_eq!(
+                    kind_via(&order, unknown_role, &password).await,
+                    Some(ConnectKind::Auth),
+                    "unknown role, order {order:?}"
+                );
+                // A missing password is Auth too, not a config or network error.
+                assert_eq!(
+                    kind_via(&order, fixture_endpoint(), b"").await,
+                    Some(ConnectKind::Auth),
+                    "no password, order {order:?}"
+                );
+                // A certificate that does not match the name is Config, and the
+                // refusal from the other address must not replace it.
+                let mut mismatch = fixture_endpoint();
+                mismatch.host = "not-the-certificate-name.invalid".into();
+                assert_eq!(
+                    kind_via(&order, mismatch, &password).await,
+                    Some(ConnectKind::Config),
+                    "certificate mismatch, order {order:?}"
+                );
+                // A missing database is Config.
+                let mut missing = fixture_endpoint();
+                missing.database = "no_such_database".into();
+                assert_eq!(
+                    kind_via(&order, missing, &password).await,
+                    Some(ConnectKind::Config),
+                    "missing database, order {order:?}"
+                );
+                // An unreachable address does permit fallback to a good one.
+                assert_eq!(
+                    kind_via(&order, fixture_endpoint(), &password).await,
+                    None,
+                    "fallback must reach the live address, order {order:?}"
+                );
+            }
+
+            // Genuinely nothing reachable stays a network failure.
+            assert_eq!(
+                kind_via(&[dead, dead], fixture_endpoint(), &password).await,
+                Some(ConnectKind::Network)
+            );
+        });
+    }
+
+    #[test]
+    fn only_refused_or_unroutable_sockets_allow_fallback() {
+        // `tokio_postgres::Error` cannot be built outside the crate, so make
+        // real ones: a closed local port refuses; a hostname with no TLS peer
+        // is not a socket failure.
+        runtime().unwrap().block_on(async {
+            let port = {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.local_addr().unwrap().port()
+            };
+            let mut config = Config::new();
+            config
+                .host("127.0.0.1")
+                .port(port)
+                .user("x")
+                .ssl_mode(SslMode::Disable);
+            let refused = config.connect(tokio_postgres::NoTls).await.err().unwrap();
+            assert!(is_unreachable(&refused), "{refused:?}");
+
+            // The server closes without speaking: that is not "unreachable",
+            // so a later address cannot paper over it.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(socket);
+            });
+            let mut config = Config::new();
+            config
+                .host("127.0.0.1")
+                .port(port)
+                .user("x")
+                .ssl_mode(SslMode::Disable);
+            let hung_up = config.connect(tokio_postgres::NoTls).await.err().unwrap();
+            assert!(!is_unreachable(&hung_up), "{hung_up:?}");
+        });
+    }
+
     #[test]
     #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
     fn classifies_connection_failures() {
@@ -768,7 +971,11 @@ mod tests {
                 Session::connect(&endpoint, &password)
                     .await
                     .err()
-                    .map(|error| error.kind)
+                    .map(|error| {
+                        // Shown only when the test fails, so a wrong class says why.
+                        eprintln!("connect failed as {:?}: {}", error.kind, error.message);
+                        error.kind
+                    })
             };
 
             // Rejected password, unknown role: the server's SQLSTATE says Auth.
