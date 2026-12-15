@@ -550,6 +550,11 @@ impl RustBase {
     }
 
     #[cfg(feature = "trace")]
+    pub fn project_pane_for(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
+        self.project_pane(profile_id)
+    }
+
+    #[cfg(feature = "trace")]
     pub fn switcher_panel(&self) -> Option<Entity<Switcher>> {
         self.switcher.as_ref().map(|open| open.panel.clone())
     }

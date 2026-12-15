@@ -146,12 +146,41 @@ pub struct PostgresPane {
     editing: bool,
     saved: Option<Saved>,
     ticker: Option<Task<()>>,
+    cached_scroll: UniformListScrollHandle,
+    /// The rows of the cached list built for the last frame, and the label
+    /// of the last of them, for the fixture.
+    #[cfg(feature = "trace")]
+    cached_built: Rc<std::cell::RefCell<(std::ops::Range<usize>, String)>>,
 }
 
 /// Height of one row in the cached table list.
 const CACHED_ROW: f32 = 28.;
 
 impl PostgresPane {
+    /// How many tables the cached list holds, the rows it built for the last
+    /// frame and the label of the last of them.
+    #[cfg(feature = "trace")]
+    pub fn cached_list(&self) -> (usize, std::ops::Range<usize>, String) {
+        let count = self.saved.as_ref().map_or(0, |s| s.snapshot.tables.len());
+        let (range, last) = self.cached_built.borrow().clone();
+        (count, range, last)
+    }
+
+    /// Label of table `index` in the cached list.
+    #[cfg(feature = "trace")]
+    pub fn cached_label(&self, index: usize) -> Option<String> {
+        let table = self.saved.as_ref()?.snapshot.tables.get(index)?;
+        Some(format!("{}.{}", table.schema, table.name))
+    }
+
+    /// Scrolls the cached list so `index` is in view.
+    #[cfg(feature = "trace")]
+    pub fn scroll_cached_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.cached_scroll
+            .scroll_to_item(index, ScrollStrategy::Bottom);
+        cx.notify();
+    }
+
     /// The manual connection form, for any PostgreSQL server.
     pub fn new(secrets: Rc<AppSecrets>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
@@ -172,6 +201,9 @@ impl PostgresPane {
             editing: false,
             saved: None,
             ticker: None,
+            cached_scroll: UniformListScrollHandle::new(),
+            #[cfg(feature = "trace")]
+            cached_built: Rc::default(),
         }
     }
 
@@ -640,7 +672,15 @@ impl PostgresPane {
             } else {
                 // Only the rows in view are built, so a project with hundreds
                 // of tables draws as fast as one with a few.
+                #[cfg(feature = "trace")]
+                let built = self.cached_built.clone();
                 uniform_list("project-cached-tables", count, move |range, _, _| {
+                    #[cfg(feature = "trace")]
+                    if let Some(last) = range.end.checked_sub(1) {
+                        let table = &snapshot.tables[last];
+                        *built.borrow_mut() =
+                            (range.clone(), format!("{}.{}", table.schema, table.name));
+                    }
                     range
                         .map(|ix| {
                             let table = &snapshot.tables[ix];
@@ -657,6 +697,7 @@ impl PostgresPane {
                         })
                         .collect::<Vec<_>>()
                 })
+                .track_scroll(&self.cached_scroll)
                 .size_full()
                 .into_any_element()
             };
