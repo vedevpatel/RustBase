@@ -42,6 +42,18 @@ pub trait SecretStore {
     async fn delete(&self, key: &str) -> Result<(), SecretError>;
 }
 
+impl<S: SecretStore> SecretStore for std::rc::Rc<S> {
+    async fn read(&self, key: &str) -> Result<Option<(String, Secret)>, SecretError> {
+        (**self).read(key).await
+    }
+    async fn write(&self, key: &str, owner: &str, secret: &[u8]) -> Result<(), SecretError> {
+        (**self).write(key, owner, secret).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), SecretError> {
+        (**self).delete(key).await
+    }
+}
+
 fn token_key(account_id: &str) -> String {
     // Length-prefixed like the PostgreSQL password keys, so no account id
     // can be crafted to collide with another entry.
@@ -87,7 +99,8 @@ impl<S: SecretStore> TokenVault<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "trace"))]
+#[allow(dead_code)]
 pub mod memory {
     use std::collections::HashMap;
     use std::sync::Mutex;

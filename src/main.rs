@@ -2,7 +2,7 @@ mod app;
 mod grid;
 mod metrics;
 mod postgres;
-// Wired into the app in the profile and project-switching changes that follow.
+// Connection state and catalog caching are wired in with the project switcher.
 #[allow(dead_code)]
 mod supabase;
 
@@ -18,7 +18,12 @@ use grid::{GridConfig, Workload};
 use metrics::Script;
 
 // Icons outside the default component bundle.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Database, ScrollText, Table, Users, Zap]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Cloud, Database, KeyRound, ScrollText, Table, Users, WifiOff, X, Zap
+    ]
+);
 
 struct AppAssets;
 
@@ -45,7 +50,9 @@ fn usage() -> ! {
          \x20               [--script launch|idle:S|diagonal:S|check] [--trace FILE.json]"
     );
     #[cfg(feature = "trace")]
-    eprintln!("fixture validation: --script postgres-fixture | keychain-fixture");
+    eprintln!(
+        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture"
+    );
     std::process::exit(2);
 }
 
@@ -112,13 +119,31 @@ fn main() {
             let grid = Rc::new(RefCell::new(None));
             #[cfg(feature = "trace")]
             let postgres_pane = Rc::new(RefCell::new(None));
+            #[cfg(feature = "trace")]
+            let supabase_pane = Rc::new(RefCell::new(None));
             let task = gpui_kit::open_window(options, cx, {
                 let grid = grid.clone();
                 #[cfg(feature = "trace")]
-                let (postgres_pane, script) = (postgres_pane.clone(), metrics.script);
+                let (postgres_pane, supabase_pane, script) =
+                    (postgres_pane.clone(), supabase_pane.clone(), metrics.script);
                 move |window, cx| {
                     let view = RustBase::view(config, empty, isolated, window, cx);
                     *grid.borrow_mut() = Some(view.read(cx).grid().downgrade());
+                    #[cfg(feature = "trace")]
+                    if script == Some(Script::SupabaseFixture) {
+                        match supabase::pane::start_mock() {
+                            Ok(api) => {
+                                let pane = view.update(cx, |view, cx| {
+                                    view.open_supabase_fixture(api.base(), window, cx)
+                                });
+                                *supabase_pane.borrow_mut() = Some((pane.downgrade(), api));
+                            }
+                            Err(error) => {
+                                eprintln!("supabase fixture: {error}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
                     #[cfg(feature = "trace")]
                     if script == Some(Script::PostgresFixture) {
                         *postgres_pane.borrow_mut() = Some(view.update(cx, |view, cx| {
@@ -141,6 +166,10 @@ fn main() {
                         #[cfg(feature = "trace")]
                         if metrics.script == Some(Script::KeychainFixture) {
                             supabase::keychain::run_fixture(cx);
+                        }
+                        #[cfg(feature = "trace")]
+                        if let Some((pane, api)) = supabase_pane.borrow_mut().take() {
+                            supabase::pane::run_fixture(pane, api, handle, cx);
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {

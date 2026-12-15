@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -15,7 +16,9 @@ use crate::grid::{GridConfig, GridPane};
 use crate::postgres::PostgresPane;
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
+use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
 use crate::supabase::management::Discovery;
+use crate::supabase::pane::{SupabaseEvent, SupabasePane};
 use crate::supabase::store::Store;
 use crate::supabase::workspace::Workspace;
 
@@ -58,6 +61,7 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Tables,
+    Supabase,
     Postgres,
     Sql,
     Storage,
@@ -79,6 +83,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Section::Tables => "Tables",
+            Section::Supabase => "Supabase",
             Section::Postgres => "PostgreSQL",
             Section::Sql => "SQL Editor",
             Section::Storage => "Storage",
@@ -91,6 +96,7 @@ impl Section {
     fn icon(self) -> IconName {
         match self {
             Section::Tables => IconName::Table,
+            Section::Supabase => IconName::Cloud,
             Section::Postgres => IconName::Database,
             Section::Sql => IconName::SquareTerminal,
             Section::Storage => IconName::HardDrive,
@@ -103,6 +109,7 @@ impl Section {
     fn milestone(self) -> &'static str {
         match self {
             Section::Tables => "P0.2 synthetic grid, then P1.1 read-only Postgres",
+            Section::Supabase => "P1.2",
             Section::Postgres => "P1.1",
             Section::Sql => "P2.2",
             Section::Storage | Section::Auth | Section::Functions => "P3",
@@ -179,7 +186,9 @@ pub struct RustBase {
     shell: Shell,
     grid: Entity<GridPane>,
     postgres: Option<Entity<PostgresPane>>,
-    workspace: Workspace,
+    workspace: Entity<Workspace>,
+    secrets: Rc<AppSecrets>,
+    supabase: Option<Entity<SupabasePane>>,
     /// Shown above the work area when local storage could not be opened.
     notice: Option<String>,
 }
@@ -209,7 +218,10 @@ impl RustBase {
             let _ = cache.warm::<CatalogSnapshot>();
         });
         warm.detach();
+        let secrets = Rc::new(AppSecrets::Os(GpuiSecrets::new(cx.to_async())));
+        let workspace = cx.new(|_| workspace);
         cx.new(|cx| {
+            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
             let grid = cx.new(|cx| GridPane::new(config, window, cx));
             let mut shell = Shell::default();
             if empty {
@@ -224,6 +236,8 @@ impl RustBase {
                 grid,
                 postgres: None,
                 workspace,
+                secrets,
+                supabase: None,
                 notice,
             }
         })
@@ -251,26 +265,69 @@ impl RustBase {
         if !self.shell.tabs.contains(&Section::Postgres) {
             self.postgres = None;
         }
+        if !self.shell.tabs.contains(&Section::Supabase) {
+            self.supabase = None;
+        }
         cx.notify();
+    }
+
+    fn ensure_supabase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.supabase.is_none() {
+            self.create_supabase(supabase::accounts::api_base(), window, cx);
+        }
+    }
+
+    fn create_supabase(
+        &mut self,
+        api_base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SupabasePane> {
+        let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
+        let pane = cx.new(|cx| SupabasePane::new(workspace, secrets, api_base, window, cx));
+        cx.subscribe(&pane, |this, _, event: &SupabaseEvent, cx| match event {
+            SupabaseEvent::OpenPostgres => this.apply(cx, |shell| shell.open(Section::Postgres)),
+            SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, cx),
+        })
+        .detach();
+        self.supabase = Some(pane.clone());
+        pane
+    }
+
+    /// Opens the Supabase section against a local mock API, with an in-memory
+    /// keychain.
+    #[cfg(feature = "trace")]
+    pub fn open_supabase_fixture(
+        &mut self,
+        api_base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SupabasePane> {
+        self.apply(cx, |shell| shell.open(Section::Supabase));
+        self.secrets = Rc::new(AppSecrets::Memory(Default::default()));
+        self.create_supabase(api_base, window, cx)
     }
 
     /// Switches the active project. Cached tables and the connection state
     /// come from memory, so the call does no I/O.
     fn switch_project(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        if self.workspace.switch_to(profile_id).is_some() {
+        if self
+            .workspace
+            .update(cx, |workspace, _| workspace.switch_to(profile_id).is_some())
+        {
             cx.notify();
         }
     }
 
     fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
-        let active = self.workspace.active().map(|profile| profile.id.clone());
-        let label = match self.workspace.active() {
+        let workspace = self.workspace.read(cx);
+        let active = workspace.active().map(|profile| profile.id.clone());
+        let label = match workspace.active() {
             Some(profile) => profile.name.clone(),
             None => "No project".to_owned(),
         };
-        let projects: Vec<(String, String)> = self
-            .workspace
+        let projects: Vec<(String, String)> = workspace
             .profiles()
             .iter()
             .map(|profile| (profile.id.clone(), profile.name.clone()))
@@ -317,8 +374,11 @@ impl RustBase {
                 SidebarMenu::new().children(Section::PROJECT_SECTIONS.into_iter().map(&item)),
             ))
             .child(
-                SidebarGroup::new("Connections")
-                    .child(SidebarMenu::new().child(item(Section::Postgres))),
+                SidebarGroup::new("Connections").child(
+                    SidebarMenu::new()
+                        .child(item(Section::Supabase))
+                        .child(item(Section::Postgres)),
+                ),
             )
     }
 
@@ -346,6 +406,15 @@ impl RustBase {
                 .children(self.postgres.clone())
                 .into_any_element();
         }
+        if self.shell.active_section() == Some(Section::Supabase) {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .children(self.supabase.clone())
+                .into_any_element();
+        }
         if self.shell.active_section() == Some(Section::Tables) {
             return div()
                 .flex_1()
@@ -355,7 +424,7 @@ impl RustBase {
                 .child(self.grid.clone())
                 .into_any_element();
         }
-        let context = match self.workspace.active() {
+        let context = match self.workspace.read(cx).active() {
             Some(profile) => format!("{} · {}", profile.name, profile.host),
             None => "No project selected".to_owned(),
         };
@@ -391,6 +460,9 @@ impl RustBase {
 
 impl Render for RustBase {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.shell.active_section() == Some(Section::Supabase) {
+            self.ensure_supabase(window, cx);
+        }
         if self.shell.active_section() == Some(Section::Postgres) && self.postgres.is_none() {
             self.postgres = Some(cx.new(|cx| PostgresPane::new(window, cx)));
         }
@@ -415,9 +487,8 @@ impl Render for RustBase {
             )
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.apply(cx, Shell::close_tab)))
             .on_action(cx.listener(|this, _: &NextProject, _, cx| {
-                if this.workspace.next_project().is_some() {
-                    cx.notify();
-                }
+                this.workspace
+                    .update(cx, |workspace, _| workspace.next_project());
             }))
             .size_full()
             .bg(theme.background)

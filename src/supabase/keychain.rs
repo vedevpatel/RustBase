@@ -62,6 +62,40 @@ impl SecretStore for GpuiSecrets {
     }
 }
 
+/// The keychain the app uses: the OS one, or an in-memory stand-in for
+/// native fixtures, which must not write to a developer's keychain.
+pub enum AppSecrets {
+    Os(GpuiSecrets),
+    #[cfg(feature = "trace")]
+    Memory(super::credentials::memory::MemorySecrets),
+}
+
+impl SecretStore for AppSecrets {
+    async fn read(&self, key: &str) -> Result<Option<(String, Secret)>, SecretError> {
+        match self {
+            Self::Os(secrets) => secrets.read(key).await,
+            #[cfg(feature = "trace")]
+            Self::Memory(secrets) => secrets.read(key).await,
+        }
+    }
+
+    async fn write(&self, key: &str, owner: &str, secret: &[u8]) -> Result<(), SecretError> {
+        match self {
+            Self::Os(secrets) => secrets.write(key, owner, secret).await,
+            #[cfg(feature = "trace")]
+            Self::Memory(secrets) => secrets.write(key, owner, secret).await,
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), SecretError> {
+        match self {
+            Self::Os(secrets) => secrets.delete(key).await,
+            #[cfg(feature = "trace")]
+            Self::Memory(secrets) => secrets.delete(key).await,
+        }
+    }
+}
+
 /// Exercises the real OS keychain through `--script keychain-fixture`. Not
 /// run in CI: it writes to the login keychain, under a throwaway account.
 #[cfg(feature = "trace")]

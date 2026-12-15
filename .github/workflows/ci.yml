@@ -86,6 +86,8 @@ jobs:
         run: |
           brew list --versions postgresql@15 >/dev/null || brew install postgresql@15
           POSTGRES_BIN="$(brew --prefix postgresql@15)/bin" scripts/check-postgres.sh target/release/rustbase --script postgres-fixture
+      - name: Supabase section against a mock API and in-memory keychain
+        run: target/release/rustbase --script supabase-fixture
       - uses: actions/upload-artifact@v4
         if: always()
         with:
