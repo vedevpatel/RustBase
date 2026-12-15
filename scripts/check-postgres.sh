@@ -19,6 +19,13 @@ done
 fixture=$(mktemp -d /tmp/rustbase-postgres.XXXXXX)
 container=
 cleanup() {
+    local status=$?
+    # The server log is deleted with the fixture, so show its end when a run
+    # fails. It holds no secrets: the fixture is disposable and logs no passwords.
+    if [[ $status -ne 0 && -f "$fixture/server.log" ]]; then
+        echo "--- PostgreSQL server log, last 80 lines ---" >&2
+        tail -n 80 "$fixture/server.log" >&2
+    fi
     if [[ -n "$container" ]]; then
         docker stop --time 3 "$container" >/dev/null 2>&1 || true
         docker rm -v "$container" >/dev/null 2>&1 || true
