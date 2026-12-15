@@ -22,3 +22,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
 # also run without instrumentation.
 trace = ["dep:gpui-pre"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }

@@ -12,7 +12,12 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::grid::{GridPane, GridSource};
 
-use super::connection::{self, Endpoint, Password, Session, TablePage, TableRef};
+use super::connection::{self, Endpoint, Password, ReadError, Session, TablePage, TableRef};
+
+#[cfg(feature = "trace")]
+mod fixture;
+#[cfg(feature = "trace")]
+pub use fixture::run_fixture;
 
 struct ConnectionForm {
     host: Entity<InputState>,
@@ -79,6 +84,7 @@ pub struct PostgresPane {
     session: Option<Session>,
     pending: Option<Task<()>>,
     connection_watch: Option<Task<()>>,
+    generation: u64,
     selected_table: Option<usize>,
     page: Option<PageView>,
     error: Option<String>,
@@ -92,6 +98,7 @@ impl PostgresPane {
             session: None,
             pending: None,
             connection_watch: None,
+            generation: 0,
             selected_table: None,
             page: None,
             error: None,
@@ -124,6 +131,8 @@ impl PostgresPane {
         let saved = password.is_empty().then(|| cx.read_credentials(&key));
         self.error = None;
         self.keychain_status = None;
+        let generation = self.generation;
+        crate::metrics::mark("postgres connect requested");
         self.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let password = match saved {
@@ -172,16 +181,30 @@ impl PostgresPane {
             .await;
 
             let _ = this.update(cx, |pane, cx| {
+                if pane.generation != generation {
+                    return;
+                }
                 pane.pending = None;
                 match result {
                     Ok((session, ended, status)) => {
+                        #[cfg(feature = "trace")]
+                        {
+                            crate::metrics::mark_at("postgres connected", session.connected_at);
+                            crate::metrics::mark_at("postgres catalog ready", session.catalog_ready_at);
+                        }
                         pane.session = Some(session);
                         pane.keychain_status = status;
                         pane.connection_watch = Some(cx.spawn(async move |this, cx| {
-                            let _ = ended.await;
+                            if ended.await.is_err() {
+                                return;
+                            }
                             let _ = this.update(cx, |pane, cx| {
-                                pane.disconnect(cx);
-                                pane.error = Some("The PostgreSQL server disconnected.".into());
+                                if pane.generation == generation {
+                                    pane.disconnect(cx);
+                                    pane.error = Some(
+                                        "The PostgreSQL connection was lost. Connect to start a new session.".into(),
+                                    );
+                                }
                             });
                         }));
                     }
@@ -194,6 +217,7 @@ impl PostgresPane {
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
         self.pending = None;
         self.connection_watch = None;
         self.session = None;
@@ -225,7 +249,9 @@ impl PostgresPane {
                 return;
             }
         };
-        let client = session.client.clone();
+        let reader = session.reader.clone();
+        let generation = self.generation;
+        crate::metrics::mark("postgres page requested");
         self.error = None;
         if self.selected_table != Some(index) {
             self.page = None;
@@ -233,32 +259,55 @@ impl PostgresPane {
         self.selected_table = Some(index);
         self.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let worker = AbortOnDropHandle::new(
-                runtime.spawn(async move { TablePage::load(&client, &table, offset).await }),
+                runtime.spawn(async move { reader.load_page(&table, offset).await }),
             );
-            let result = worker
-                .await
-                .unwrap_or_else(|_| Err("The PostgreSQL read worker stopped.".into()));
+            let result = worker.await.unwrap_or_else(|_| {
+                Err(ReadError::disconnected(
+                    "The PostgreSQL read worker stopped.",
+                ))
+            });
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |pane, cx| {
-                    match result {
-                        Ok(page) => {
-                            pane.page = Some(PageView {
-                                offset: page.offset,
-                                rows: page.row_count(),
-                                limit: page.limit,
-                                has_more: page.has_more,
-                                ordered: page.ordered,
-                                preview_limit_reached: page.preview_limit_reached,
-                                grid: cx.new(|cx| GridPane::from_source(page, window, cx)),
-                            });
-                        }
-                        Err(message) => pane.error = Some(message),
-                    }
-                    pane.pending = None;
-                    cx.notify();
+                    pane.finish_page(generation, result, window, cx);
                 });
             });
         }));
+        cx.notify();
+    }
+
+    fn finish_page(
+        &mut self,
+        generation: u64,
+        result: Result<TablePage, ReadError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        match result {
+            Ok(page) => {
+                crate::metrics::mark("postgres page ready");
+                self.page = Some(PageView {
+                    offset: page.offset,
+                    rows: page.row_count(),
+                    limit: page.limit,
+                    has_more: page.has_more,
+                    ordered: page.ordered,
+                    preview_limit_reached: page.preview_limit_reached,
+                    grid: cx.new(|cx| GridPane::from_source(page, window, cx)),
+                });
+            }
+            Err(error) => {
+                if error.reconnect {
+                    self.disconnect(cx);
+                    self.error = Some(format!("{} Connect to start a new session.", error.message));
+                } else {
+                    self.error = Some(error.message);
+                }
+            }
+        }
+        self.pending = None;
         cx.notify();
     }
 
@@ -401,7 +450,11 @@ impl PostgresPane {
                     .child(
                         Button::new("disconnect-postgres")
                             .small()
-                            .label("Disconnect")
+                            .label(if busy {
+                                "Cancel and disconnect"
+                            } else {
+                                "Disconnect"
+                            })
                             .on_click(cx.listener(|pane, _, _, cx| pane.disconnect(cx))),
                     ),
             )

@@ -28,6 +28,8 @@ pub enum Script {
     /// Drive keys, wheel and clicks at the ends of the grid, check the
     /// results and exit nonzero on failure (see `grid::run_check`).
     Check,
+    #[cfg(feature = "trace")]
+    PostgresFixture,
 }
 
 impl Script {
@@ -41,6 +43,8 @@ impl Script {
         match (name, numbers.as_slice()) {
             ("launch", []) => Some(Script::Launch),
             ("check", []) => Some(Script::Check),
+            #[cfg(feature = "trace")]
+            ("postgres-fixture", []) => Some(Script::PostgresFixture),
             ("idle", []) => Some(Script::Idle(60)),
             ("idle", [secs]) => Some(Script::Idle(*secs)),
             ("diagonal", []) => Some(Script::Diagonal(60, 0)),
@@ -85,6 +89,12 @@ pub fn mark(name: &str) {
     recorder::mark(name);
     #[cfg(not(feature = "trace"))]
     let _ = name;
+}
+
+/// Records a timestamp gathered by a worker on the foreground trace.
+#[cfg(feature = "trace")]
+pub fn mark_at(name: &str, at: Instant) {
+    recorder::mark_at(name, at);
 }
 
 /// A sample of a named value over time, such as the first visible row.
@@ -138,6 +148,8 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         }
         // Needs the grid, so `main` starts it.
         Script::Check => {}
+        #[cfg(feature = "trace")]
+        Script::PostgresFixture => {}
         Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on
@@ -293,7 +305,10 @@ mod recorder {
     }
 
     pub fn mark(name: &str) {
-        let at = Instant::now();
+        mark_at(name, Instant::now());
+    }
+
+    pub fn mark_at(name: &str, at: Instant) {
         with(|r| {
             r.events.push(Event {
                 name: name.into(),
@@ -652,7 +667,7 @@ mod alloc {
 
 /// The process's physical footprint, as Activity Monitor reports it.
 #[cfg(all(feature = "trace", target_os = "macos"))]
-fn footprint_bytes() -> Option<u64> {
+pub(crate) fn footprint_bytes() -> Option<u64> {
     // Leading fields of `task_vm_info_data_t` from <mach/task_info.h>,
     // through `phys_footprint` (revision 1).
     #[repr(C, packed(4))]
@@ -700,7 +715,7 @@ fn footprint_bytes() -> Option<u64> {
 }
 
 #[cfg(all(feature = "trace", not(target_os = "macos")))]
-fn footprint_bytes() -> Option<u64> {
+pub(crate) fn footprint_bytes() -> Option<u64> {
     None
 }
 

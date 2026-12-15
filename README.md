@@ -57,11 +57,25 @@ page in key order through the first 10,000 rows. Other tables show an unordered
 first-page preview. Pages show up to 100 rows and 512 characters per cell, with
 smaller pages for wide tables. Rows are kept in memory for the open tab.
 
+Schema discovery and page reads each have an eight-second client deadline.
+When a read times out or the connection is interrupted, RustBase clears the
+table and returns to the connection form. **Cancel and disconnect** does the
+same during an active read. **Connect** opens a fresh session.
+
 To exercise the database path locally, run `scripts/check-postgres.sh` with
 PostgreSQL server tools on your path or set `POSTGRES_BIN` to their directory.
-The script starts a disposable server and checks TLS verification, read-only
-enforcement, role permissions, pagination, and NULL and empty values through
-the grid data source.
+The script starts a disposable TLS server and runs the ignored integration
+tests explicitly. To use the database image from self-hosted Supabase, set
+`POSTGRES_IMAGE=supabase/postgres:17.6.1.136` with Docker running.
+
+On macOS, benchmark a trace-enabled release build against that fixture.
+The benchmark starts a fresh app process per sample and reports connection,
+catalog, page presentation and the app's physical footprint.
+
+```bash
+cargo build --release --locked --features trace
+scripts/check-postgres.sh python3 scripts/bench-postgres.py target/release/rustbase --runs 15
+```
 
 ## Performance capture
 

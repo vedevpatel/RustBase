@@ -231,6 +231,18 @@ impl RustBase {
         &self.grid
     }
 
+    #[cfg(feature = "trace")]
+    pub fn open_postgres_fixture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PostgresPane> {
+        self.apply(cx, |shell| shell.open(Section::Postgres));
+        self.postgres
+            .get_or_insert_with(|| cx.new(|cx| PostgresPane::new(window, cx)))
+            .clone()
+    }
+
     /// Applies a state change and redraws.
     fn apply(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Shell)) {
         change(&mut self.shell);

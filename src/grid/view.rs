@@ -30,6 +30,8 @@ pub struct GridDelegate {
     /// Cells requested from the source since this delegate was created,
     /// split by caller: drawing, and labels for assistive technology.
     drawn: std::cell::Cell<u64>,
+    #[cfg(feature = "trace")]
+    trace_first_cell: bool,
     labelled: std::cell::Cell<u64>,
     visible_rows: Range<usize>,
     visible_cols: Range<usize>,
@@ -51,6 +53,8 @@ impl GridDelegate {
             widths,
             source,
             drawn: Default::default(),
+            #[cfg(feature = "trace")]
+            trace_first_cell: false,
             labelled: Default::default(),
             visible_rows: 0..0,
             visible_cols: 0..0,
@@ -103,6 +107,10 @@ impl TableDelegate for GridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         FIRST_CELL.get_or_init(Instant::now);
+        #[cfg(feature = "trace")]
+        if std::mem::take(&mut self.trace_first_cell) {
+            crate::metrics::mark("postgres page first cell drawn");
+        }
         let muted = cx.theme().muted_foreground;
         let width = self.widths.get(col_ix).copied().unwrap_or(f32::MAX);
         match self.cell(row_ix, col_ix, &self.drawn) {
@@ -213,6 +221,10 @@ impl GridPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut delegate = GridDelegate::new(source, cx.entity().downgrade());
+        #[cfg(feature = "trace")]
+        {
+            delegate.trace_first_cell = config.is_none();
+        }
         // The stock table (gpui-component 0.13 and 1.0) treats every column
         // as visible until its first prepaint records its width, so its first
         // frame built all 500 header cells of the wide grid, and GPUI keeps
@@ -275,6 +287,13 @@ impl GridPane {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.table.focus_handle(cx)
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn first_rendered_cell(&self, column: usize, cx: &App) -> Option<Cell> {
+        let delegate = self.table.read(cx).delegate();
+        (delegate.drawn.get() > 0 && column < delegate.source.column_count())
+            .then(|| delegate.source.cell(0, column))
     }
 
     /// Swaps the data and returns focus to the grid, so arrow keys work

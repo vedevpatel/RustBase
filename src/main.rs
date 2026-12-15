@@ -41,6 +41,8 @@ fn usage() -> ! {
         "usage: rustbase [--grid narrow|wide] [--seed N] [--rows N] [--row N] [--empty]\n\
          \x20               [--script launch|idle:S|diagonal:S|check] [--trace FILE.json]"
     );
+    #[cfg(feature = "trace")]
+    eprintln!("PostgreSQL fixture validation: --script postgres-fixture");
     std::process::exit(2);
 }
 
@@ -102,11 +104,21 @@ fn main() {
             };
 
             let grid = Rc::new(RefCell::new(None));
+            #[cfg(feature = "trace")]
+            let postgres_pane = Rc::new(RefCell::new(None));
             let task = gpui_kit::open_window(options, cx, {
                 let grid = grid.clone();
+                #[cfg(feature = "trace")]
+                let (postgres_pane, script) = (postgres_pane.clone(), metrics.script);
                 move |window, cx| {
                     let view = RustBase::view(config, empty, window, cx);
                     *grid.borrow_mut() = Some(view.read(cx).grid().downgrade());
+                    #[cfg(feature = "trace")]
+                    if script == Some(Script::PostgresFixture) {
+                        *postgres_pane.borrow_mut() = Some(view.update(cx, |view, cx| {
+                            view.open_postgres_fixture(window, cx).downgrade()
+                        }));
+                    }
                     view
                 }
             });
@@ -120,9 +132,19 @@ fn main() {
                         {
                             grid::run_check(grid, handle, cx);
                         }
+                        #[cfg(feature = "trace")]
+                        if let Some(pane) = postgres_pane.borrow_mut().take() {
+                            postgres::run_fixture(pane, handle, cx);
+                        }
                     });
                 }
-                Err(err) => eprintln!("failed to open window: {err:#}"),
+                Err(err) => {
+                    eprintln!("failed to open window: {err:#}");
+                    #[cfg(feature = "trace")]
+                    if metrics.script == Some(Script::PostgresFixture) {
+                        std::process::exit(1);
+                    }
+                }
             })
             .detach();
 
