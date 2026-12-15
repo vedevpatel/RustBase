@@ -121,10 +121,22 @@ impl Fixture {
         })?;
         self.wait_for_cell(cx, 0, 0, "1").await?;
         sample_footprint("postgres footprint first page");
-        self.update(cx, |pane, window, cx| {
-            pane.load_page(payloads, 100, window, cx)
+        let (grid, focus) = self.update(cx, |pane, window, cx| {
+            let grid = pane.page.as_ref().unwrap().grid.clone();
+            let focus = grid.read(cx).focus_handle(cx);
+            grid.update(cx, |view, cx| view.fixture_select(3, 1, 278., cx));
+            pane.step_page(true, window, cx);
+            (grid, focus)
         })?;
         self.wait_for_cell(cx, 100, 0, "101").await?;
+        let preserved = self.update(cx, |pane, window, cx| {
+            pane.page.as_ref().unwrap().grid == grid
+                && focus.is_focused(window)
+                && grid.read(cx).fixture_selection(cx) == Some((3, 1, 278.))
+        })?;
+        if !preserved {
+            return Err("Paging lost the grid's focus, selection or resized column.".into());
+        }
         sample_footprint("postgres footprint next page");
         self.update(cx, |pane, window, cx| pane.load_page(wide, 0, window, cx))?;
         self.wait_for_cell(cx, 0, 0, "1").await?;

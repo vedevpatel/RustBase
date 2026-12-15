@@ -15,7 +15,7 @@ use tokio_postgres::{Client, Config, config::SslMode};
 use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
-use crate::grid::{Cell, GridSource};
+use crate::grid::{Cell, CellKind, GridSource, initial_width};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 // Leave the server's 10s statement timeout active as a backstop. The client
@@ -45,11 +45,27 @@ const COLUMNS_SQL: &str = "
         WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid
           AND k.position <= i.indnkeyatts
     )
-    SELECT a.attname::text, t.typcategory = 'N',
+    SELECT a.attname::text, coalesce(base.typcategory, t.typcategory) = 'N',
            array_position(primary_key.columns, a.attnum),
-           coalesce(cardinality(primary_key.columns), 0)
+           coalesce(cardinality(primary_key.columns), 0),
+           CASE WHEN t.typnamespace = 'pg_catalog'::regnamespace
+                          AND t.typcategory <> 'A' AND a.atttypmod = -1
+                THEN t.typname::text
+                ELSE format_type(a.atttypid, a.atttypmod)
+           END,
+           CASE WHEN coalesce(base.typnamespace, t.typnamespace) = 'pg_catalog'::regnamespace
+                THEN coalesce(base.typname, t.typname)::text
+           END
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
+    LEFT JOIN LATERAL (
+        WITH RECURSIVE bases AS (
+            SELECT p.* FROM pg_type p WHERE p.oid = t.typbasetype
+            UNION ALL
+            SELECT p.* FROM pg_type p JOIN bases b ON p.oid = b.typbasetype
+        )
+        SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
+    ) base ON t.typtype = 'd'
     CROSS JOIN primary_key
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
       AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
@@ -387,6 +403,7 @@ async fn discover_catalog(
         .batch_execute(
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
              SET search_path TO pg_catalog;
+             SET DateStyle TO ISO, YMD;
              SET statement_timeout TO '10s';",
         )
         .await
@@ -569,7 +586,9 @@ fn query_error(action: &str, err: tokio_postgres::Error) -> String {
 
 struct PreviewColumn {
     name: String,
-    numeric: bool,
+    type_name: String,
+    kind: CellKind,
+    primary_key: bool,
 }
 
 pub(super) struct TablePage {
@@ -589,7 +608,9 @@ impl TablePage {
         Self {
             columns: vec![PreviewColumn {
                 name: "id".into(),
-                numeric: true,
+                type_name: "int8".into(),
+                kind: CellKind::Numeric,
+                primary_key: true,
             }],
             rows: (1..=3).map(|n| vec![Cell::Text(n.to_string())]).collect(),
             offset: 0,
@@ -621,12 +642,15 @@ impl TablePage {
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                if let Some(position) = row.get::<_, Option<i32>>(2) {
+                let position = row.get::<_, Option<i32>>(2);
+                if let Some(position) = position {
                     key.push((position, index));
                 }
                 PreviewColumn {
                     name: row.get(0),
-                    numeric: row.get(1),
+                    type_name: row.get(4),
+                    kind: CellKind::postgres(row.get(5), row.get(1)),
+                    primary_key: position.is_some(),
                 }
             })
             .collect();
@@ -694,7 +718,7 @@ impl TablePage {
             .map(|row| {
                 (0..columns.len())
                     .map(|index| match row.get::<_, Option<&str>>(index) {
-                        Some(text) => Cell::Text(preview(text)),
+                        Some(text) => preview(text),
                         None => Cell::Null,
                     })
                     .collect()
@@ -725,12 +749,39 @@ impl GridSource for TablePage {
         &self.columns[col].name
     }
 
-    fn numeric(&self, col: usize) -> bool {
-        self.columns[col].numeric
+    fn column_type(&self, col: usize) -> &str {
+        &self.columns[col].type_name
+    }
+
+    fn column_kind(&self, col: usize) -> CellKind {
+        self.columns[col].kind
+    }
+
+    fn primary_key(&self, col: usize) -> bool {
+        self.columns[col].primary_key
+    }
+
+    fn row_offset(&self) -> usize {
+        self.offset
+    }
+
+    fn column_width(&self, col: usize) -> f32 {
+        let column = &self.columns[col];
+        initial_width(
+            column.kind,
+            &column.name,
+            &column.type_name,
+            column.primary_key,
+            self.rows.iter().map(|row| &row[col]),
+        )
     }
 
     fn cell(&self, row: usize, col: usize) -> Cell {
         self.rows[row][col].clone()
+    }
+
+    fn cell_view(&self, row: usize, col: usize) -> std::borrow::Cow<'_, Cell> {
+        std::borrow::Cow::Borrowed(&self.rows[row][col])
     }
 }
 
@@ -738,10 +789,20 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn preview(text: &str) -> String {
+fn preview(text: &str) -> Cell {
     match text.char_indices().nth(MAX_CELL_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
+        Some((end, _)) => {
+            // The server gives us one extra scalar for detecting truncation.
+            // Drop the last cluster if it straddles this preview boundary.
+            let mut cursor = unicode_segmentation::GraphemeCursor::new(end, text.len(), true);
+            let end = if cursor.is_boundary(text, 0).unwrap_or(true) {
+                end
+            } else {
+                cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0)
+            };
+            Cell::Preview(text[..end].to_owned())
+        }
+        None => Cell::Text(text.to_owned()),
     }
 }
 
@@ -755,8 +816,15 @@ mod tests {
     fn quotes_catalog_identifiers_and_bounds_unicode_previews() {
         assert_eq!(identifier("demo.\"table\""), "\"demo.\"\"table\"\"\"");
         let text = "🦀".repeat(MAX_CELL_CHARS);
-        assert_eq!(preview(&text), text);
-        assert_eq!(preview(&format!("{text}🦀")), format!("{text}…"));
+        assert_eq!(preview(&text), Cell::Text(text.clone()));
+        assert_eq!(preview(&format!("{text}🦀")), Cell::Preview(text));
+        let prefix = "x".repeat(MAX_CELL_CHARS - 1);
+        assert_eq!(preview(&format!("{prefix}e\u{301}")), Cell::Preview(prefix));
+        let literal = format!("{}…", "x".repeat(MAX_CELL_CHARS - 1));
+        assert_eq!(
+            preview(&literal).clipboard_text().as_deref(),
+            Some(literal.as_str())
+        );
     }
 
     fn fixture_endpoint() -> Endpoint {
@@ -1091,11 +1159,11 @@ mod tests {
             assert_eq!(page.row_count(), 100);
             assert_eq!(page.column_count(), 3);
             assert_eq!(page.column_name(0), "id");
-            assert!(page.numeric(0) && page.has_more && page.ordered);
+            assert!(page.column_kind(0) == CellKind::Numeric && page.has_more && page.ordered);
             assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
             assert_eq!(page.cell(0, 1), Cell::Null);
             assert_eq!(page.cell(1, 1), Cell::Text(String::new()));
-            assert_eq!(page.cell(2, 1).text().chars().count(), MAX_CELL_CHARS + 1);
+            assert_eq!(page.cell(2, 1).raw().chars().count(), MAX_CELL_CHARS);
             let end = session.reader.load_page(table, 200).await.unwrap();
             assert_eq!(end.cell(0, 0), Cell::Text("201".into()));
             assert_eq!(end.row_count(), 4); // Row 205 is hidden by the role's policy.
@@ -1126,6 +1194,8 @@ mod tests {
                 .unwrap();
             assert_eq!(empty.row_count(), 0);
             assert_eq!(empty.column_count(), 2);
+            assert_eq!(empty.column_type(1), r#""Demo Space".nested_amount"#);
+            assert_eq!(empty.column_kind(1), CellKind::Numeric);
             assert!(empty.ordered && !empty.has_more);
 
             let payloads = session
@@ -1134,12 +1204,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(payloads.row_count(), 100);
-            let json = payloads.cell(0, 1).text();
-            assert!(json.starts_with("{\"large\": \"🦀") && json.ends_with('…'));
-            assert_eq!(json.chars().count(), MAX_CELL_CHARS + 1);
-            let bytes = payloads.cell(0, 2).text();
-            assert!(bytes.starts_with("\\x00ab") && bytes.ends_with('…'));
-            assert_eq!(bytes.chars().count(), MAX_CELL_CHARS + 1);
+            assert_eq!(payloads.column_type(1), "jsonb");
+            assert_eq!(payloads.column_kind(1), CellKind::Json);
+            assert_eq!(payloads.column_type(2), "bytea");
+            assert_eq!(payloads.column_kind(2), CellKind::Binary);
+            assert!(payloads.primary_key(0) && !payloads.primary_key(1));
+            let json = payloads.cell(0, 1);
+            assert!(json.raw().starts_with("{\"large\": \"🦀") && json.is_preview());
+            assert_eq!(json.raw().chars().count(), MAX_CELL_CHARS);
+            let bytes = payloads.cell(0, 2);
+            assert!(bytes.raw().starts_with("\\x00ab") && bytes.is_preview());
+            assert_eq!(bytes.raw().chars().count(), MAX_CELL_CHARS);
+            assert_eq!(json.clipboard_text(), None);
+            assert_eq!(bytes.clipboard_text(), None);
 
             let table = table_named(&session, "Wide");
             let page = session.reader.load_page(table, 0).await.unwrap();
@@ -1180,7 +1257,10 @@ mod tests {
     }
 
     fn key_at(page: &TablePage, row: usize) -> (String, String) {
-        (page.cell(row, 1).text(), page.cell(row, 0).text())
+        (
+            page.cell(row, 1).raw().into_owned(),
+            page.cell(row, 0).raw().into_owned(),
+        )
     }
 
     // Relay a real TLS handshake, then keep the sockets open while dropping

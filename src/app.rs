@@ -1179,6 +1179,7 @@ impl RustBase {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let status = pane.read(cx).status();
+        let selection = pane.read(cx).selected_value(cx);
         let connection = match &status.connection {
             Some(text) => text.clone(),
             None => "Not connected".to_owned(),
@@ -1236,9 +1237,10 @@ impl RustBase {
                     .gap(px(space::S))
                     .items_center()
                     .child(icon(IconName::Lock).size(px(14.)))
-                    .child(connection),
+                    .child(div().max_w(px(224.)).truncate().child(connection)),
             )
-            .children(status.caption)
+            .when_some(status.caption, |bar, caption| bar.child(caption))
+            .when(!status.busy, |bar| bar.children(selection))
             .when_some(pages, |bar, pages| bar.right(pages))
     }
 

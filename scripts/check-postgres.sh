@@ -119,7 +119,9 @@ END
 $fixture$;
 CREATE TABLE "Demo Space"."Restricted" (private_id integer PRIMARY KEY, public_value text, private_value text);
 INSERT INTO "Demo Space"."Restricted" VALUES (1, 'visible', 'hidden');
-CREATE TABLE "Demo Space"."Empty" (id integer PRIMARY KEY, note text);
+CREATE DOMAIN "Demo Space".exact_amount AS numeric;
+CREATE DOMAIN "Demo Space".nested_amount AS "Demo Space".exact_amount;
+CREATE TABLE "Demo Space"."Empty" (id integer PRIMARY KEY, note "Demo Space".nested_amount);
 CREATE TABLE "Demo Space"."Other session" (id integer PRIMARY KEY, marker text);
 INSERT INTO "Demo Space"."Other session" VALUES (1, 'second role only');
 GRANT USAGE ON SCHEMA "Demo Space" TO rustbase_reader;

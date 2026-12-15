@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use super::connection::{Endpoint, Password, Session};
-use crate::grid::{Cell, GridSource};
+use crate::grid::{Cell, CellKind, GridSource};
 
 /// 300 tenant tables, 4 `app` tables, 6 `analytics` tables (a partitioned
 /// parent and its 3 partitions among them), plus the 6 stress-fixture tables
@@ -145,6 +145,13 @@ fn browses_representative_workloads() {
             Cell::Text("00000000-0000-4000-8000-000000000001".into())
         );
         assert_eq!(users.cell(0, 5), Cell::Text("false".into()));
+        assert_eq!(users.column_type(0), "uuid");
+        assert_eq!(users.column_kind(0), CellKind::Uuid);
+        assert_eq!(users.column_type(3), "timestamptz");
+        assert_eq!(users.column_kind(3), CellKind::Temporal);
+        assert_eq!(users.column_type(5), "bool");
+        assert_eq!(users.column_type(7), "text[]");
+        assert!(!users.primary_key(1)); // The unique email is not the primary key.
         assert_eq!(users.cell(6, 2), Cell::Null); // i = 7 has no name
         assert_eq!(users.cell(3, 7), Cell::Null);
         assert!(matches!(users.cell(0, 7), Cell::Text(tags) if tags == "{t1,region-1}"));
@@ -160,9 +167,14 @@ fn browses_representative_workloads() {
             time("orders: first page (enum, numeric, inet)", "app.orders", 0).await;
         report.push((label, took));
         assert_eq!((orders.row_count(), orders.column_count()), (100, 8));
-        assert!(orders.numeric(3) && !orders.numeric(2));
+        assert!(
+            orders.column_kind(3) == CellKind::Numeric && orders.column_kind(2) == CellKind::Text
+        );
         assert_eq!(orders.cell(0, 0), Cell::Text("1".into()));
         assert_eq!(orders.cell(0, 2), Cell::Text("paid".into()));
+        assert_eq!(orders.column_type(2), "app.order_status");
+        assert_eq!(orders.column_type(3), "numeric(12,2)");
+        assert_eq!(orders.column_kind(2), CellKind::Text);
         assert_eq!(orders.cell(0, 4), Cell::Text("USD".into()));
 
         // composite key.
@@ -187,8 +199,8 @@ fn browses_representative_workloads() {
         report.push((label, took));
         assert_eq!(documents.row_count(), 100);
         for column in [2, 4] {
-            assert_eq!(documents.cell(0, column).text().chars().count(), 513);
-            assert!(documents.cell(0, column).text().ends_with('…'));
+            assert_eq!(documents.cell(0, column).raw().chars().count(), 512);
+            assert!(documents.cell(0, column).is_preview());
         }
         assert!(matches!(documents.cell(0, 3), Cell::Text(search) if search.contains("'amet':")));
 
