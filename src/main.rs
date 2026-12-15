@@ -1,5 +1,6 @@
 mod app;
 mod catalog;
+mod dialog;
 mod grid;
 mod launch;
 mod layout;

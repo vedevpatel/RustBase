@@ -1,3 +1,4 @@
+use super::problem::Field;
 use std::fs::File;
 use std::io::Read as _;
 use std::net::IpAddr;
@@ -21,6 +22,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 // Leave the server's 10s statement timeout active as a backstop. The client
 // limit covers the whole read, including transaction setup and network I/O.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+/// The server's own limit on one statement, set on every session.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TABLES: usize = 1_000;
 const MAX_PREVIEW_ROWS: usize = 10_000;
 const MAX_CELL_CHARS: usize = 512;
@@ -88,16 +91,58 @@ pub(crate) enum ConnectKind {
     Config,
 }
 
+/// Why a connection attempt failed, finer than [`ConnectKind`], which only
+/// says what to do about retrying. Decided from the error's structure (a
+/// SQLSTATE, an I/O error kind, the error source chain), never from its text,
+/// so the words shown to the user can change without changing the decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectReason {
+    /// 28P01. The password was refused. For an unknown role PostgreSQL gives
+    /// the same answer on purpose, so this cannot tell the two apart.
+    PasswordRejected,
+    /// Another class 28 error (28000), such as a role that does not exist
+    /// under `trust` authentication, or an access rule rejecting this client.
+    AccessDenied,
+    /// A password is needed and none was entered or saved.
+    PasswordNeeded,
+    /// The OS keychain could not be read, or holds another user's password.
+    Credentials,
+    UnknownDatabase,
+    /// The host name did not resolve.
+    BadAddress,
+    /// Nothing answered: refused, no route, or closed during setup.
+    Unreachable,
+    TimedOut,
+    /// Connected, but listing the tables exceeded its deadline.
+    DiscoveryTimedOut,
+    /// The certificate or hostname did not verify, or TLS was not offered.
+    Tls,
+    /// The CA certificate file could not be used.
+    CaFile,
+    /// Shutting down, starting up, or out of connections (08, 53, 57P0x).
+    ServerUnavailable,
+    /// The server answered with another error.
+    ServerRejected,
+    /// Something inside the app stopped.
+    Internal,
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectError {
     pub kind: ConnectKind,
+    pub reason: ConnectReason,
     pub message: String,
 }
 
 impl ConnectError {
-    pub(crate) fn new(kind: ConnectKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        kind: ConnectKind,
+        reason: ConnectReason,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             kind,
+            reason,
             message: message.into(),
         }
     }
@@ -192,22 +237,41 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    pub fn validate(&self) -> Result<(), String> {
+    /// Every field that cannot be used, with what is wrong with it, in form
+    /// order. Checked before anything touches the network.
+    pub fn problems(&self) -> Vec<(Field, &'static str)> {
+        let mut found = Vec::new();
         let dns_name = !self.host.is_empty()
             && self
                 .host
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-        if !dns_name && self.host.parse::<IpAddr>().is_err() {
-            return Err("Enter a single PostgreSQL hostname or IP address.".into());
+        if self.host.is_empty() {
+            found.push((Field::Host, "Enter a host name or IP address."));
+        } else if !dns_name && self.host.parse::<IpAddr>().is_err() {
+            found.push((
+                Field::Host,
+                "Enter only the host name or IP address, without a scheme, path or port.",
+            ));
         }
         if self.port == 0 {
-            return Err("Enter a port from 1 to 65535.".into());
+            found.push((Field::Port, "Enter a port from 1 to 65535."));
         }
-        if self.database.is_empty() || self.user.is_empty() {
-            return Err("Enter a database name and PostgreSQL user.".into());
+        if self.database.is_empty() {
+            found.push((Field::Database, "Enter a database name."));
         }
-        Ok(())
+        if self.user.is_empty() {
+            found.push((Field::User, "Enter a PostgreSQL user."));
+        }
+        found
+    }
+
+    /// The first problem as one sentence, for callers without a form.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.problems().first() {
+            Some((_, message)) => Err((*message).into()),
+            None => Ok(()),
+        }
     }
 
     // GPUI's Keychain lookup is by server key. Length-prefix every text
@@ -268,7 +332,11 @@ impl Session {
         tokio::time::timeout(CONNECT_TIMEOUT, Self::open(endpoint, password))
             .await
             .map_err(|_| {
-                ConnectError::new(ConnectKind::Network, "The PostgreSQL connection timed out.")
+                ConnectError::new(
+                    ConnectKind::Network,
+                    ConnectReason::TimedOut,
+                    "The PostgreSQL connection timed out.",
+                )
             })?
     }
 
@@ -280,14 +348,20 @@ impl Session {
         let tls = tokio::task::spawn_blocking(move || tls_connector(ca_file.as_deref()))
             .await
             .map_err(|_| {
-                ConnectError::new(ConnectKind::Config, "Could not initialize PostgreSQL TLS.")
+                ConnectError::new(
+                    ConnectKind::Config,
+                    ConnectReason::Internal,
+                    "Could not initialize PostgreSQL TLS.",
+                )
             })?
-            .map_err(|message| ConnectError::new(ConnectKind::Config, message))?;
+            .map_err(|message| {
+                ConnectError::new(ConnectKind::Config, ConnectReason::CaFile, message)
+            })?;
         let config = client_config(endpoint, password);
 
         let (mut client, connection) = connect_each_address(&config, endpoint, tls)
             .await
-            .map_err(|err| connect_error(err, password.is_empty()))?;
+            .map_err(|(err, unresolved)| connect_error(err, password.is_empty(), unresolved))?;
         #[cfg(feature = "trace")]
         let connected_at = std::time::Instant::now();
         let (ended, connection_ended) = oneshot::channel();
@@ -302,6 +376,7 @@ impl Session {
                 .map_err(|_| {
                     ConnectError::new(
                         ConnectKind::Network,
+                        ConnectReason::DiscoveryTimedOut,
                         "PostgreSQL schema discovery timed out.",
                     )
                 })??;
@@ -330,10 +405,24 @@ pub(super) struct ReadConnection {
     retired: AtomicBool,
 }
 
+/// What a failed read means, apart from its message. A timeout is not a lost
+/// connection: the server was reachable and the read ran out of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadKind {
+    /// The read exceeded a deadline: this app's, or the server's statement
+    /// timeout (SQLSTATE 57014). `seconds` is the limit that applied.
+    TimedOut { seconds: u64 },
+    /// The connection is gone or unusable.
+    Lost,
+    /// The server answered with an error for this read, and the connection is fine.
+    Rejected,
+}
+
 #[derive(Debug)]
 pub(super) struct ReadError {
     pub message: String,
     pub reconnect: bool,
+    pub kind: ReadKind,
 }
 
 impl ReadError {
@@ -341,10 +430,23 @@ impl ReadError {
         Self {
             message: message.into(),
             reconnect: true,
+            kind: ReadKind::Lost,
+        }
+    }
+
+    fn timed_out(deadline: Duration) -> Self {
+        Self {
+            message: "The PostgreSQL read timed out.".into(),
+            reconnect: true,
+            kind: ReadKind::TimedOut {
+                seconds: deadline.as_secs(),
+            },
         }
     }
 
     fn postgres(action: &str, err: tokio_postgres::Error) -> Self {
+        let statement_timeout =
+            err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
         let reconnect = err.code().is_none_or(|code| {
             code.code().starts_with("08")
                 || matches!(code.code(), "57014" | "57P01" | "57P02" | "57P03")
@@ -352,6 +454,15 @@ impl ReadError {
         Self {
             message: query_error(action, err),
             reconnect,
+            kind: if statement_timeout {
+                ReadKind::TimedOut {
+                    seconds: STATEMENT_TIMEOUT.as_secs(),
+                }
+            } else if reconnect {
+                ReadKind::Lost
+            } else {
+                ReadKind::Rejected
+            },
         }
     }
 }
@@ -375,7 +486,7 @@ impl ReadConnection {
         let mut guard = RetireOnDrop(Some(self));
         let result = tokio::time::timeout(deadline, read)
             .await
-            .unwrap_or_else(|_| Err(ReadError::disconnected("The PostgreSQL read timed out.")));
+            .unwrap_or_else(|_| Err(ReadError::timed_out(deadline)));
         if !result.as_ref().is_err_and(|error| error.reconnect) {
             guard.0 = None;
         }
@@ -400,12 +511,13 @@ async fn discover_catalog(
     client: &mut Client,
 ) -> Result<(String, Vec<TableRef>, bool), ConnectError> {
     client
-        .batch_execute(
+        .batch_execute(&format!(
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
              SET search_path TO pg_catalog;
              SET DateStyle TO ISO, YMD;
-             SET statement_timeout TO '10s';",
-        )
+             SET statement_timeout TO '{}s';",
+            STATEMENT_TIMEOUT.as_secs()
+        ))
         .await
         .map_err(|err| catalog_error("Could not set up the read-only session", err))?;
     let transaction = client
@@ -425,6 +537,7 @@ async fn discover_catalog(
     if settings.get::<_, &str>(1) != "on" {
         return Err(ConnectError::new(
             ConnectKind::Config,
+            ConnectReason::ServerRejected,
             "PostgreSQL did not confirm read-only mode.",
         ));
     }
@@ -505,7 +618,7 @@ async fn connect_each_address(
     config: &Config,
     endpoint: &Endpoint,
     tls: MakeTlsConnector,
-) -> Result<(Client, ConnectedSocket), tokio_postgres::Error> {
+) -> Result<(Client, ConnectedSocket), (tokio_postgres::Error, bool)> {
     let addresses: Vec<IpAddr> = match endpoint.host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
@@ -514,10 +627,13 @@ async fn connect_each_address(
             .unwrap_or_default(),
     };
     if addresses.is_empty() {
-        // Let tokio-postgres produce its own resolution error.
-        return config.connect(tls).await;
+        // Let tokio-postgres produce its own resolution error. The second
+        // value says the name did not resolve, which its error cannot say.
+        return config.connect(tls).await.map_err(|err| (err, true));
     }
-    connect_addresses(config, tls, &addresses).await
+    connect_addresses(config, tls, &addresses)
+        .await
+        .map_err(|err| (err, false))
 }
 
 /// Tries `addresses` in order; see [`connect_each_address`].
@@ -543,38 +659,93 @@ async fn connect_addresses(
     Err(first_error.expect("at least one address was tried"))
 }
 
-fn connect_error(err: tokio_postgres::Error, password_empty: bool) -> ConnectError {
+/// The kind of the first I/O error in the source chain, if there is one.
+fn io_kind(err: &tokio_postgres::Error) -> Option<std::io::ErrorKind> {
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        source = cause.source();
+    }
+    None
+}
+
+fn connect_error(
+    err: tokio_postgres::Error,
+    password_empty: bool,
+    unresolved: bool,
+) -> ConnectError {
+    use ConnectReason::*;
     use tokio_postgres::error::SqlState;
     // Without a SQLSTATE, an I/O source or a closed socket, the failure is in
     // TLS or the protocol. With no password given, the likeliest cause is that
     // the server wants one. Everything else needs the user to look.
-    let kind = structural_kind(&err).unwrap_or(if password_empty {
+    let structural = structural_kind(&err);
+    let kind = structural.unwrap_or(if password_empty {
         ConnectKind::Auth
     } else {
         ConnectKind::Config
     });
-    let message = match err.code() {
-        Some(&SqlState::INVALID_PASSWORD | &SqlState::INVALID_AUTHORIZATION_SPECIFICATION) => {
-            "PostgreSQL rejected the login. Check the user and password.".into()
-        }
-        Some(&SqlState::INVALID_CATALOG_NAME) => "PostgreSQL could not find that database.".into(),
-        Some(_) => query_error("PostgreSQL rejected the connection", err),
-        None if kind == ConnectKind::Network => {
-            "Could not reach PostgreSQL. Check the address and your network.".into()
-        }
-        None if kind == ConnectKind::Auth => {
-            "PostgreSQL needs a password. Enter it to connect.".into()
-        }
-        None => "Could not connect over verified TLS. Check the address, certificate and hostname."
-            .into(),
+    let (reason, message): (ConnectReason, String) = match err.code() {
+        Some(&SqlState::INVALID_PASSWORD) => (
+            PasswordRejected,
+            "PostgreSQL rejected the login. Check the user and password.".into(),
+        ),
+        Some(&SqlState::INVALID_AUTHORIZATION_SPECIFICATION) => (
+            AccessDenied,
+            "PostgreSQL refused this user. The role may not exist, or the server's access \
+             rules may not allow this user, database or address."
+                .into(),
+        ),
+        Some(&SqlState::INVALID_CATALOG_NAME) => (
+            UnknownDatabase,
+            "PostgreSQL could not find that database.".into(),
+        ),
+        Some(_) => (
+            if kind == ConnectKind::Network {
+                ServerUnavailable
+            } else {
+                ServerRejected
+            },
+            query_error("PostgreSQL rejected the connection", err),
+        ),
+        None if unresolved => (
+            BadAddress,
+            "Could not find that host. Check the address.".into(),
+        ),
+        None if structural.is_some() => match io_kind(&err) {
+            Some(std::io::ErrorKind::TimedOut) => (
+                TimedOut,
+                "The PostgreSQL server did not answer in time.".into(),
+            ),
+            _ => (
+                Unreachable,
+                "Could not reach PostgreSQL. Check the address and your network.".into(),
+            ),
+        },
+        None if kind == ConnectKind::Auth => (
+            PasswordNeeded,
+            "PostgreSQL needs a password. Enter it to connect.".into(),
+        ),
+        None => (
+            Tls,
+            "Could not connect over verified TLS. Check the address, certificate and hostname."
+                .into(),
+        ),
     };
-    ConnectError::new(kind, message)
+    ConnectError::new(kind, reason, message)
 }
 
 /// An error while reading the catalog on a new connection.
 fn catalog_error(action: &str, err: tokio_postgres::Error) -> ConnectError {
     let kind = structural_kind(&err).unwrap_or(ConnectKind::Config);
-    ConnectError::new(kind, query_error(action, err))
+    let reason = if kind == ConnectKind::Network {
+        ConnectReason::ServerUnavailable
+    } else {
+        ConnectReason::ServerRejected
+    };
+    ConnectError::new(kind, reason, query_error(action, err))
 }
 
 fn query_error(action: &str, err: tokio_postgres::Error) -> String {
@@ -660,6 +831,7 @@ impl TablePage {
             return Err(ReadError {
                 message: "This table has no readable columns.".into(),
                 reconnect: false,
+                kind: ReadKind::Rejected,
             });
         }
         key.sort_unstable();
@@ -978,7 +1150,7 @@ mod tests {
         connect_addresses(&config, tls, addresses)
             .await
             .err()
-            .map(|err| connect_error(err, password.is_empty()).kind)
+            .map(|err| connect_error(err, password.is_empty(), false).kind)
     }
 
     #[test]

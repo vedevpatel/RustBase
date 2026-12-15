@@ -23,6 +23,7 @@ use crate::supabase::management::Discovery;
 use crate::supabase::pane::{SupabaseEvent, SupabasePane};
 use crate::supabase::store::{Profile, Store};
 use crate::supabase::switcher::entries;
+use crate::supabase::workspace::Link;
 use crate::supabase::workspace::{OpenProjects, Workspace};
 use crate::switcher::{Switcher, SwitcherEvent};
 use crate::theme::{Tone, size, space, text};
@@ -277,9 +278,7 @@ impl RustBase {
                 |this, _, event: &LaunchEvent, window, cx| match event {
                     LaunchEvent::Open(id) => this.switch_project(id, window, cx),
                     LaunchEvent::ConnectSupabase => this.show_supabase(cx),
-                    LaunchEvent::ConnectPostgres => {
-                        this.show_postgres(window, cx);
-                    }
+                    LaunchEvent::ConnectPostgres => this.connect_postgres(window, cx),
                 },
             )
             .detach();
@@ -345,6 +344,17 @@ impl RustBase {
         self.show(Screen::Supabase, cx);
     }
 
+    /// Opens the PostgreSQL connection dialog over whatever is on screen. A
+    /// manual connection that is already live is shown instead.
+    fn connect_postgres(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.ensure_postgres(window, cx);
+        if pane.read(cx).is_connected() {
+            self.show(Screen::Postgres, cx);
+        } else {
+            pane.update(cx, |pane, cx| pane.open_connect_dialog(window, cx));
+        }
+    }
+
     fn show_postgres(
         &mut self,
         window: &mut Window,
@@ -374,6 +384,8 @@ impl RustBase {
                 }
                 PaneEvent::PageSettled(grid) => this.page_settled(pane, grid, window, cx),
                 PaneEvent::CatalogDismissed => this.catalog_dismissed(window, cx),
+                // The connection the dialog was opened for is up: show it.
+                PaneEvent::Link(Link::Online) => this.show(Screen::Postgres, cx),
                 _ => {}
             },
         )
@@ -1338,25 +1350,40 @@ impl Render for RustBase {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                if this.browser_pane(cx).is_some() {
+                if !crate::dialog::is_open(window, cx) && this.browser_pane(cx).is_some() {
                     this.toggle_sidebar(window, cx);
                 }
             }))
+            // Behind a dialog nothing reacts to shortcuts: typing in a field
+            // must never open the switcher or change project.
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
-                this.open_switcher(window, cx);
+                if !crate::dialog::is_open(window, cx) {
+                    this.open_switcher(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusCatalogSearch, window, cx| {
-                this.focus_catalog_search(window, cx);
+                if !crate::dialog::is_open(window, cx) {
+                    this.focus_catalog_search(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| {
+                if crate::dialog::is_open(window, cx) {
+                    return;
+                }
                 let next = this.workspace.read(cx).next_after_active();
                 if let Some(id) = next {
                     this.switch_project(&id, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ConnectSupabase, _, cx| this.show_supabase(cx)))
+            .on_action(cx.listener(|this, _: &ConnectSupabase, window, cx| {
+                if !crate::dialog::is_open(window, cx) {
+                    this.show_supabase(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ConnectPostgres, window, cx| {
-                this.show_postgres(window, cx);
+                if !crate::dialog::is_open(window, cx) {
+                    this.connect_postgres(window, cx);
+                }
             }))
             .size_full()
             .bg(theme.background)

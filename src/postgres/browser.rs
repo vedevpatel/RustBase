@@ -6,27 +6,29 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputContentType, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::grid::{GridPane, GridSource, GridStatus};
 use crate::theme::{size, space, text};
-use crate::ui::icon;
+use crate::ui::{icon, notice};
 
 use super::connection::{
-    self, ConnectError, ConnectKind, Endpoint, Password, ReadError, Session, TablePage,
+    self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, ReadError, ReadKind,
+    Session, TablePage,
 };
+use super::problem::{self, Field, Problem};
 use crate::supabase::cache::{CachedTable, CatalogSnapshot};
 use crate::supabase::credentials::SecretStore as _;
 use crate::supabase::keychain::AppSecrets;
 use crate::supabase::store::{Profile, now};
 use crate::supabase::workspace::Link;
 
+mod dialog;
 #[cfg(feature = "trace")]
 mod fixture;
 mod sidebar;
@@ -57,14 +59,11 @@ impl ConnectionForm {
         }
     }
 
-    fn endpoint(&self, cx: &App) -> Result<Endpoint, String> {
-        let port = self
-            .port
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .map_err(|_| "Enter a port from 1 to 65535.".to_string())?;
+    /// The endpoint the form describes, or every field that cannot be used.
+    fn endpoint(&self, cx: &App) -> Result<Endpoint, Vec<(Field, &'static str)>> {
+        // Anything that does not parse as a port is reported as port 0, which
+        // the endpoint check already names.
+        let port = self.port.read(cx).value().trim().parse().unwrap_or(0);
         let ca = self.ca_file.read(cx).value();
         let endpoint = Endpoint {
             host: self.host.read(cx).value().trim().to_owned(),
@@ -73,25 +72,30 @@ impl ConnectionForm {
             user: self.user.read(cx).value().to_string(),
             ca_file: (!ca.is_empty()).then(|| PathBuf::from(ca.as_ref())),
         };
-        endpoint.validate()?;
-        Ok(endpoint)
+        let problems = endpoint.problems();
+        if problems.is_empty() {
+            Ok(endpoint)
+        } else {
+            Err(problems)
+        }
     }
-}
 
-/// What the last failure means for the user, from the typed error kind.
-fn link_hint(link: Link) -> Option<&'static str> {
-    match link {
-        Link::NeedsPassword => Some("Check the user and password, then connect again."),
-        Link::Misconfigured => Some("Check the address, database name and certificate."),
-        Link::Offline { .. } => Some("The server could not be reached. Connect to try again."),
-        Link::Idle | Link::Connecting { .. } | Link::Online => None,
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        match field {
+            Field::Host => &self.host,
+            Field::Port => &self.port,
+            Field::Database => &self.database,
+            Field::User => &self.user,
+            Field::Password => &self.password,
+            Field::CaFile => &self.ca_file,
+        }
     }
 }
 
 fn password_input(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
     InputState::new(window, cx)
         .masked(true)
-        .placeholder("Leave blank to use a saved password")
+        .placeholder("Password")
 }
 
 struct PageView {
@@ -109,6 +113,14 @@ struct Saved {
     snapshot: Arc<CatalogSnapshot>,
     /// Unix seconds.
     at: i64,
+}
+
+/// A session that ended while the user was reading a table.
+#[derive(Clone)]
+struct Stopped {
+    kind: ReadKind,
+    /// `schema.name` of the table that was open.
+    table: Option<String>,
 }
 
 /// What the project switcher and the app shell need to hear about.
@@ -140,6 +152,15 @@ pub struct PostgresPane {
     selected_table: Option<usize>,
     page: Option<PageView>,
     error: Option<String>,
+    /// Why the last attempt to connect failed, and which fields it is about.
+    failure: Option<Problem>,
+    /// Fields the form refused before any attempt was made.
+    field_errors: Vec<(Field, &'static str)>,
+    /// Why a session that was open is gone: the table it was reading, so the
+    /// work area can explain, and offer a way back, without losing its place.
+    stopped: Option<Stopped>,
+    /// The connection dialog, while it is on screen.
+    dialog: Option<WeakEntity<dialog::ConnectDialog>>,
     /// Where this connection stands, by the same rules the project switcher
     /// uses: a lost network retries, a rejected login waits for the user.
     link: Link,
@@ -172,6 +193,10 @@ impl PostgresPane {
             selected_table: None,
             page: None,
             error: None,
+            failure: None,
+            field_errors: Vec::new(),
+            stopped: None,
+            dialog: None,
             link: Link::Idle,
             keychain_status: None,
             secrets,
@@ -310,17 +335,22 @@ impl PostgresPane {
         if self.pending.is_some() || self.session.is_some() {
             return;
         }
-        let (endpoint, runtime) = match self
-            .form
-            .endpoint(cx)
-            .and_then(|endpoint| connection::runtime().map(|runtime| (endpoint, runtime)))
-        {
-            Ok(value) => value,
-            Err(message) => {
-                self.error = Some(message);
+        self.field_errors.clear();
+        let endpoint = match self.form.endpoint(cx) {
+            Ok(endpoint) => endpoint,
+            Err(problems) => {
+                // Nothing is sent: the form says what to fix, and where.
+                self.failure = None;
+                self.field_errors = problems;
+                self.focus_problem(window, cx);
                 cx.notify();
                 return;
             }
+        };
+        let Ok(runtime) = connection::runtime() else {
+            self.failure = Some(problem::connect_problem(ConnectReason::Internal));
+            cx.notify();
+            return;
         };
         let password = Password::new(self.form.password.read(cx).text().bytes().collect());
         // Recreate the field so its edit history drops with the previous value.
@@ -331,6 +361,8 @@ impl PostgresPane {
         let require_password = self.require_password;
         let secrets = self.secrets.clone();
         self.error = None;
+        self.failure = None;
+        self.stopped = None;
         self.keychain_status = None;
         self.editing = false;
         self.link.connecting();
@@ -345,6 +377,7 @@ impl PostgresPane {
                             if account != user {
                                 return Err(ConnectError::new(
                                     ConnectKind::Auth,
+                                    ConnectReason::Credentials,
                                     "The saved password belongs to another user.",
                                 ));
                             }
@@ -354,6 +387,7 @@ impl PostgresPane {
                         Err(_) => {
                             return Err(ConnectError::new(
                                 ConnectKind::Auth,
+                                ConnectReason::Credentials,
                                 "Could not read the saved password. Enter it to connect.",
                             ));
                         }
@@ -365,6 +399,7 @@ impl PostgresPane {
                     // Nothing saved: ask, instead of failing a login on the server.
                     return Err(ConnectError::new(
                         ConnectKind::Auth,
+                        ConnectReason::PasswordNeeded,
                         "Enter the database password to connect.",
                     ));
                 }
@@ -375,6 +410,7 @@ impl PostgresPane {
                 let (result, password) = worker.await.map_err(|_| {
                     ConnectError::new(
                         ConnectKind::Network,
+                        ConnectReason::Internal,
                         "The PostgreSQL connection worker stopped.",
                     )
                 })?;
@@ -429,10 +465,7 @@ impl PostgresPane {
                             }
                             let _ = this.update_in(cx, |pane, window, cx| {
                                 if pane.generation == generation {
-                                    pane.disconnect(cx);
-                                    pane.link.lost(now());
-                                    pane.link_changed(window, cx);
-                                    pane.error = Some("The PostgreSQL connection was lost.".into());
+                                    pane.stop(ReadKind::Lost, window, cx);
                                 }
                             });
                         }));
@@ -440,7 +473,8 @@ impl PostgresPane {
                     Err(error) => {
                         pane.link.failed(error.kind.into(), now());
                         pane.link_changed(window, cx);
-                        pane.error = Some(error.message);
+                        pane.failure = Some(problem::connect_problem(error.reason));
+                        pane.focus_problem(window, cx);
                     }
                 }
                 cx.notify();
@@ -493,12 +527,93 @@ impl PostgresPane {
         self.selected_table = None;
         self.page = None;
         self.error = None;
+        self.failure = None;
+        self.stopped = None;
         self.link.reset();
         self.keychain_status = None;
         self.ticker = None;
         // A read in flight is gone, and so is whatever waited for it.
         cx.emit(PaneEvent::PageSettled(None));
         self.publish(cx);
+        cx.notify();
+    }
+
+    /// The session ended without the user asking. Drops everything that
+    /// belonged to it, keeps the saved table list, and remembers which table
+    /// was open so the work area can say what happened and offer a way back.
+    ///
+    /// A lost connection retries with backoff, like any network failure. A
+    /// read that ran out of time does not: the server answered, so waiting
+    /// and trying the same read again is the user's call.
+    fn stop(&mut self, kind: ReadKind, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self
+            .open_table()
+            .map(|(schema, name)| format!("{schema}.{name}"));
+        self.disconnect(cx);
+        if problem::read_ends_session(kind) && !matches!(kind, ReadKind::TimedOut { .. }) {
+            self.link.lost(now());
+        }
+        self.link_changed(window, cx);
+        self.stopped = Some(Stopped { kind, table });
+        cx.notify();
+    }
+
+    /// Whether the connection dialog is on screen.
+    fn dialog_open(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|d| d.upgrade().is_some())
+    }
+
+    /// Moves focus to the first field a failure is about, but only while the
+    /// dialog is up: a late result must not take focus from anything else.
+    fn focus_problem(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dialog_open() {
+            return;
+        }
+        let field = self
+            .field_errors
+            .first()
+            .map(|(field, _)| *field)
+            .or_else(|| self.failure.and_then(|p| p.fields.first().copied()));
+        if let Some(field) = field {
+            let handle = self.form.input(field).read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
+    /// Opens the connection dialog over whatever is on screen: the form for a
+    /// manual connection, or a saved project's settings and password.
+    pub fn open_connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_some() || self.dialog_open() {
+            return;
+        }
+        let pane = cx.entity();
+        let view = cx.new(|cx| dialog::ConnectDialog::new(pane.clone(), window, cx));
+        let (confirm, cancel) = (pane.clone(), pane);
+        let keys = crate::dialog::Keys {
+            confirm: Rc::new(move |window, cx| {
+                confirm.update(cx, |pane, cx| pane.connect(window, cx));
+                false
+            }),
+            cancel: Rc::new(move |_, cx| {
+                cancel.update(cx, |pane, cx| pane.dismiss_dialog(cx));
+                true
+            }),
+        };
+        if crate::dialog::open(view.clone(), keys, window, cx) {
+            self.field_errors.clear();
+            self.dialog = Some(view.downgrade());
+            cx.notify();
+        }
+    }
+
+    /// The dialog is going away without a connection: an attempt in flight is
+    /// cancelled, so a late result cannot arrive afterwards and take over.
+    fn dismiss_dialog(&mut self, cx: &mut Context<Self>) {
+        self.field_errors.clear();
+        self.dialog = None;
+        if self.pending.is_some() {
+            self.disconnect(cx);
+        }
         cx.notify();
     }
 
@@ -638,11 +753,8 @@ impl PostgresPane {
             }
             Err(error) => {
                 cx.emit(PaneEvent::PageSettled(None));
-                if error.reconnect {
-                    self.disconnect(cx);
-                    self.link.lost(now());
-                    self.link_changed(window, cx);
-                    self.error = Some(format!("{} Connect to start a new session.", error.message));
+                if problem::read_ends_session(error.kind) {
+                    self.stop(error.kind, window, cx);
                 } else {
                     self.error = Some(error.message);
                 }
@@ -652,287 +764,256 @@ impl PostgresPane {
         cx.notify();
     }
 
-    fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let busy = self.pending.is_some();
-        let field = |label: &'static str, input: Input| {
-            v_flex()
-                .gap(px(space::XS))
-                .child(div().text_sm().child(label))
-                .child(input.aria_label(label).disabled(busy))
-        };
-        let password = Input::new(&self.form.password).content_type(InputContentType::Password);
-
-        v_flex()
-            .size_full()
-            .id("postgres-form")
-            .overflow_y_scroll()
-            .p_6()
-            .child(
-                v_flex()
-                    .max_w(px(480.))
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(text::DIALOG))
-                            .child("Connect to PostgreSQL"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "Read-only connection with certificate and hostname verification.",
-                            ),
-                    )
-                    .children(link_hint(self.link).map(|hint| {
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(hint)
-                    }))
-                    .child(field("Host", Input::new(&self.form.host)))
-                    .child(field("Port", Input::new(&self.form.port)))
-                    .child(field("Database", Input::new(&self.form.database)))
-                    .child(field("User", Input::new(&self.form.user)))
-                    .child(field("Password", password))
-                    .child(field(
-                        "TLS CA certificate path (optional)",
-                        Input::new(&self.form.ca_file),
-                    ))
-                    .child(
-                        Checkbox::new("remember-postgres-password")
-                            .label("Save password in the OS keychain")
-                            .checked(self.form.remember_password)
-                            .disabled(busy)
-                            .on_click(cx.listener(|pane, checked: &bool, _, cx| {
-                                pane.form.remember_password = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("connect-postgres")
-                                    .primary()
-                                    .label(if busy { "Connecting…" } else { "Connect" })
-                                    .disabled(busy)
-                                    .on_click(
-                                        cx.listener(|pane, _, window, cx| pane.connect(window, cx)),
-                                    ),
-                            )
-                            .when(busy, |row| {
-                                row.child(
-                                    Button::new("cancel-postgres").label("Cancel").on_click(
-                                        cx.listener(|pane, _, _, cx| pane.disconnect(cx)),
-                                    ),
-                                )
-                            }),
-                    ),
-            )
+    /// A button in a state card. `Dialog` opens the connection dialog;
+    /// `Connect` tries the saved settings again.
+    fn action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        primary: bool,
+        then: Then,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let button = Button::new(id).label(label);
+        let button = if primary { button.primary() } else { button };
+        button.on_click(cx.listener(move |pane, _, window, cx| match then {
+            Then::Dialog => pane.open_connect_dialog(window, cx),
+            Then::Connect => pane.connect(window, cx),
+        }))
     }
 
-    /// What a saved project shows while it has no live session: the tables it
-    /// had last time, if any, and what the connection is doing about it.
-    fn render_project_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// What a pane shows while it has no live session: the tables it had last
+    /// time, if any, and what the connection is doing about it. A manual
+    /// pane and a saved project share the cards; they differ in what the
+    /// buttons do.
+    fn render_not_connected(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
         let host = self.form.host.read(cx).value();
         let user = self.form.user.read(cx).value();
-        let busy = matches!(self.link, Link::Connecting { .. });
+        let saved_project = self.profile_id.is_some();
+        let warn = |glyph: IconName| icon(glyph).size(px(24.)).text_color(theme.warning);
+        let quiet = |glyph: IconName| icon(glyph).size(px(24.)).text_color(theme.muted_foreground);
 
         let banner = self.saved.as_ref().map(|saved| {
             let when = crate::supabase::accounts::ago(now(), saved.at);
             let text = match self.link {
                 Link::Connecting { .. } => format!("Connecting. Showing tables from {when}."),
-                Link::Offline { .. } => format!("Offline. Showing tables from {when}."),
-                _ => format!("Not connected. Showing tables from {when}."),
+                Link::Offline { .. } => format!("Offline. Showing saved table names from {when}."),
+                _ => format!("Not connected. Showing saved table names from {when}."),
             };
             Alert::info("project-cached", text).banner()
         });
 
-        let message = self.error.clone();
+        let reconnect = if saved_project {
+            Then::Connect
+        } else {
+            Then::Dialog
+        };
+        let failed = self.failure;
         let card = match self.link {
-            Link::Connecting { attempts } => v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Spinner::new().small())
-                        .child(format!("Connecting to {host}…")),
-                )
-                .when(attempts > 0, |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("Attempt {}", attempts + 1)),
-                    )
-                })
-                .into_any_element(),
-            Link::NeedsPassword => v_flex()
-                .gap_3()
-                .max_w(px(380.))
-                .child(
-                    div()
-                        .text_size(px(text::DIALOG))
-                        .child("Database password needed"),
-                )
-                .child(div().text_sm().text_color(muted).child(
-                    message.unwrap_or_else(|| format!("Enter the password for {user} on {host}.")),
-                ))
-                .child(
-                    Input::new(&self.form.password)
-                        .aria_label("Database password")
-                        .content_type(InputContentType::Password),
-                )
-                .child(
-                    Checkbox::new("project-remember-password")
-                        .label("Save password in the OS keychain")
-                        .checked(self.form.remember_password)
-                        .on_click(cx.listener(|pane, checked: &bool, _, cx| {
-                            pane.form.remember_password = *checked;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("project-connect")
-                                .primary()
-                                .label("Connect")
-                                .on_click(
-                                    cx.listener(|pane, _, window, cx| pane.connect(window, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("project-edit")
-                                .label("Edit connection")
-                                .on_click(cx.listener(|pane, _, _, cx| {
-                                    pane.editing = true;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .into_any_element(),
+            Link::Connecting { attempts } => notice(
+                Spinner::new(),
+                format!("Connecting to {host}…"),
+                "Waiting for the server to answer.",
+                (attempts > 0).then(|| format!("Attempt {}", attempts + 1).into()),
+                div(),
+                cx,
+            ),
+            Link::NeedsPassword => notice(
+                warn(IconName::Lock),
+                failed.map_or("Database password needed", |p| p.what),
+                failed.map_or_else(
+                    || format!("Enter the password for {user} on {host}."),
+                    |p| p.next.to_owned(),
+                ),
+                None,
+                self.action(
+                    "project-password",
+                    "Enter password…",
+                    true,
+                    Then::Dialog,
+                    cx,
+                ),
+                cx,
+            ),
             Link::Offline { retry_at, .. } => {
+                let lost = self
+                    .stopped
+                    .as_ref()
+                    .filter(|stopped| matches!(stopped.kind, ReadKind::Lost));
+                let (title, detail) = match (lost, failed) {
+                    (Some(_), _) => {
+                        let read = problem::read_problem(ReadKind::Lost);
+                        (read.title.to_owned(), read.detail.text())
+                    }
+                    (None, Some(p)) => (p.what.to_owned(), p.next.to_owned()),
+                    (None, None) => (format!("Could not reach {host}."), String::new()),
+                };
                 let wait = (retry_at - now()).max(0);
-                v_flex()
-                    .gap_3()
-                    .max_w(px(420.))
-                    .child(
-                        Alert::warning(
-                            "project-offline",
-                            message.unwrap_or_else(|| format!("Could not reach {host}.")),
-                        )
-                        .small(),
-                    )
-                    .child(div().text_sm().text_color(muted).child(if self.active {
+                let timing = saved_project.then(|| {
+                    if self.active {
                         format!("Trying again in {wait} s")
                     } else {
                         "Will try again when you switch to this project.".to_owned()
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("project-retry")
-                                    .primary()
-                                    .label("Retry now")
-                                    .on_click(
-                                        cx.listener(|pane, _, window, cx| pane.connect(window, cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("project-edit")
-                                    .label("Edit connection")
-                                    .on_click(cx.listener(|pane, _, _, cx| {
-                                        pane.editing = true;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
+                    }
+                    .into()
+                });
+                notice(
+                    warn(IconName::TriangleAlert),
+                    title,
+                    detail,
+                    timing,
+                    h_flex()
+                        .gap(px(space::S))
+                        .child(self.action(
+                            "project-retry",
+                            if saved_project {
+                                "Retry now"
+                            } else {
+                                "Connect…"
+                            },
+                            true,
+                            reconnect,
+                            cx,
+                        ))
+                        .when(saved_project, |row| {
+                            row.child(self.action(
+                                "project-edit",
+                                "Edit connection…",
+                                false,
+                                Then::Dialog,
+                                cx,
+                            ))
+                        }),
+                    cx,
+                )
             }
-            Link::Misconfigured => v_flex()
-                .gap_3()
-                .max_w(px(420.))
-                .child(
-                    Alert::error(
-                        "project-misconfigured",
-                        message.unwrap_or_else(|| "The connection settings need a change.".into()),
+            Link::Misconfigured => notice(
+                warn(IconName::TriangleAlert),
+                failed.map_or("The connection settings need a change.", |p| p.what),
+                failed.map_or_else(String::new, |p| p.next.to_owned()),
+                Some("Trying again with the same settings will not help.".into()),
+                self.action("project-edit", "Edit connection…", true, Then::Dialog, cx),
+                cx,
+            ),
+            Link::Idle | Link::Online => match &self.stopped {
+                Some(stopped) => {
+                    let read = problem::read_problem(stopped.kind);
+                    notice(
+                        warn(IconName::TriangleAlert),
+                        read.title,
+                        read.detail.text(),
+                        stopped
+                            .table
+                            .as_ref()
+                            .map(|table| format!("While reading {table}").into()),
+                        self.action("project-reconnect", read.action, true, reconnect, cx),
+                        cx,
                     )
-                    .small(),
-                )
-                .child(div().text_sm().text_color(muted).child(
-                    "Check the address, database name and certificate. Retrying will not help.",
-                ))
-                .child(
-                    h_flex().child(
-                        Button::new("project-edit")
-                            .primary()
-                            .label("Edit connection")
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.editing = true;
-                                cx.notify();
-                            })),
+                }
+                None if saved_project => notice(
+                    quiet(IconName::Database),
+                    "Not connected",
+                    format!("{user} on {host}"),
+                    None,
+                    self.action("project-connect", "Connect", true, Then::Connect, cx),
+                    cx,
+                ),
+                None => notice(
+                    quiet(IconName::Database),
+                    "Connect to a PostgreSQL server",
+                    "Read-only. The server's identity is verified before anything is read.",
+                    None,
+                    self.action(
+                        "connect-open",
+                        "Connect PostgreSQL…",
+                        true,
+                        Then::Dialog,
+                        cx,
                     ),
-                )
-                .into_any_element(),
-            Link::Idle | Link::Online => v_flex()
-                .gap_3()
-                .child(div().text_size(px(text::DIALOG)).child("Not connected"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(format!("{user} on {host}")),
-                )
-                .child(
-                    h_flex().child(
-                        Button::new("project-connect")
-                            .primary()
-                            .label("Connect")
-                            .disabled(busy)
-                            .on_click(cx.listener(|pane, _, window, cx| pane.connect(window, cx))),
-                    ),
-                )
-                .into_any_element(),
+                    cx,
+                ),
+            },
         };
 
         v_flex()
             .size_full()
             .min_h_0()
             .children(banner)
-            .child(div().flex_1().min_w_0().p_6().child(card))
+            .child(div().flex_1().min_w_0().child(card))
     }
 
-    /// The work area of a live session: the open table, or a prompt to pick one.
-    /// The table list, its path, paging and connection details belong to the
-    /// window around it (see `catalog` and `status`).
+    /// The work area of a live session: the open table, or a state that says
+    /// why there is none. The table list, its path, paging and connection
+    /// details belong to the window around it (see `catalog` and `status`).
     fn render_session(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme().clone();
+        let quiet = |glyph: IconName| icon(glyph).size(px(24.)).text_color(theme.muted_foreground);
         let body = match &self.page {
+            // The read worked and the table has nothing to show. Not a failure.
+            Some(page) if page.rows == 0 => {
+                let (title, detail) = if page.offset == 0 {
+                    (
+                        "No rows in this table",
+                        "The read succeeded. There are no rows to display.",
+                    )
+                } else {
+                    (
+                        "No rows on this page",
+                        "The read succeeded. Go back to see earlier rows.",
+                    )
+                };
+                notice(
+                    quiet(IconName::Table),
+                    title,
+                    detail,
+                    None,
+                    Button::new("refresh-empty")
+                        .label("Refresh")
+                        .disabled(self.pending.is_some())
+                        .on_click(cx.listener(|pane, _, window, cx| pane.refresh(window, cx))),
+                    cx,
+                )
+                .flex_1()
+                .into_any_element()
+            }
             Some(page) => div()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .child(page.grid.clone())
                 .into_any_element(),
-            None => div()
-                .flex_1()
-                .p(px(space::XL))
-                .text_color(muted)
-                .child(if self.pending.is_some() {
-                    "Loading rows…"
-                } else if self.session.as_ref().is_some_and(|s| s.tables.is_empty()) {
-                    "No readable tables."
-                } else {
-                    "Select a table to browse."
-                })
-                .into_any_element(),
+            None if self.pending.is_some() => notice(
+                Spinner::new(),
+                "Loading rows…",
+                "Waiting for PostgreSQL to return the first page.",
+                None,
+                div(),
+                cx,
+            )
+            .flex_1()
+            .into_any_element(),
+            None if self.session.as_ref().is_some_and(|s| s.tables.is_empty()) => notice(
+                quiet(IconName::Table),
+                "No readable tables",
+                "This role cannot read any table in the visible schemas. Ask for SELECT on a \
+                 table, or connect with another role.",
+                None,
+                div(),
+                cx,
+            )
+            .flex_1()
+            .into_any_element(),
+            None => notice(
+                quiet(IconName::Table),
+                "No table selected",
+                "Choose a table in the list to read its rows.",
+                None,
+                div(),
+                cx,
+            )
+            .flex_1()
+            .into_any_element(),
         };
         v_flex()
             .size_full()
@@ -942,6 +1023,13 @@ impl PostgresPane {
             )
             .child(body)
     }
+}
+
+/// What a state card's button does.
+#[derive(Clone, Copy)]
+enum Then {
+    Dialog,
+    Connect,
 }
 
 /// What the shell runs after a table is chosen from the drawer.
@@ -1057,9 +1145,15 @@ impl PostgresPane {
         }
     }
 
-    /// Whether this pane is the manual form with no session.
+    /// Whether a session is open.
+    pub fn is_connected(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Whether this is the manual pane with no session: it has no tables to
+    /// show, so it gets no catalog.
     pub fn is_form(&self) -> bool {
-        self.session.is_none() && (self.profile_id.is_none() || self.editing)
+        self.session.is_none() && self.profile_id.is_none()
     }
 }
 
@@ -1078,13 +1172,10 @@ impl Render for PostgresPane {
         }
         let content = match &self.session {
             Some(_) => self.render_session(cx).into_any_element(),
-            None if self.profile_id.is_some() && !self.editing => {
-                self.render_project_status(cx).into_any_element()
-            }
-            None => self.render_form(cx).into_any_element(),
+            None => self.render_not_connected(cx).into_any_element(),
         };
-        // The status card already says why a saved project is not connected.
-        let shows_card = self.session.is_some() || self.profile_id.is_none() || self.editing;
+        // A state card already says why there is no session.
+        let shows_card = self.session.is_some();
         v_flex()
             .size_full()
             .min_h_0()
