@@ -39,7 +39,10 @@ pub struct Switcher {
     /// Indexes into `entries`, best first.
     ranked: Vec<usize>,
     selected: usize,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
+    /// The rows the list built for the last frame, for the fixture.
+    #[cfg(feature = "trace")]
+    built: std::ops::Range<usize>,
     _subscription: Subscription,
 }
 
@@ -73,7 +76,9 @@ impl Switcher {
             entries,
             ranked,
             selected,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
+            #[cfg(feature = "trace")]
+            built: 0..0,
             _subscription: subscription,
         };
         window.focus(&this.focus_handle(cx), cx);
@@ -88,13 +93,15 @@ impl Switcher {
         } else {
             0
         };
-        self.scroll.scroll_to_item(self.selected);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.selected = step(self.selected, self.ranked.len(), delta);
-        self.scroll.scroll_to_item(self.selected);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -108,6 +115,16 @@ impl Switcher {
     pub fn selected_name(&self) -> Option<&str> {
         let index = *self.ranked.get(self.selected)?;
         Some(&self.entries[index].name)
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn selected_position(&self) -> usize {
+        self.selected
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn built(&self) -> std::ops::Range<usize> {
+        self.built.clone()
     }
 
     #[cfg(feature = "trace")]
@@ -203,12 +220,7 @@ impl Render for Switcher {
             format!("switcher|{}|{selected}", self.input.read(cx).value())
         });
         let theme = cx.theme().clone();
-        let rows: Vec<Stateful<Div>> = self
-            .ranked
-            .iter()
-            .enumerate()
-            .map(|(position, &index)| self.render_row(position, &self.entries[index], cx))
-            .collect();
+        let count = self.ranked.len();
         let empty = if self.entries.is_empty() {
             "No projects yet. Add one from Supabase or PostgreSQL."
         } else {
@@ -246,7 +258,7 @@ impl Render for Switcher {
                         .prefix(Icon::new(IconName::Search).small()),
                 ),
             )
-            .child(if rows.is_empty() {
+            .child(if count == 0 {
                 div()
                     .h(px(ROW_HEIGHT * 2.))
                     .flex()
@@ -257,13 +269,27 @@ impl Render for Switcher {
                     .child(empty)
                     .into_any_element()
             } else {
-                v_flex()
-                    .id("project-switcher-list")
-                    .max_h(px(ROW_HEIGHT * MAX_ROWS))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows)
-                    .into_any_element()
+                // Only the rows in view are built, so opening the palette and
+                // each keystroke cost the same with 4 projects or 400.
+                uniform_list(
+                    "project-switcher-list",
+                    count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        #[cfg(feature = "trace")]
+                        {
+                            this.built = range.clone();
+                        }
+                        range
+                            .map(|position| {
+                                let entry = this.entries[this.ranked[position]].clone();
+                                this.render_row(position, &entry, cx)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .h(px(ROW_HEIGHT * count.min(MAX_ROWS as usize) as f32))
+                .into_any_element()
             })
             .child(
                 h_flex()

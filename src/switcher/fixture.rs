@@ -161,6 +161,10 @@ pub(super) struct State {
     pub selected: Option<String>,
     pub query: String,
     pub visible: usize,
+    /// Row position of the selection, and the rows the list built for the
+    /// last frame.
+    pub position: usize,
+    pub built: std::ops::Range<usize>,
     pub active: Option<String>,
 }
 
@@ -195,6 +199,8 @@ impl Fixture {
                         selected: panel.selected_name().map(str::to_owned),
                         query: panel.input().read(cx).value().to_string(),
                         visible: panel.visible(),
+                        position: panel.selected_position(),
+                        built: panel.built(),
                         active,
                     }
                 }
@@ -276,6 +282,44 @@ impl Fixture {
         check(
             state.active.is_none(),
             "a project was active before any pick",
+        )?;
+
+        // The list is virtual: a few rows are built, not all of them, and the
+        // selection is always one of them as it moves through the whole list.
+        check(
+            !state.built.is_empty() && state.built.len() <= 16,
+            &format!(
+                "built rows {:?} of {}, not just those in view",
+                state.built, state.visible
+            ),
+        )?;
+        for step in 0..PROJECTS + 1 {
+            let state = self.key("down", cx).await?;
+            check(
+                state.built.contains(&state.position),
+                &format!(
+                    "after {} Down presses row {} was selected but only {:?} was built",
+                    step + 1,
+                    state.position,
+                    state.built
+                ),
+            )?;
+        }
+        let state = self.key("up", cx).await?;
+        check(
+            state.position == PROJECTS && state.built.contains(&PROJECTS),
+            &format!(
+                "Up from the first row selected row {} with {:?} built, not the last",
+                state.position, state.built
+            ),
+        )?;
+        let state = self.key("down", cx).await?;
+        check(
+            state.position == 0 && state.built.contains(&0),
+            &format!(
+                "Down from the last row selected row {} with {:?} built, not the first",
+                state.position, state.built
+            ),
         )?;
 
         // Typing narrows the list and selects the best match.
@@ -378,6 +422,37 @@ impl Fixture {
         check(
             state.active.as_deref() == Some("Self-hosted staging"),
             "A self-hosted project could not be picked",
+        )?;
+
+        // A row far down the list opens the project it names, not the one at
+        // that position in some other order.
+        self.key(shortcut("k"), cx).await?;
+        let mut far = self.state(cx)?;
+        for _ in 0..=PROJECTS {
+            if far.position >= 25 {
+                break;
+            }
+            far = self.key("down", cx).await?;
+            check(
+                far.built.contains(&far.position),
+                &format!(
+                    "row {} was selected but only {:?} was built",
+                    far.position, far.built
+                ),
+            )?;
+        }
+        let name = far
+            .selected
+            .clone()
+            .ok_or("no row was selected after moving down")?;
+        check(
+            far.position >= 25 && name != "Self-hosted staging",
+            &format!("row {} {name} is not far from the top", far.position),
+        )?;
+        let state = self.key("enter", cx).await?;
+        check(
+            !state.open && state.active.as_deref() == Some(name.as_str()),
+            &format!("Enter on {name} left {:?} active", state.active),
         )?;
         Ok(())
     }

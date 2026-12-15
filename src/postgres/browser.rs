@@ -148,6 +148,9 @@ pub struct PostgresPane {
     ticker: Option<Task<()>>,
 }
 
+/// Height of one row in the cached table list.
+const CACHED_ROW: f32 = 28.;
+
 impl PostgresPane {
     /// The manual connection form, for any PostgreSQL server.
     pub fn new(secrets: Rc<AppSecrets>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -624,45 +627,48 @@ impl PostgresPane {
         });
 
         let tables = self.saved.as_ref().map(|saved| {
-            let shown = saved.snapshot.tables.iter().take(500);
-            v_flex()
-                .id("project-cached-tables")
-                .min_h_0()
-                .overflow_y_scroll()
+            let snapshot = saved.snapshot.clone();
+            let count = snapshot.tables.len();
+            let list = if count == 0 {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("No readable tables")
+                    .into_any_element()
+            } else {
+                // Only the rows in view are built, so a project with hundreds
+                // of tables draws as fast as one with a few.
+                uniform_list("project-cached-tables", count, move |range, _, _| {
+                    range
+                        .map(|ix| {
+                            let table = &snapshot.tables[ix];
+                            div()
+                                .id(("cached-table", ix))
+                                .h(px(CACHED_ROW))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .truncate()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("{}.{}", table.schema, table.name))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .size_full()
+                .into_any_element()
+            };
+            div()
                 .w(px(250.))
+                .h_full()
+                .min_h_0()
                 .flex_shrink_0()
                 .border_r_1()
                 .border_color(theme.border)
                 .p_2()
-                .children(shown.map(|table| {
-                    div()
-                        .px_2()
-                        .py_1()
-                        .truncate()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(format!("{}.{}", table.schema, table.name))
-                }))
-                .when(saved.snapshot.tables.len() > 500, |list| {
-                    list.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{} more", saved.snapshot.tables.len() - 500)),
-                    )
-                })
-                .when(saved.snapshot.tables.is_empty(), |list| {
-                    list.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("No readable tables"),
-                    )
-                })
+                .child(list)
         });
 
         let message = self.error.clone();
