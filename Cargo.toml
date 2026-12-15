@@ -21,6 +21,9 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 url = "2.5.9"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+getrandom = "0.3"
+dirs = "6"
 
 [features]
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
@@ -28,4 +31,5 @@ url = "2.5.9"
 trace = ["dep:gpui-pre"]
 
 [dev-dependencies]
+tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "net", "io-util"] }
