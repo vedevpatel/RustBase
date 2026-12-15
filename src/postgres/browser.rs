@@ -463,6 +463,18 @@ impl PostgresPane {
         cx.notify();
     }
 
+    /// The app is closing this project to make room. Stops everything it has
+    /// started, so nothing can report back afterwards. The saved tables stay.
+    pub fn release(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.active = false;
+        self.pending = None;
+        self.connection_watch = None;
+        self.session = None;
+        self.ticker = None;
+        self.link.evicted();
+    }
+
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         self.pending = None;

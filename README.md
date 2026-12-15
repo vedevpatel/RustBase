@@ -68,6 +68,23 @@ The script starts a disposable TLS server and runs the ignored integration
 tests explicitly. To use the database image from self-hosted Supabase, set
 `POSTGRES_IMAGE=supabase/postgres:17.6.1.136` with Docker running.
 
+The default fixture holds the stress cases: huge JSONB and BYTEA values, a
+128-column table, restricted permissions. For the shapes an ordinary Supabase
+project has, set `RUSTBASE_FIXTURE_WORKLOADS=realistic`. It adds 316 readable
+tables across 22 schemas: users with uuid keys, orders with enums and numerics,
+a composite-key line-items table, KB-sized documents, a 200,000-row events
+table past the 10,000-row preview limit, a table without a primary key and a
+partitioned table. The run checks that each browses correctly and prints how
+long each page read takes. It is opt-in so the stress fixtures and their
+recorded baselines stay comparable.
+
+```bash
+RUSTBASE_FIXTURE_WORKLOADS=realistic scripts/check-postgres.sh
+# Timings from a release build, with connect and catalog time reported apart:
+RUSTBASE_BENCH_RUNS=15 RUSTBASE_FIXTURE_WORKLOADS=realistic scripts/check-postgres.sh \
+  cargo test --locked --release --features trace postgres::workloads:: -- --ignored --nocapture
+```
+
 On macOS, benchmark a trace-enabled release build against that fixture.
 The benchmark starts a fresh app process per sample and reports connection,
 catalog, page presentation and the app's physical footprint.

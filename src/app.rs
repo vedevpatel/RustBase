@@ -20,7 +20,7 @@ use crate::supabase::management::Discovery;
 use crate::supabase::pane::{SupabaseEvent, SupabasePane};
 use crate::supabase::store::{Profile, Store};
 use crate::supabase::switcher::{entries, link_label};
-use crate::supabase::workspace::Workspace;
+use crate::supabase::workspace::{OpenProjects, Workspace};
 use crate::switcher::{Switcher, SwitcherEvent};
 
 const CONTEXT: &str = "RustBase";
@@ -204,7 +204,7 @@ pub struct RustBase {
     secrets: Rc<AppSecrets>,
     supabase: Option<Entity<SupabasePane>>,
     /// Panes for projects opened this session, most recent last.
-    projects: Vec<(String, Entity<PostgresPane>)>,
+    projects: OpenProjects<Entity<PostgresPane>>,
     /// Shown above the work area when local storage could not be opened.
     notice: Option<String>,
     switcher: Option<OpenSwitcherState>,
@@ -262,7 +262,7 @@ impl RustBase {
                 workspace,
                 secrets,
                 supabase: None,
-                projects: Vec::new(),
+                projects: OpenProjects::default(),
                 notice,
                 switcher: None,
             }
@@ -414,34 +414,42 @@ impl RustBase {
                     )
                 });
                 let id = switched.profile.id.clone();
-                cx.subscribe(&pane, move |this, _, event: &PaneEvent, cx| match event {
-                    PaneEvent::Link(link) => {
-                        this.workspace.update(cx, |workspace, _| {
-                            if let Some(slot) = workspace.link_mut(&id) {
-                                *slot = *link;
-                            }
-                        });
-                        cx.notify();
+                cx.subscribe(&pane, move |this, _, event: &PaneEvent, cx| {
+                    // A closed project says nothing more about itself.
+                    if this.project_pane(&id).is_none() {
+                        return;
                     }
-                    PaneEvent::Catalog(snapshot) => {
-                        // The write goes to SQLite, so it stays off the UI thread.
-                        let cache = this.workspace.read(cx).cache().clone();
-                        let (id, snapshot) = (id.clone(), snapshot.clone());
-                        cx.background_executor()
-                            .spawn(async move {
-                                if let Some(refresh) =
-                                    cache.begin_refresh::<CatalogSnapshot>(&id, true)
-                                {
-                                    refresh.finish(Ok(snapshot));
+                    match event {
+                        PaneEvent::Link(link) => {
+                            this.workspace.update(cx, |workspace, _| {
+                                if let Some(slot) = workspace.link_mut(&id) {
+                                    *slot = *link;
                                 }
-                            })
-                            .detach();
+                            });
+                            cx.notify();
+                        }
+                        PaneEvent::Catalog(snapshot) => {
+                            // The write goes to SQLite, so it stays off the UI thread.
+                            let cache = this.workspace.read(cx).cache().clone();
+                            let (id, snapshot) = (id.clone(), snapshot.clone());
+                            cx.background_executor()
+                                .spawn(async move {
+                                    if let Some(refresh) =
+                                        cache.begin_refresh::<CatalogSnapshot>(&id, true)
+                                    {
+                                        refresh.finish(Ok(snapshot));
+                                    }
+                                })
+                                .detach();
+                        }
+                        PaneEvent::Save(_) => {}
                     }
-                    PaneEvent::Save(_) => {}
                 })
                 .detach();
-                self.projects.push((profile_id.to_owned(), pane.clone()));
-                self.evict_idle_projects(profile_id);
+                // Pane first, so its own events pass the guard above.
+                for (id, closed) in self.projects.open(profile_id, pane.clone()) {
+                    self.close_project(&id, &closed, cx);
+                }
                 pane
             }
         };
@@ -450,24 +458,16 @@ impl RustBase {
     }
 
     fn project_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
-        self.projects
-            .iter()
-            .find(|(id, _)| id == profile_id)
-            .map(|(_, pane)| pane.clone())
+        self.projects.get(profile_id).cloned()
     }
 
-    /// Keeps the few most recent projects' sessions open so switching back is
-    /// instant. Older ones close and come back from the cache.
-    fn evict_idle_projects(&mut self, keep: &str) {
-        const MAX_OPEN: usize = 4;
-        while self.projects.len() > MAX_OPEN {
-            match self.projects.iter().position(|(id, _)| id != keep) {
-                Some(oldest) => {
-                    self.projects.remove(oldest);
-                }
-                None => break,
-            }
-        }
+    /// Closes a project's session to make room for another. Its pending work
+    /// stops, and its connection state stops claiming a live session, so
+    /// switching back connects again. Its cached tables stay.
+    fn close_project(&mut self, id: &str, pane: &Entity<PostgresPane>, cx: &mut Context<Self>) {
+        pane.update(cx, |pane, _| pane.release());
+        self.workspace
+            .update(cx, |workspace, _| workspace.release(id));
     }
 
     fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
