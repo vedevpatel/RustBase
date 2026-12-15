@@ -13,14 +13,14 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::grid::{GridConfig, GridPane};
-use crate::postgres::PostgresPane;
+use crate::postgres::{Endpoint, PaneEvent, PostgresPane};
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
 use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
 use crate::supabase::management::Discovery;
 use crate::supabase::pane::{SupabaseEvent, SupabasePane};
-use crate::supabase::store::Store;
-use crate::supabase::workspace::Workspace;
+use crate::supabase::store::{Profile, Store};
+use crate::supabase::workspace::{Link, OpenProjects, Workspace};
 
 const CONTEXT: &str = "RustBase";
 
@@ -189,8 +189,21 @@ pub struct RustBase {
     workspace: Entity<Workspace>,
     secrets: Rc<AppSecrets>,
     supabase: Option<Entity<SupabasePane>>,
+    /// Panes for projects opened this session, most recent last.
+    projects: OpenProjects<Entity<PostgresPane>>,
     /// Shown above the work area when local storage could not be opened.
     notice: Option<String>,
+}
+
+/// What to say next to a project's name, when there is something to say.
+fn link_text(link: Link) -> Option<&'static str> {
+    match link {
+        Link::Idle | Link::Online => None,
+        Link::Connecting { .. } => Some("Connecting"),
+        Link::Offline { .. } => Some("Offline"),
+        Link::NeedsPassword => Some("Password needed"),
+        Link::Misconfigured => Some("Check settings"),
+    }
 }
 
 impl RustBase {
@@ -238,6 +251,7 @@ impl RustBase {
                 workspace,
                 secrets,
                 supabase: None,
+                projects: OpenProjects::default(),
                 notice,
             }
         })
@@ -254,9 +268,43 @@ impl RustBase {
         cx: &mut Context<Self>,
     ) -> Entity<PostgresPane> {
         self.apply(cx, |shell| shell.open(Section::Postgres));
-        self.postgres
-            .get_or_insert_with(|| cx.new(|cx| PostgresPane::new(window, cx)))
-            .clone()
+        // Fixtures must not touch a developer's keychain.
+        self.secrets = Rc::new(AppSecrets::Memory(Default::default()));
+        self.ensure_postgres(window, cx)
+    }
+
+    fn ensure_postgres(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PostgresPane> {
+        if let Some(pane) = &self.postgres {
+            return pane.clone();
+        }
+        let secrets = self.secrets.clone();
+        let pane = cx.new(|cx| PostgresPane::new(secrets, window, cx));
+        cx.subscribe(&pane, |this, pane, event: &PaneEvent, cx| {
+            if let PaneEvent::Save(endpoint) = event {
+                this.save_manual_connection(endpoint, cx);
+                pane.update(cx, |pane, cx| pane.saved_as_project(cx));
+            }
+        })
+        .detach();
+        self.postgres = Some(pane.clone());
+        pane
+    }
+
+    /// Keeps a manual connection as a project without an account, so
+    /// self-hosted servers appear in the switcher beside Supabase projects.
+    fn save_manual_connection(&mut self, endpoint: &Endpoint, cx: &mut Context<Self>) {
+        let profile = Profile::new(None, None, &endpoint.host, endpoint);
+        if let Err(error) = self
+            .workspace
+            .update(cx, |workspace, _| workspace.save_profile(&profile))
+        {
+            self.notice = Some(format!("Could not save the connection: {error}"));
+            cx.notify();
+        }
     }
 
     /// Applies a state change and redraws.
@@ -285,10 +333,24 @@ impl RustBase {
     ) -> Entity<SupabasePane> {
         let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
         let pane = cx.new(|cx| SupabasePane::new(workspace, secrets, api_base, window, cx));
-        cx.subscribe(&pane, |this, _, event: &SupabaseEvent, cx| match event {
-            SupabaseEvent::OpenPostgres => this.apply(cx, |shell| shell.open(Section::Postgres)),
-            SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, cx),
-        })
+        cx.subscribe_in(
+            &pane,
+            window,
+            |this, _, event: &SupabaseEvent, window, cx| match event {
+                SupabaseEvent::OpenPostgres => {
+                    this.apply(cx, |shell| shell.open(Section::Postgres))
+                }
+                SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
+                SupabaseEvent::AccountRemoved(profiles) => {
+                    for id in profiles {
+                        if let Some(closed) = this.projects.remove(id) {
+                            this.close_project(id, &closed, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         self.supabase = Some(pane.clone());
         pane
@@ -308,15 +370,120 @@ impl RustBase {
         self.create_supabase(api_base, window, cx)
     }
 
-    /// Switches the active project. Cached tables and the connection state
-    /// come from memory, so the call does no I/O.
-    fn switch_project(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        if self
+    /// Switches the active project. The cached tables and the connection
+    /// state come from memory, so the switch does no I/O; a project that is
+    /// not connected starts connecting in the background.
+    fn switch_project(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self
             .workspace
-            .update(cx, |workspace, _| workspace.switch_to(profile_id).is_some())
+            .read(cx)
+            .active()
+            .map(|profile| profile.id.clone());
+        let Some(switched) = self
+            .workspace
+            .update(cx, |workspace, _| workspace.switch_to(profile_id))
+        else {
+            return;
+        };
+        if let Some(previous) = previous.filter(|previous| previous != profile_id)
+            && let Some(pane) = self.project_pane(&previous)
         {
-            cx.notify();
+            pane.update(cx, |pane, cx| pane.set_active(false, window, cx));
         }
+        let pane = match self.project_pane(profile_id) {
+            Some(pane) => pane,
+            None => {
+                let saved = switched
+                    .catalog
+                    .value
+                    .clone()
+                    .zip(switched.catalog.fetched_at);
+                let secrets = self.secrets.clone();
+                let pane = cx.new(|cx| {
+                    PostgresPane::for_profile(
+                        &switched.profile,
+                        saved,
+                        switched.link,
+                        secrets,
+                        window,
+                        cx,
+                    )
+                });
+                let id = switched.profile.id.clone();
+                cx.subscribe(&pane, move |this, sender, event: &PaneEvent, cx| {
+                    // Only the pane now registered for this project may speak
+                    // for it: a closed pane says nothing more, and neither does
+                    // an older one for a project that was opened again.
+                    let current = this.project_pane(&id).map(|pane| pane.entity_id());
+                    if current != Some(sender.entity_id()) {
+                        return;
+                    }
+                    match event {
+                        PaneEvent::Link(link) => {
+                            this.workspace.update(cx, |workspace, _| {
+                                if let Some(slot) = workspace.link_mut(&id) {
+                                    *slot = *link;
+                                }
+                            });
+                            cx.notify();
+                        }
+                        PaneEvent::Catalog(snapshot) => {
+                            // The write goes to SQLite, so it stays off the UI thread.
+                            let cache = this.workspace.read(cx).cache().clone();
+                            let (id, snapshot) = (id.clone(), snapshot.clone());
+                            cx.background_executor()
+                                .spawn(async move {
+                                    if let Some(refresh) =
+                                        cache.begin_refresh::<CatalogSnapshot>(&id, true)
+                                    {
+                                        refresh.finish(Ok(snapshot));
+                                    }
+                                })
+                                .detach();
+                        }
+                        PaneEvent::Save(_) => {}
+                    }
+                })
+                .detach();
+                // Pane first, so its own events pass the guard above.
+                for (id, closed) in self.projects.open(profile_id, pane.clone()) {
+                    self.close_project(&id, &closed, cx);
+                }
+                pane
+            }
+        };
+        pane.update(cx, |pane, cx| pane.set_active(true, window, cx));
+        self.apply(cx, |shell| shell.open(Section::Tables));
+    }
+
+    /// Opens a saved project exactly as choosing it in the switcher does.
+    #[cfg(feature = "trace")]
+    pub fn fixture_open_project(
+        &mut self,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PostgresPane>> {
+        self.switch_project(profile_id, window, cx);
+        self.project_pane(profile_id)
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
+        self.project_pane(profile_id)
+    }
+
+    fn project_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
+        self.projects.get(profile_id).cloned()
+    }
+
+    /// Closes a project's session to make room for another. Its pending work
+    /// stops, and its connection state stops claiming a live session, so
+    /// switching back connects again. Its cached tables stay.
+    fn close_project(&mut self, id: &str, pane: &Entity<PostgresPane>, cx: &mut Context<Self>) {
+        pane.update(cx, |pane, _| pane.release());
+        self.workspace
+            .update(cx, |workspace, _| workspace.release(id));
     }
 
     fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -330,7 +497,14 @@ impl RustBase {
         let projects: Vec<(String, String)> = workspace
             .profiles()
             .iter()
-            .map(|profile| (profile.id.clone(), profile.name.clone()))
+            .map(|profile| {
+                let state = link_text(workspace.link(&profile.id));
+                let name = match state {
+                    Some(state) => format!("{} · {state}", profile.name),
+                    None => profile.name.clone(),
+                };
+                (profile.id.clone(), name)
+            })
             .collect();
 
         Button::new("project-switcher")
@@ -348,8 +522,10 @@ impl RustBase {
                     menu = menu.item(
                         PopupMenuItem::new(name.clone())
                             .checked(active.as_deref() == Some(id.as_str()))
-                            .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| this.switch_project(&target, cx));
+                            .on_click(move |_, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.switch_project(&target, window, cx)
+                                });
                             }),
                     );
                 }
@@ -415,6 +591,18 @@ impl RustBase {
                 .children(self.supabase.clone())
                 .into_any_element();
         }
+        if self.shell.active_section() == Some(Section::Tables)
+            && let Some(profile) = self.workspace.read(cx).active()
+            && let Some(pane) = self.project_pane(&profile.id)
+        {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(pane)
+                .into_any_element();
+        }
         if self.shell.active_section() == Some(Section::Tables) {
             return div()
                 .flex_1()
@@ -463,8 +651,8 @@ impl Render for RustBase {
         if self.shell.active_section() == Some(Section::Supabase) {
             self.ensure_supabase(window, cx);
         }
-        if self.shell.active_section() == Some(Section::Postgres) && self.postgres.is_none() {
-            self.postgres = Some(cx.new(|cx| PostgresPane::new(window, cx)));
+        if self.shell.active_section() == Some(Section::Postgres) {
+            self.ensure_postgres(window, cx);
         }
         // Closing the focused tab drops focus; take it back so shortcuts keep working.
         if window.focused(cx).is_none() {
@@ -486,9 +674,11 @@ impl Render for RustBase {
                 cx.listener(|this, _: &PreviousTab, _, cx| this.apply(cx, |s| s.cycle_tab(false))),
             )
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.apply(cx, Shell::close_tab)))
-            .on_action(cx.listener(|this, _: &NextProject, _, cx| {
-                this.workspace
-                    .update(cx, |workspace, _| workspace.next_project());
+            .on_action(cx.listener(|this, _: &NextProject, window, cx| {
+                let next = this.workspace.read(cx).next_after_active();
+                if let Some(id) = next {
+                    this.switch_project(&id, window, cx);
+                }
             }))
             .size_full()
             .bg(theme.background)

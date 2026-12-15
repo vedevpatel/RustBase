@@ -41,6 +41,50 @@ impl From<crate::postgres::ConnectKind> for Failure {
     }
 }
 
+/// The projects whose sessions are open, oldest first. Opening more than
+/// `MAX_OPEN` closes the oldest ones; the project just opened always stays.
+pub struct OpenProjects<T> {
+    entries: Vec<(String, T)>,
+}
+
+impl<T> Default for OpenProjects<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> OpenProjects<T> {
+    pub const MAX_OPEN: usize = 4;
+
+    pub fn get(&self, profile_id: &str) -> Option<&T> {
+        self.entries
+            .iter()
+            .find(|(id, _)| id == profile_id)
+            .map(|(_, value)| value)
+    }
+
+    /// Takes a project out, whatever its place in the order.
+    pub fn remove(&mut self, profile_id: &str) -> Option<T> {
+        let index = self.entries.iter().position(|(id, _)| id == profile_id)?;
+        Some(self.entries.remove(index).1)
+    }
+
+    /// Adds a newly opened project and returns the ones that no longer fit.
+    pub fn open(&mut self, profile_id: &str, value: T) -> Vec<(String, T)> {
+        self.entries.push((profile_id.to_owned(), value));
+        let mut evicted = Vec::new();
+        while self.entries.len() > Self::MAX_OPEN {
+            match self.entries.iter().position(|(id, _)| id != profile_id) {
+                Some(oldest) => evicted.push(self.entries.remove(oldest)),
+                None => break,
+            }
+        }
+        evicted
+    }
+}
+
 /// The connection state of one project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -122,6 +166,19 @@ impl Link {
         }
     }
 
+    /// The session behind this state was closed to make room. Anything that
+    /// claimed or awaited a live connection becomes "not connected this run",
+    /// so coming back connects again. A rejected password or a bad address is
+    /// about the saved settings, not the session, and stays.
+    pub fn evicted(&mut self) {
+        if matches!(
+            self,
+            Self::Online | Self::Connecting { .. } | Self::Offline { .. }
+        ) {
+            *self = Self::Idle;
+        }
+    }
+
     /// The password, address or certificate changed.
     pub fn reset(&mut self) {
         *self = Self::Idle;
@@ -199,6 +256,14 @@ impl Workspace {
             })
     }
 
+    /// The project's session was closed. Its connection state no longer
+    /// describes anything live; its cached tables are kept.
+    pub fn release(&mut self, profile_id: &str) {
+        if let Some(link) = self.links.get_mut(profile_id) {
+            link.evicted();
+        }
+    }
+
     /// Makes `profile_id` the active project. Memory only. An unknown id
     /// changes nothing.
     pub fn switch_to(&mut self, profile_id: &str) -> Option<Switched> {
@@ -213,6 +278,19 @@ impl Workspace {
             link: self.link(&profile.id),
             profile,
         })
+    }
+
+    /// The project after the active one in list order, wrapping around, or
+    /// the first when none is active.
+    pub fn next_after_active(&self) -> Option<String> {
+        let next = match self.active.as_deref() {
+            Some(id) => {
+                let index = self.profiles.iter().position(|profile| profile.id == id);
+                index.map_or(0, |index| index + 1) % self.profiles.len().max(1)
+            }
+            None => 0,
+        };
+        self.profiles.get(next).map(|profile| profile.id.clone())
     }
 
     /// Cycles to the next project in list order, starting from the first.
@@ -727,5 +805,116 @@ mod tests {
         let switched = next_run.switch_to(&a.id).unwrap();
         assert_eq!(switched.catalog.value.unwrap().tables[0].name, "users");
         assert_eq!(switched.link, Link::Idle);
+    }
+
+    // ----- evicting idle projects -----------------------------------------
+
+    #[test]
+    fn opening_a_fifth_project_closes_the_oldest_and_never_the_new_one() {
+        let mut open = OpenProjects::default();
+        for id in ["a", "b", "c", "d"] {
+            assert!(open.open(id, ()).is_empty());
+        }
+        let closed = open.open("e", ());
+        assert_eq!(
+            closed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(open.get("a").is_none() && open.get("e").is_some());
+        // Reopening the first closes the next oldest, not itself.
+        let closed = open.open("a", ());
+        assert_eq!(
+            closed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
+        assert!(open.get("a").is_some());
+    }
+
+    #[test]
+    fn removing_a_project_leaves_the_others_in_order() {
+        let mut open = OpenProjects::default();
+        for id in ["a", "b", "c"] {
+            open.open(id, id.to_uppercase());
+        }
+        assert_eq!(open.remove("b").as_deref(), Some("B"));
+        assert!(open.remove("b").is_none() && open.remove("zzz").is_none());
+        assert!(open.get("a").is_some() && open.get("c").is_some());
+        // Room freed by a removal is not filled by closing anything else.
+        assert!(open.open("d", "D".into()).is_empty());
+        assert!(open.open("e", "E".into()).is_empty());
+        assert_eq!(open.open("f", "F".into()).len(), 1);
+    }
+
+    #[test]
+    fn closing_a_session_clears_what_claimed_it_was_live() {
+        for (before, after) in [
+            (Link::Online, Link::Idle),
+            (Link::Connecting { attempts: 2 }, Link::Idle),
+            (
+                Link::Offline {
+                    attempts: 3,
+                    retry_at: 10,
+                },
+                Link::Idle,
+            ),
+            // About the saved settings, not the session: kept.
+            (Link::NeedsPassword, Link::NeedsPassword),
+            (Link::Misconfigured, Link::Misconfigured),
+            (Link::Idle, Link::Idle),
+        ] {
+            let mut link = before;
+            link.evicted();
+            assert_eq!(link, after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn five_projects_then_back_to_the_first_reconnects_with_its_cache() {
+        let mut ws = workspace();
+        let ids: Vec<String> = (0..6)
+            .map(|index| add(&mut ws, None, &format!("p{index}")).id)
+            .collect();
+        let mut open = OpenProjects::default();
+        let mut sessions = 0;
+        // What the app does on a switch: open, close what no longer fits,
+        // connect when the state says one is due.
+        let mut switch = |ws: &mut Workspace, open: &mut OpenProjects<()>, id: &str| {
+            let switched = ws.switch_to(id).unwrap();
+            if open.get(id).is_none() {
+                for (closed, _) in open.open(id, ()) {
+                    ws.release(&closed);
+                }
+                if switched.link.due(0) {
+                    let link = ws.link_mut(id).unwrap();
+                    link.connecting();
+                    link.connected();
+                    sessions += 1;
+                }
+            }
+        };
+
+        for (index, id) in ids.iter().enumerate() {
+            assert!(ws.record_catalog(id, snapshot(&format!("table_{index}"))));
+            switch(&mut ws, &mut open, id);
+        }
+        // Six opened, four kept: the first two were closed and say so.
+        assert_eq!(ws.link(&ids[0]), Link::Idle);
+        assert_eq!(ws.link(&ids[1]), Link::Idle);
+        assert!(ws.link(&ids[2]).is_online() && ws.link(&ids[5]).is_online());
+        // Their cached tables survived.
+        let view = ws.switch_to(&ids[0]).unwrap().catalog;
+        assert_eq!(view.value.unwrap().tables[0].name, "table_0");
+
+        // Back to the first: not marked live, so a connection is due, and it
+        // is made. A newer catalog replaces the cached one.
+        assert!(ws.link(&ids[0]).due(0));
+        switch(&mut ws, &mut open, &ids[0]);
+        assert!(ws.link(&ids[0]).is_online());
+        assert_eq!(sessions, 7);
+        assert!(ws.record_catalog(&ids[0], snapshot("table_0_new")));
+        let view = ws.switch_to(&ids[0]).unwrap().catalog;
+        assert_eq!(view.value.unwrap().tables[0].name, "table_0_new");
+        // Opening it closed the next oldest, which is no longer claimed live.
+        assert_eq!(ws.link(&ids[2]), Link::Idle);
     }
 }

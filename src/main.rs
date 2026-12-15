@@ -136,7 +136,8 @@ fn main() {
                                 let pane = view.update(cx, |view, cx| {
                                     view.open_supabase_fixture(api.base(), window, cx)
                                 });
-                                *supabase_pane.borrow_mut() = Some((pane.downgrade(), api));
+                                *supabase_pane.borrow_mut() =
+                                    Some((pane.downgrade(), view.downgrade(), api));
                             }
                             Err(error) => {
                                 eprintln!("supabase fixture: {error}");
@@ -168,8 +169,8 @@ fn main() {
                             supabase::keychain::run_fixture(cx);
                         }
                         #[cfg(feature = "trace")]
-                        if let Some((pane, api)) = supabase_pane.borrow_mut().take() {
-                            supabase::pane::run_fixture(pane, api, handle, cx);
+                        if let Some((pane, app, api)) = supabase_pane.borrow_mut().take() {
+                            supabase::pane::run_fixture(pane, app, api, handle, cx);
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {

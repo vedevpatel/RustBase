@@ -6,11 +6,15 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use super::{Mode, SupabasePane, TokenState};
+use crate::app::RustBase;
+use crate::postgres::{Endpoint, PostgresPane};
 use crate::supabase::cache::Problem;
 use crate::supabase::credentials::TokenVault;
 use crate::supabase::keychain::AppSecrets;
 use crate::supabase::management::Discovery;
 use crate::supabase::mock::{MockApi, Reply};
+use crate::supabase::store::Profile;
+use crate::supabase::workspace::Link;
 
 const AAA: &str = "aaaaaaaaaaaaaaaaaaaa";
 const BBB: &str = "bbbbbbbbbbbbbbbbbbbb";
@@ -71,11 +75,17 @@ pub fn start_mock() -> Result<MockApi, String> {
 
 pub fn run_fixture(
     pane: WeakEntity<SupabasePane>,
+    app: WeakEntity<RustBase>,
     api: MockApi,
     window: AnyWindowHandle,
     cx: &mut App,
 ) {
-    let fixture = Fixture { pane, api, window };
+    let fixture = Fixture {
+        pane,
+        app,
+        api,
+        window,
+    };
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
             Ok(()) => eprintln!(
@@ -93,6 +103,7 @@ pub fn run_fixture(
 
 struct Fixture {
     pane: WeakEntity<SupabasePane>,
+    app: WeakEntity<RustBase>,
     api: MockApi,
     window: AnyWindowHandle,
 }
@@ -108,6 +119,18 @@ impl Fixture {
         })
         .and_then(|result| result)
         .map_err(|_| "The Supabase fixture window closed.".into())
+    }
+
+    fn app<T>(
+        &self,
+        cx: &mut AsyncApp,
+        update: impl FnOnce(&mut RustBase, &mut Window, &mut Context<RustBase>) -> T,
+    ) -> Result<T, String> {
+        cx.update_window(self.window, |_, window, cx| {
+            self.app.update(cx, |app, cx| update(app, window, cx))
+        })
+        .and_then(|result| result)
+        .map_err(|_| "The app window closed.".into())
     }
 
     async fn wait_for<T>(
@@ -445,6 +468,192 @@ impl Fixture {
             return Err(format!(
                 "A pending refresh left state behind after removal: {left:?}"
             ));
+        }
+        self.account_removal_closes_its_projects(cx, &good).await?;
+        Ok(())
+    }
+}
+
+impl Fixture {
+    fn save_profile(
+        &self,
+        cx: &mut AsyncApp,
+        account: Option<&str>,
+        name: &str,
+    ) -> Result<String, String> {
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: 9,
+            database: name.into(),
+            user: "reader".into(),
+            ca_file: None,
+        };
+        self.update(cx, |pane, _, cx| {
+            let profile = Profile::new(account.map(str::to_owned), None, name, &endpoint);
+            pane.workspace
+                .update(cx, |workspace, _| workspace.save_profile(&profile))
+                .map(|saved| saved.id)
+                .map_err(|error| error.to_string())
+        })?
+    }
+
+    fn is_working(&self, cx: &mut AsyncApp, pane: &Entity<PostgresPane>) -> Result<bool, String> {
+        self.update(cx, |_, _, cx| pane.read(cx).fixture_has_work())
+    }
+
+    fn is_open(&self, cx: &mut AsyncApp, id: &str) -> Result<bool, String> {
+        self.app(cx, |app, _, _| app.fixture_pane(id).is_some())
+    }
+
+    /// Removing an account closes the sessions of its projects and nothing
+    /// else, and a closed pane can no longer report on its project.
+    async fn account_removal_closes_its_projects(
+        &self,
+        cx: &mut AsyncApp,
+        good: &str,
+    ) -> Result<(), String> {
+        // Two accounts.
+        let mut accounts = Vec::new();
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.start_sign_in(None, cx))?;
+            self.submit(cx, good).await?;
+            let id = self
+                .wait_for(cx, "a signed-in account", |pane, _| {
+                    pane.signing_in
+                        .is_none()
+                        .then(|| pane.account.clone())
+                        .flatten()
+                })
+                .await?;
+            accounts.push(id);
+        }
+        let (first, second) = (accounts[0].clone(), accounts[1].clone());
+        if first == second {
+            return Err("Two sign-ins gave one account.".into());
+        }
+
+        // Three projects of the first account, one of the second, one manual.
+        let first_a = self.save_profile(cx, Some(&first), "first-a")?;
+        let first_b = self.save_profile(cx, Some(&first), "first-b")?;
+        let other = self.save_profile(cx, Some(&second), "second-a")?;
+        let manual = self.save_profile(cx, None, "manual")?;
+
+        // Open each and give it work to cancel. Four fit without eviction.
+        let mut panes: Vec<(String, Entity<PostgresPane>)> = Vec::new();
+        for id in [&first_a, &first_b, &other, &manual] {
+            let pane = self
+                .app(cx, |app, window, cx| {
+                    app.fixture_open_project(id, window, cx)
+                })?
+                .ok_or("A project did not open.")?;
+            // Let the pane's own first connection attempt finish, so it cannot
+            // overwrite the work given next.
+            let started = Instant::now();
+            while self.is_working(cx, &pane)? {
+                if started.elapsed() > Duration::from_secs(10) {
+                    return Err("A new project never settled.".into());
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+            }
+            self.update(cx, |_, window, cx| {
+                pane.update(cx, |pane, cx| pane.fixture_hold_work(window, cx))
+            })?;
+            panes.push((id.clone(), pane));
+        }
+        for (id, pane) in &panes {
+            if !self.is_working(cx, pane)? {
+                return Err(format!("Project {id} had no work to cancel."));
+            }
+        }
+
+        // Remove the first account.
+        self.update(cx, |pane, _, cx| {
+            pane.select_account(first.clone(), cx);
+        })?;
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
+        }
+        self.wait_for(cx, "the first account to be removed", |pane, cx| {
+            let workspace = pane.workspace.read(cx);
+            (workspace
+                .accounts()
+                .iter()
+                .all(|account| account.id != first)
+                && pane.removing.is_none())
+            .then_some(())
+        })
+        .await?;
+
+        // Its projects are closed and have stopped; the others are untouched.
+        for id in [&first_a, &first_b] {
+            if self.is_open(cx, id)? {
+                return Err(format!(
+                    "Project {id} stayed open after its account was removed."
+                ));
+            }
+        }
+        for (id, pane) in &panes[..2] {
+            if self.is_working(cx, pane)? {
+                return Err(format!(
+                    "Project {id} kept working after its account was removed."
+                ));
+            }
+        }
+        for (id, pane) in &panes[2..] {
+            let (is_open, is_working) = (self.is_open(cx, id)?, self.is_working(cx, pane)?);
+            if !is_open || !is_working {
+                let which = if *id == other {
+                    "other account"
+                } else {
+                    "manual"
+                };
+                let link = self.update(cx, |pane, _, cx| pane.workspace.read(cx).link(id))?;
+                return Err(format!(
+                    "Project {id} belongs to another connection and was closed \
+                     (open: {is_open}, working: {is_working}, {which}, {link:?})."
+                ));
+            }
+            let link = self.update(cx, |pane, _, cx| pane.workspace.read(cx).link(id))?;
+            if !matches!(link, Link::Offline { .. }) {
+                return Err(format!("Project {id} lost its state: {link:?}."));
+            }
+        }
+
+        // A late report from a removed project changes nothing.
+        let (gone_id, gone) = panes[0].clone();
+        self.update(cx, |_, _, cx| {
+            gone.update(cx, |pane, cx| pane.fixture_report(Link::Online, cx))
+        })?;
+        let link = self.update(cx, |pane, _, cx| pane.workspace.read(cx).link(&gone_id))?;
+        if link.is_online() {
+            return Err("A removed project's late report marked it online.".into());
+        }
+
+        // A closed project that is opened again is not touched by the old pane.
+        let (old_id, old) = panes[2].clone();
+        let mut extra = Vec::new();
+        for name in ["x1", "x2", "x3"] {
+            extra.push(self.save_profile(cx, None, name)?);
+        }
+        for id in &extra {
+            self.app(cx, |app, window, cx| {
+                app.fixture_open_project(id, window, cx)
+            })?;
+        }
+        if self.is_open(cx, &old_id)? || self.is_working(cx, &old)? {
+            return Err("The oldest project was not closed to make room.".into());
+        }
+        self.app(cx, |app, window, cx| {
+            app.fixture_open_project(&old_id, window, cx)
+        })?;
+        self.update(cx, |_, _, cx| {
+            old.update(cx, |pane, cx| pane.fixture_report(Link::Online, cx))
+        })?;
+        let link = self.update(cx, |pane, _, cx| pane.workspace.read(cx).link(&old_id))?;
+        if link.is_online() {
+            return Err("The old pane marked the reopened project online.".into());
         }
         Ok(())
     }
