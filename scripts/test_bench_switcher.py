@@ -99,5 +99,30 @@ class SamplesTest(unittest.TestCase):
             bs.samples(trace(events + unfinished))
 
 
+class FailuresTest(unittest.TestCase):
+    def entry(self, unanswered=0, disturbed=()):
+        return {
+            "unanswered": {"Open": unanswered, "Filter": 0},
+            "disturbed": list(disturbed),
+        }
+
+    def test_a_clean_result_is_accepted(self):
+        self.assertEqual(bs.failures({"a": self.entry()}), [])
+
+    def test_an_unanswered_input_fails_the_benchmark(self):
+        found = bs.failures({"a": self.entry(unanswered=1)})
+        self.assertEqual(len(found), 1)
+        self.assertIn("no frame answered", found[0])
+
+    def test_a_disturbed_attempt_fails_the_benchmark(self):
+        found = bs.failures({"a": self.entry(disturbed=["run 1: x"])})
+        self.assertEqual(len(found), 1)
+
+    def test_every_build_is_judged(self):
+        found = bs.failures({"a": self.entry(), "b": self.entry(unanswered=2)})
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].startswith("b:"))
+
+
 if __name__ == "__main__":
     unittest.main()
