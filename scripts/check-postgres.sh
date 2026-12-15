@@ -144,6 +144,11 @@ case "${RUSTBASE_FIXTURE_WORKLOADS:-}" in
     *) echo "RUSTBASE_FIXTURE_WORKLOADS must be empty or 'realistic'." >&2; exit 1 ;;
 esac
 
+# Invented tables for the catalog screenshots; see scripts/catalog-gallery.sh.
+if [[ -n "${RUSTBASE_FIXTURE_GALLERY:-}" ]]; then
+    "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <scripts/fixtures/catalog-gallery.sql
+fi
+
 export RUSTBASE_TEST_PG_PORT="$port" RUSTBASE_TEST_PG_CA="$fixture/ca.pem"
 if [[ $# -gt 0 ]]; then
     "$@"

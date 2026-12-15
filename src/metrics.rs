@@ -41,6 +41,12 @@ pub enum Script {
     SwitcherBench,
     #[cfg(feature = "trace")]
     ShellFixture,
+    #[cfg(feature = "trace")]
+    CatalogFixture,
+    #[cfg(feature = "trace")]
+    CatalogGallery,
+    #[cfg(feature = "trace")]
+    CatalogBench,
 }
 
 impl Script {
@@ -80,6 +86,12 @@ impl Script {
             ("switcher-fixture", []) => Some(Script::SwitcherFixture),
             #[cfg(feature = "trace")]
             ("shell-fixture", []) => Some(Script::ShellFixture),
+            #[cfg(feature = "trace")]
+            ("catalog-fixture", []) => Some(Script::CatalogFixture),
+            #[cfg(feature = "trace")]
+            ("catalog-gallery", []) => Some(Script::CatalogGallery),
+            #[cfg(feature = "trace")]
+            ("catalog-bench", []) => Some(Script::CatalogBench),
             #[cfg(feature = "trace")]
             ("switcher-bench", []) => Some(Script::SwitcherBench),
             ("idle", []) => Some(Script::Idle(60)),
@@ -309,6 +321,12 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         Script::SwitcherBench => {}
         #[cfg(feature = "trace")]
         Script::ShellFixture => {}
+        #[cfg(feature = "trace")]
+        Script::CatalogFixture => {}
+        #[cfg(feature = "trace")]
+        Script::CatalogGallery => {}
+        #[cfg(feature = "trace")]
+        Script::CatalogBench => {}
         Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on

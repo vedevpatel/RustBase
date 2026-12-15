@@ -1,4 +1,5 @@
 mod app;
+mod catalog;
 mod grid;
 mod launch;
 mod layout;
@@ -57,7 +58,7 @@ fn usage() -> ! {
     );
     #[cfg(feature = "trace")]
     eprintln!(
-        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench | shell-fixture"
+        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench | shell-fixture | catalog-fixture | catalog-gallery | catalog-bench"
     );
     std::process::exit(2);
 }
@@ -182,7 +183,15 @@ fn main() {
                         *switcher_view.borrow_mut() = Some(view.downgrade());
                     }
                     #[cfg(feature = "trace")]
-                    if script == Some(Script::ShellFixture) {
+                    if matches!(
+                        script,
+                        Some(
+                            Script::ShellFixture
+                                | Script::CatalogFixture
+                                | Script::CatalogGallery
+                                | Script::CatalogBench
+                        )
+                    ) {
                         *shell_view.borrow_mut() = Some(view.downgrade());
                     }
                     #[cfg(feature = "trace")]
@@ -222,7 +231,15 @@ fn main() {
                         }
                         #[cfg(feature = "trace")]
                         if let Some(view) = shell_view.borrow_mut().take() {
-                            app::run_shell_fixture(view, handle, cx);
+                            if metrics.script == Some(Script::CatalogFixture) {
+                                app::run_catalog_fixture(view, handle, cx);
+                            } else if metrics.script == Some(Script::CatalogGallery) {
+                                app::run_catalog_gallery(view, handle, cx);
+                            } else if metrics.script == Some(Script::CatalogBench) {
+                                app::run_catalog_bench(view, handle, cx);
+                            } else {
+                                app::run_shell_fixture(view, handle, cx);
+                            }
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {
