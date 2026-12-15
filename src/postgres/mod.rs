@@ -1,5 +1,7 @@
 mod browser;
 mod connection;
+#[cfg(test)]
+mod workloads;
 
 pub use browser::PostgresPane;
 #[cfg(feature = "trace")]
