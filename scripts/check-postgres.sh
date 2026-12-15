@@ -129,7 +129,7 @@ if [[ $# -gt 0 ]]; then
     "$@"
 else
     cargo test --locked --color never postgres::connection::tests:: -- --ignored | tee "$fixture/results"
-    for test in browses_postgres_over_verified_tls recovers_from_interrupted_reads; do
+    for test in browses_postgres_over_verified_tls recovers_from_interrupted_reads classifies_connection_failures; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2
             exit 1

@@ -1,7 +1,7 @@
 //! Native-window checks and timing markers for the disposable fixture.
 use std::time::{Duration, Instant};
 
-use super::{Password, PostgresPane, ReadError};
+use super::{Link, Password, PostgresPane, ReadError};
 use crate::{grid::Cell, metrics};
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
@@ -77,6 +77,7 @@ impl Fixture {
             .map(|tenant| format!(".{tenant}"))
             .unwrap_or_default();
         let reader = format!("rustbase_reader{suffix}");
+        let reader_name = reader.clone();
         let other = format!("rustbase_other{suffix}");
         cx.background_executor()
             .timer(Duration::from_millis(200))
@@ -110,6 +111,9 @@ impl Fixture {
             })
             .await?;
         sample_footprint("postgres footprint catalog");
+        if !self.update(cx, |pane, _, _| pane.link.is_online())? {
+            return Err("A live session was not reported online.".into());
+        }
 
         self.update(cx, |pane, window, cx| {
             pane.load_page(payloads, 0, window, cx)
@@ -188,6 +192,73 @@ impl Fixture {
         }
         self.wait_for_cell(cx, 0, 1, "second role only").await?;
         self.update(cx, |pane, _, cx| pane.disconnect(cx))?;
+        self.check_failure_states(cx, &reader_name, password).await
+    }
+
+    /// Real failures drive the same states the project switcher uses: a
+    /// rejected login waits for the user, an unreachable server will retry.
+    async fn check_failure_states(
+        &self,
+        cx: &mut AsyncApp,
+        user: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let closed_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|_| "No free port for the unreachable-server check.")?
+            .port()
+            .to_string();
+        let real_port = self.update(cx, |pane, _, cx| {
+            pane.form.port.read(cx).value().to_string()
+        })?;
+        for (port, secret, expected) in [
+            (&real_port, "definitely-not-the-password", "needs password"),
+            (&closed_port, password, "offline"),
+            (&real_port, password, "online"),
+        ] {
+            self.update(cx, |pane, window, cx| {
+                for (field, value) in [
+                    (&pane.form.port, port.as_str()),
+                    (&pane.form.user, user),
+                    (&pane.form.password, secret),
+                ] {
+                    field.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+                pane.connect(window, cx);
+            })?;
+            let started = Instant::now();
+            loop {
+                let (pending, link) =
+                    self.update(cx, |pane, _, _| (pane.pending.is_some(), pane.link))?;
+                if !pending {
+                    let matches = match expected {
+                        "needs password" => link == Link::NeedsPassword,
+                        "offline" => matches!(link, Link::Offline { attempts: 1, .. }),
+                        _ => link.is_online(),
+                    };
+                    if !matches {
+                        return Err(format!("Expected {expected}, found {link:?}."));
+                    }
+                    break;
+                }
+                if started.elapsed() > Duration::from_secs(20) {
+                    return Err(format!("Timed out waiting for {expected}."));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(5))
+                    .await;
+            }
+            // A rejected login must not retry by itself.
+            if expected == "needs password" {
+                let due = self.update(cx, |pane, _, _| {
+                    pane.link.due(crate::supabase::store::now() + 3_600)
+                })?;
+                if due {
+                    return Err("A rejected login was due for an automatic retry.".into());
+                }
+            }
+            self.update(cx, |pane, _, cx| pane.disconnect(cx))?;
+        }
         Ok(())
     }
 

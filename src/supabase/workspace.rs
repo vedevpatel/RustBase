@@ -29,6 +29,17 @@ pub enum Failure {
     Config,
 }
 
+impl From<crate::postgres::ConnectKind> for Failure {
+    fn from(kind: crate::postgres::ConnectKind) -> Self {
+        use crate::postgres::ConnectKind;
+        match kind {
+            ConnectKind::Network => Self::Network,
+            ConnectKind::Auth => Self::Auth,
+            ConnectKind::Config => Self::Config,
+        }
+    }
+}
+
 /// The connection state of one project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {

@@ -12,7 +12,11 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::grid::{GridPane, GridSource};
 
-use super::connection::{self, Endpoint, Password, ReadError, Session, TablePage, TableRef};
+use super::connection::{
+    self, ConnectError, ConnectKind, Endpoint, Password, ReadError, Session, TablePage, TableRef,
+};
+use crate::supabase::store::now;
+use crate::supabase::workspace::Link;
 
 #[cfg(feature = "trace")]
 mod fixture;
@@ -63,6 +67,16 @@ impl ConnectionForm {
     }
 }
 
+/// What the last failure means for the user, from the typed error kind.
+fn link_hint(link: Link) -> Option<&'static str> {
+    match link {
+        Link::NeedsPassword => Some("Check the user and password, then connect again."),
+        Link::Misconfigured => Some("Check the address, database name and certificate."),
+        Link::Offline { .. } => Some("The server could not be reached. Connect to try again."),
+        Link::Idle | Link::Connecting { .. } | Link::Online => None,
+    }
+}
+
 fn password_input(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
     InputState::new(window, cx)
         .masked(true)
@@ -88,6 +102,9 @@ pub struct PostgresPane {
     selected_table: Option<usize>,
     page: Option<PageView>,
     error: Option<String>,
+    /// Where this connection stands, by the same rules the project switcher
+    /// uses: a lost network retries, a rejected login waits for the user.
+    link: Link,
     keychain_status: Option<&'static str>,
 }
 
@@ -102,6 +119,7 @@ impl PostgresPane {
             selected_table: None,
             page: None,
             error: None,
+            link: Link::Idle,
             keychain_status: None,
         }
     }
@@ -131,6 +149,7 @@ impl PostgresPane {
         let saved = password.is_empty().then(|| cx.read_credentials(&key));
         self.error = None;
         self.keychain_status = None;
+        self.link.connecting();
         let generation = self.generation;
         crate::metrics::mark("postgres connect requested");
         self.pending = Some(cx.spawn_in(window, async move |this, cx| {
@@ -140,15 +159,19 @@ impl PostgresPane {
                         Ok(Some((account, secret))) => {
                             let secret = Password::new(secret);
                             if account != user {
-                                return Err("The saved password belongs to another user.".into());
+                                return Err(ConnectError::new(
+                                    ConnectKind::Auth,
+                                    "The saved password belongs to another user.",
+                                ));
                             }
                             secret
                         }
                         Ok(None) => password,
                         Err(_) => {
-                            return Err(
-                                "Could not read the saved password. Enter it to connect.".into()
-                            );
+                            return Err(ConnectError::new(
+                                ConnectKind::Auth,
+                                "Could not read the saved password. Enter it to connect.",
+                            ));
                         }
                     },
                     None => password,
@@ -157,9 +180,12 @@ impl PostgresPane {
                     let result = Session::connect(&endpoint, &password).await;
                     (result, password)
                 }));
-                let (result, password) = worker
-                    .await
-                    .map_err(|_| "The PostgreSQL connection worker stopped.".to_string())?;
+                let (result, password) = worker.await.map_err(|_| {
+                    ConnectError::new(
+                        ConnectKind::Network,
+                        "The PostgreSQL connection worker stopped.",
+                    )
+                })?;
                 let (session, ended) = result?;
                 let status = if remember {
                     let save = cx.update(|_, cx| cx.write_credentials(&key, &user, &password));
@@ -193,6 +219,7 @@ impl PostgresPane {
                             crate::metrics::mark_at("postgres catalog ready", session.catalog_ready_at);
                         }
                         pane.session = Some(session);
+                        pane.link.connected();
                         pane.keychain_status = status;
                         pane.connection_watch = Some(cx.spawn(async move |this, cx| {
                             if ended.await.is_err() {
@@ -201,6 +228,7 @@ impl PostgresPane {
                             let _ = this.update(cx, |pane, cx| {
                                 if pane.generation == generation {
                                     pane.disconnect(cx);
+                                    pane.link.lost(now());
                                     pane.error = Some(
                                         "The PostgreSQL connection was lost. Connect to start a new session.".into(),
                                     );
@@ -208,7 +236,10 @@ impl PostgresPane {
                             });
                         }));
                     }
-                    Err(message) => pane.error = Some(message),
+                    Err(error) => {
+                        pane.link.failed(error.kind.into(), now());
+                        pane.error = Some(error.message);
+                    }
                 }
                 cx.notify();
             });
@@ -224,6 +255,7 @@ impl PostgresPane {
         self.selected_table = None;
         self.page = None;
         self.error = None;
+        self.link.reset();
         self.keychain_status = None;
         cx.notify();
     }
@@ -301,6 +333,7 @@ impl PostgresPane {
             Err(error) => {
                 if error.reconnect {
                     self.disconnect(cx);
+                    self.link.lost(now());
                     self.error = Some(format!("{} Connect to start a new session.", error.message));
                 } else {
                     self.error = Some(error.message);
@@ -339,6 +372,12 @@ impl PostgresPane {
                                 "Read-only connection with certificate and hostname verification.",
                             ),
                     )
+                    .children(link_hint(self.link).map(|hint| {
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint)
+                    }))
                     .child(field("Host", Input::new(&self.form.host)))
                     .child(field("Port", Input::new(&self.form.port)))
                     .child(field("Database", Input::new(&self.form.database)))
