@@ -15,7 +15,7 @@ use gpui_kit::*;
 use crate::grid::{GridConfig, GridPane};
 use crate::launch::{Launch, LaunchEvent};
 use crate::layout::{Mode, SidebarState};
-use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane};
+use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane, bind_catalog_keys};
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
 use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
@@ -31,7 +31,10 @@ use crate::ui::{button_text, dot, icon, link_status, meta, tabular_figures, word
 #[cfg(feature = "trace")]
 mod fixture;
 #[cfg(feature = "trace")]
-pub use fixture::run as run_shell_fixture;
+pub use fixture::{
+    run as run_shell_fixture, run_bench as run_catalog_bench, run_catalog as run_catalog_fixture,
+    run_gallery as run_catalog_gallery,
+};
 
 const CONTEXT: &str = "RustBase";
 /// The key context of the sidebar drawer, so Escape closes it.
@@ -47,6 +50,7 @@ gpui_kit::actions!(
         ConnectSupabase,
         ConnectPostgres,
         CloseDrawer,
+        FocusCatalogSearch,
     ]
 );
 
@@ -67,6 +71,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("b"), ToggleSidebar, Some(CONTEXT)),
         KeyBinding::new(primary!("shift-p"), NextProject, Some(CONTEXT)),
         KeyBinding::new(primary!("k"), OpenSwitcher, Some(CONTEXT)),
+        // `/` focuses the table search, but never while any text field has
+        // focus: there it is just a character.
+        KeyBinding::new("/", FocusCatalogSearch, Some("RustBase && !Input")),
         KeyBinding::new("escape", CloseDrawer, Some(DRAWER_CONTEXT)),
         // The switcher treats these as its own Up and Down.
         KeyBinding::new(
@@ -80,6 +87,7 @@ pub fn bind_keys(cx: &mut App) {
             Some("Switcher"),
         ),
     ]);
+    bind_catalog_keys(cx);
 }
 
 /// The shortcut that opens the project switcher, as shown in the header.
@@ -146,7 +154,10 @@ pub struct RustBase {
     /// told apart from focus elsewhere.
     sidebar_focus: FocusHandle,
     /// Where focus returns when the drawer closes without a table chosen.
-    drawer_restore: Option<FocusHandle>,
+    drawer_restore: Option<FocusReturn>,
+    /// Where Escape sends focus from a docked sidebar, when `/` brought it
+    /// there.
+    search_restore: Option<FocusReturn>,
     shell: Shell,
     /// The seeded grid. Built only when it was asked for.
     grid: Option<Entity<GridPane>>,
@@ -169,11 +180,62 @@ pub struct RustBase {
 /// The switcher while it is open, and where focus returns when it closes.
 struct OpenSwitcherState {
     panel: Entity<Switcher>,
-    restore: Option<FocusHandle>,
+    restore: Option<FocusReturn>,
     _subscription: Subscription,
 }
 
+/// What the window was showing when a focus target was noted: the screen, and
+/// the project pane on it. A pane is identified by its entity, so a project
+/// that was closed and opened again is a different pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scene {
+    screen: Screen,
+    pane: Option<EntityId>,
+}
+
+/// A place focus can go back to, with the scene it belonged to. Weak, so a
+/// grid that was replaced is not kept alive. Focus only returns here if the
+/// window still shows that scene: a handle can outlive the screen it was on,
+/// and focusing it then would leave keyboard input going nowhere.
+struct FocusReturn {
+    handle: WeakFocusHandle,
+    scene: Scene,
+}
+
 impl RustBase {
+    fn scene(&self, cx: &App) -> Scene {
+        Scene {
+            screen: self.shell.screen,
+            pane: self.browser_pane(cx).map(|pane| pane.entity_id()),
+        }
+    }
+
+    /// Drops the places Escape would send focus back to. Called whenever the
+    /// project or screen they belong to goes away; `focus_target` also checks
+    /// the scene, so a target that slips past this is still refused.
+    fn forget_focus_targets(&mut self) {
+        self.drawer_restore = None;
+        self.search_restore = None;
+    }
+
+    /// Notes where focus is now, to come back to.
+    fn note_focus(&self, window: &Window, cx: &App) -> Option<FocusReturn> {
+        Some(FocusReturn {
+            handle: window.focused(cx)?.downgrade(),
+            scene: self.scene(cx),
+        })
+    }
+
+    /// The noted place, if it can still take focus: it exists, and the window
+    /// shows what it showed then.
+    fn focus_target(&self, noted: Option<FocusReturn>, cx: &App) -> Option<FocusHandle> {
+        let noted = noted?;
+        if noted.scene != self.scene(cx) {
+            return None;
+        }
+        noted.handle.upgrade()
+    }
+
     /// `synthetic` starts on the seeded grid (see `--grid`); otherwise the
     /// window opens on the project launch screen, and the grid is never built.
     pub fn view(
@@ -231,6 +293,7 @@ impl RustBase {
                 focus,
                 sidebar_focus: cx.focus_handle(),
                 drawer_restore: None,
+                search_restore: None,
                 shell: Shell::new(if grid.is_some() {
                     Screen::Synthetic
                 } else {
@@ -267,6 +330,9 @@ impl RustBase {
 
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.awaiting_grid = None;
+        if self.shell.screen != screen {
+            self.forget_focus_targets();
+        }
         self.shell.show(screen);
         cx.notify();
     }
@@ -307,6 +373,7 @@ impl RustBase {
                     pane.update(cx, |pane, cx| pane.saved_as_project(cx));
                 }
                 PaneEvent::PageSettled(grid) => this.page_settled(pane, grid, window, cx),
+                PaneEvent::CatalogDismissed => this.catalog_dismissed(window, cx),
                 _ => {}
             },
         )
@@ -357,14 +424,7 @@ impl RustBase {
                     this.show_postgres(window, cx);
                 }
                 SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
-                SupabaseEvent::AccountRemoved(profiles) => {
-                    for id in profiles {
-                        if let Some(closed) = this.projects.remove(id) {
-                            this.close_project(id, &closed, cx);
-                        }
-                    }
-                    cx.notify();
-                }
+                SupabaseEvent::AccountRemoved(profiles) => this.remove_projects(profiles, cx),
             },
         )
         .detach();
@@ -391,6 +451,12 @@ impl RustBase {
     /// not connected starts connecting in the background.
     fn switch_project(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.awaiting_grid = None;
+        // What focus would go back to belongs to the project being left.
+        self.forget_focus_targets();
+        // The search field in the sidebar belongs to the project being left.
+        if self.sidebar_focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
         let previous = self
             .workspace
             .read(cx)
@@ -464,6 +530,7 @@ impl RustBase {
                             PaneEvent::PageSettled(grid) => {
                                 this.page_settled(sender, grid, window, cx)
                             }
+                            PaneEvent::CatalogDismissed => this.catalog_dismissed(window, cx),
                             PaneEvent::Save(_) => {}
                         }
                     },
@@ -501,6 +568,12 @@ impl RustBase {
         self.project_pane(profile_id)
     }
 
+    /// What removing an account does to its open projects.
+    #[cfg(feature = "trace")]
+    pub fn fixture_remove_projects(&mut self, profiles: &[String], cx: &mut Context<Self>) {
+        self.remove_projects(profiles, cx);
+    }
+
     /// Whether the table sidebar is showing, docked or as the open drawer.
     #[cfg(feature = "trace")]
     pub fn fixture_catalog_open(&self) -> bool {
@@ -531,6 +604,18 @@ impl RustBase {
         }
     }
 
+    /// An account was removed: its projects close, and with them their
+    /// panes, searches and highlights.
+    fn remove_projects(&mut self, profiles: &[String], cx: &mut Context<Self>) {
+        self.forget_focus_targets();
+        for id in profiles {
+            if let Some(closed) = self.projects.remove(id) {
+                self.close_project(id, &closed, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Closes a project's session to make room for another. Its pending work
     /// stops, and its connection state stops claiming a live session, so
     /// switching back connects again. Its cached tables stay.
@@ -551,7 +636,7 @@ impl RustBase {
         }
         self.awaiting_grid = None;
         let rows = entries(self.workspace.read(cx));
-        let restore = window.focused(cx);
+        let restore = self.note_focus(window, cx);
         let panel = cx.new(|cx| Switcher::new(rows, window, cx));
         let subscription = cx.subscribe_in(
             &panel,
@@ -578,7 +663,7 @@ impl RustBase {
         let Some(open) = self.switcher.take() else {
             return;
         };
-        match open.restore.filter(|_| restore) {
+        match self.focus_target(open.restore.filter(|_| restore), cx) {
             Some(handle) => window.focus(&handle, cx),
             None => window.focus(&self.focus, cx),
         }
@@ -649,7 +734,7 @@ impl RustBase {
         let had_focus = self.sidebar_focus.contains_focused(window, cx);
         match mode {
             Mode::Drawer if !was_open => {
-                self.drawer_restore = window.focused(cx);
+                self.drawer_restore = self.note_focus(window, cx);
                 self.shell.toggle_sidebar();
                 window.focus(&self.sidebar_focus, cx);
             }
@@ -677,7 +762,8 @@ impl RustBase {
     }
 
     fn restore_focus_after_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.drawer_restore.take() {
+        let noted = self.drawer_restore.take();
+        match self.focus_target(noted, cx) {
             Some(handle) => window.focus(&handle, cx),
             None => window.focus(&self.focus, cx),
         }
@@ -719,6 +805,50 @@ impl RustBase {
             .is_none_or(|focused| focused == self.focus);
         if on_screen && self.switcher.is_none() && undisturbed {
             window.focus(grid, cx);
+        }
+    }
+
+    /// `/`: opens the sidebar if it is closed and puts the cursor in the
+    /// table search. Escape later returns to where the user was.
+    fn focus_catalog_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher.is_some() {
+            return;
+        }
+        let Some(pane) = self.browser_pane(cx) else {
+            return;
+        };
+        self.awaiting_grid = None;
+        let mode = self.shell.mode;
+        let inside = self.sidebar_focus.contains_focused(window, cx);
+        if !self.shell.sidebar.open(mode) {
+            if mode == Mode::Drawer {
+                self.drawer_restore = self.note_focus(window, cx);
+            } else {
+                self.search_restore = self.note_focus(window, cx);
+            }
+            self.shell.toggle_sidebar();
+        } else if !inside && mode == Mode::Docked {
+            self.search_restore = self.note_focus(window, cx);
+        }
+        pane.update(cx, |pane, cx| pane.focus_search(window, cx));
+        cx.notify();
+    }
+
+    /// Escape with nothing left to clear. A drawer closes and gives focus back;
+    /// a docked sidebar sends it to where `/` found it, or to the open table.
+    fn catalog_dismissed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.sidebar.drawer(self.shell.mode) {
+            self.close_drawer(window, cx);
+            return;
+        }
+        let noted = self.search_restore.take();
+        let target = self.focus_target(noted, cx).or_else(|| {
+            self.browser_pane(cx)
+                .and_then(|pane| pane.read(cx).grid_focus(cx))
+        });
+        match target {
+            Some(handle) => window.focus(&handle, cx),
+            None => window.focus(&self.focus, cx),
         }
     }
 
@@ -908,7 +1038,6 @@ impl RustBase {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let on_open = drawer.then(|| self.drawer_open_callback(pane, cx));
-        let tables = pane.read(cx).table_count();
         let list = pane.update(cx, |pane, pcx| pane.catalog(on_open, pcx));
         v_flex()
             .id("catalog-sidebar")
@@ -926,24 +1055,6 @@ impl RustBase {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.border)
-            .child(
-                h_flex()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .px(px(space::L))
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(text::META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child("Tables")
-                    .children(tables.map(|count| {
-                        div()
-                            .font_features(tabular_figures())
-                            .font_weight(FontWeight::NORMAL)
-                            .child(count.to_string())
-                    })),
-            )
             .child(div().flex_1().min_h_0().child(list))
     }
 
@@ -1191,11 +1302,14 @@ impl Render for RustBase {
         }
         // A closed drawer or changed screen can drop focus; take it back so
         // shortcuts keep working.
-        if window.focused(cx).is_none() {
+        let browser = self.browser_pane(cx);
+        // Also when the sidebar that held focus is no longer drawn.
+        if window.focused(cx).is_none()
+            || (browser.is_none() && self.sidebar_focus.contains_focused(window, cx))
+        {
             window.focus(&self.focus, cx);
         }
         let theme = cx.theme().clone();
-        let browser = self.browser_pane(cx);
         let mode = self.shell.mode;
         let docked = browser.is_some() && self.shell.sidebar.docked(mode);
         let drawer = browser.is_some() && self.shell.sidebar.drawer(mode);
@@ -1228,6 +1342,9 @@ impl Render for RustBase {
             }))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
                 this.open_switcher(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusCatalogSearch, window, cx| {
+                this.focus_catalog_search(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| {
                 let next = this.workspace.read(cx).next_after_active();

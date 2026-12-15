@@ -320,7 +320,9 @@ impl Fixture {
                         PaneEvent::Catalog(snapshot) => {
                             watcher.borrow_mut().1.push(snapshot.clone())
                         }
-                        PaneEvent::Save(_) | PaneEvent::PageSettled(_) => {}
+                        PaneEvent::Save(_)
+                        | PaneEvent::PageSettled(_)
+                        | PaneEvent::CatalogDismissed => {}
                     })
                     .detach();
                     pane

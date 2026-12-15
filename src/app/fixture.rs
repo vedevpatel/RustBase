@@ -9,8 +9,15 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use super::{ConnectPostgres, ConnectSupabase, Mode, RustBase, Screen};
+
+mod bench;
+mod catalog;
+mod gallery;
 use crate::launch::{self, LaunchEvent};
 use crate::supabase::workspace::Link;
+pub use bench::run_bench;
+pub use catalog::run_catalog;
+pub use gallery::run_gallery;
 
 pub fn run(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut App) {
     let fixture = Fixture {

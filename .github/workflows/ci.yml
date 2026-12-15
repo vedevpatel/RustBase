@@ -95,6 +95,8 @@ jobs:
         run: target/release/rustbase --script switcher-fixture
       - name: Application shell, launch screen and responsive drawer
         run: target/release/rustbase --script shell-fixture
+      - name: Searchable catalog, schema groups, keyboard and project isolation
+        run: target/release/rustbase --script catalog-fixture
       - uses: actions/upload-artifact@v4
         if: always()
         with:

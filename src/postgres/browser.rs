@@ -9,9 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputContentType, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
@@ -31,8 +29,10 @@ use crate::supabase::workspace::Link;
 
 #[cfg(feature = "trace")]
 mod fixture;
+mod sidebar;
 #[cfg(feature = "trace")]
 pub use fixture::run_fixture;
+pub use sidebar::bind_keys as bind_catalog_keys;
 
 struct ConnectionForm {
     host: Entity<InputState>,
@@ -124,6 +124,9 @@ pub enum PaneEvent {
     /// handle when rows arrived. Whether the grid takes focus is the
     /// window's call: it alone knows where the user is by now.
     PageSettled(Option<FocusHandle>),
+    /// Escape was pressed in the catalog with nothing left to clear: the
+    /// window decides where focus goes.
+    CatalogDismissed,
 }
 
 impl EventEmitter<PaneEvent> for PostgresPane {}
@@ -153,41 +156,11 @@ pub struct PostgresPane {
     editing: bool,
     saved: Option<Saved>,
     ticker: Option<Task<()>>,
-    cached_scroll: UniformListScrollHandle,
-    /// The rows of the cached list built for the last frame, and the label
-    /// of the last of them, for the fixture.
-    #[cfg(feature = "trace")]
-    cached_built: Rc<std::cell::RefCell<(std::ops::Range<usize>, String)>>,
+    /// The catalog list, its search and where the highlight is.
+    sidebar: sidebar::Sidebar,
 }
 
-/// Height of one row in the cached table list.
-const CACHED_ROW: f32 = size::ROW;
-
 impl PostgresPane {
-    /// How many tables the cached list holds, the rows it built for the last
-    /// frame and the label of the last of them.
-    #[cfg(feature = "trace")]
-    pub fn cached_list(&self) -> (usize, std::ops::Range<usize>, String) {
-        let count = self.saved.as_ref().map_or(0, |s| s.snapshot.tables.len());
-        let (range, last) = self.cached_built.borrow().clone();
-        (count, range, last)
-    }
-
-    /// Label of table `index` in the cached list.
-    #[cfg(feature = "trace")]
-    pub fn cached_label(&self, index: usize) -> Option<String> {
-        let table = self.saved.as_ref()?.snapshot.tables.get(index)?;
-        Some(format!("{}.{}", table.schema, table.name))
-    }
-
-    /// Scrolls the cached list so `index` is in view.
-    #[cfg(feature = "trace")]
-    pub fn scroll_cached_to(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.cached_scroll
-            .scroll_to_item(index, ScrollStrategy::Bottom);
-        cx.notify();
-    }
-
     /// The manual connection form, for any PostgreSQL server.
     pub fn new(secrets: Rc<AppSecrets>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
@@ -208,9 +181,7 @@ impl PostgresPane {
             editing: false,
             saved: None,
             ticker: None,
-            cached_scroll: UniformListScrollHandle::new(),
-            #[cfg(feature = "trace")]
-            cached_built: Rc::default(),
+            sidebar: sidebar::Sidebar::new(window, cx),
         }
     }
 
@@ -228,6 +199,9 @@ impl PostgresPane {
         pane.require_password = true;
         pane.form.remember_password = true;
         pane.saved = saved.map(|(snapshot, at)| Saved { snapshot, at });
+        if let Some(snapshot) = pane.saved.as_ref().map(|saved| saved.snapshot.clone()) {
+            pane.adopt_catalog(&snapshot.tables);
+        }
         pane.link = link;
         let ca = profile
             .ca_file
@@ -258,6 +232,8 @@ impl PostgresPane {
         self.active = active;
         if active {
             self.connect_if_due(window, cx);
+        } else {
+            self.drop_search_state(window, cx);
         }
         cx.notify();
     }
@@ -434,6 +410,9 @@ impl PostgresPane {
                             );
                         }
                         let snapshot = Self::snapshot(&session);
+                        // The list follows the session; a query being typed and
+                        // the schemas the user collapsed stay as they are.
+                        pane.adopt_catalog(&snapshot.tables);
                         pane.saved = Some(Saved {
                             snapshot: Arc::new(snapshot.clone()),
                             at: now(),
@@ -1021,15 +1000,6 @@ impl PostgresPane {
         self.link
     }
 
-    /// How many tables the list holds, live or saved.
-    pub fn table_count(&self) -> Option<usize> {
-        match (&self.session, &self.saved) {
-            (Some(session), _) => Some(session.tables.len()),
-            (None, Some(saved)) => Some(saved.snapshot.tables.len()),
-            _ => None,
-        }
-    }
-
     /// The schema and name of the open table.
     pub fn open_table(&self) -> Option<(&str, &str)> {
         let table = self.session.as_ref()?.tables.get(self.selected_table?)?;
@@ -1072,141 +1042,6 @@ impl PostgresPane {
     /// Whether this pane is the manual form with no session.
     pub fn is_form(&self) -> bool {
         self.session.is_none() && (self.profile_id.is_none() || self.editing)
-    }
-
-    /// The table list for the sidebar. Live tables open on click; the saved
-    /// list from the last session is for reading only.
-    pub fn catalog(&self, on_open: Option<OnOpen>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let muted = theme.muted_foreground;
-        let note = |message: &'static str| {
-            div()
-                .px(px(space::M))
-                .py(px(space::S))
-                .text_size(px(text::META))
-                .text_color(muted)
-                .child(message)
-        };
-        if let Some(session) = &self.session {
-            let count = session.tables.len();
-            if count == 0 {
-                return note("No readable tables").into_any_element();
-            }
-            let truncated = session.catalog_truncated;
-            // Only the rows in view are built, so opening or resizing the
-            // sidebar costs the same for 1,000 tables as for ten.
-            let list = uniform_list(
-                "postgres-tables",
-                count,
-                cx.processor(move |pane, range: std::ops::Range<usize>, _, cx| {
-                    let Some(session) = pane.session.as_ref() else {
-                        return Vec::new();
-                    };
-                    let busy = pane.pending.is_some();
-                    let selected = pane.selected_table;
-                    range
-                        .filter_map(|index| {
-                            let table = session.tables.get(index)?;
-                            Some(
-                                Button::new(("postgres-table", index))
-                                    .ghost()
-                                    .w_full()
-                                    .h(px(size::ROW))
-                                    .px(px(space::S))
-                                    .selected(selected == Some(index))
-                                    .disabled(busy)
-                                    .accessibility_label(table.label())
-                                    .on_click({
-                                        let on_open = on_open.clone();
-                                        cx.listener(move |pane, _, window, cx| {
-                                            pane.open_from_catalog(
-                                                index,
-                                                on_open.as_ref(),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap(px(space::S))
-                                            .items_center()
-                                            .child(icon(IconName::Table).text_color(muted))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_size(px(text::BODY))
-                                                    .text_left()
-                                                    .child(table.label()),
-                                            ),
-                                    ),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&self.cached_scroll)
-            .flex_1()
-            .min_h_0()
-            .w_full();
-            return v_flex()
-                .id("postgres-tables")
-                .size_full()
-                .min_h_0()
-                .p(px(space::S))
-                .child(list)
-                .when(truncated, |column| {
-                    column.child(note("Showing the first 1,000 tables"))
-                })
-                .into_any_element();
-        }
-        if let Some(saved) = &self.saved {
-            let snapshot = saved.snapshot.clone();
-            let count = snapshot.tables.len();
-            if count == 0 {
-                return note("No readable tables").into_any_element();
-            }
-            // Only the rows in view are built, so a project with hundreds
-            // of tables draws as fast as one with a few.
-            #[cfg(feature = "trace")]
-            let built = self.cached_built.clone();
-            return uniform_list("project-cached-tables", count, move |range, _, _| {
-                #[cfg(feature = "trace")]
-                if let Some(last) = range.end.checked_sub(1) {
-                    let table = &snapshot.tables[last];
-                    *built.borrow_mut() =
-                        (range.clone(), format!("{}.{}", table.schema, table.name));
-                }
-                range
-                    .map(|ix| {
-                        let table = &snapshot.tables[ix];
-                        h_flex()
-                            .id(("cached-table", ix))
-                            .h(px(CACHED_ROW))
-                            .px(px(space::M))
-                            .gap(px(space::S))
-                            .items_center()
-                            .text_size(px(text::BODY))
-                            .text_color(muted)
-                            .child(icon(IconName::Table))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("{}.{}", table.schema, table.name)),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .track_scroll(&self.cached_scroll)
-            .size_full()
-            .p(px(space::S))
-            .into_any_element();
-        }
-        note("No tables yet").into_any_element()
     }
 }
 

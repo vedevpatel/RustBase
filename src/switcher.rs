@@ -7,12 +7,15 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::supabase::switcher::{Entry, initial_selection, link_label, rank, step};
-use crate::supabase::workspace::Link;
+use crate::supabase::switcher::{Entry, initial_selection, rank, step};
+use crate::theme::{Tone, size, space, text};
+use crate::ui::{icon, link_status};
 
 #[cfg(feature = "trace")]
 mod bench;
@@ -24,8 +27,9 @@ pub use bench::run_bench;
 pub use fixture::{run_fixture, seed};
 
 const WIDTH: f32 = 560.;
-const ROW_HEIGHT: f32 = 40.;
-const MAX_ROWS: f32 = 8.;
+const ROW_HEIGHT: f32 = 52.;
+const MAX_ROWS: f32 = 6.;
+const AVATAR: f32 = 32.;
 
 pub enum SwitcherEvent {
     /// The user chose this project.
@@ -137,75 +141,119 @@ impl Switcher {
         &self.input
     }
 
-    fn render_row(&self, position: usize, entry: &Entry, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// One project: a letter tile, its name and where it lives, and how it is
+    /// connected. The frame gives the row the list's width, because a list
+    /// row is otherwise laid out at the width of its content.
+    fn render_row(
+        &self,
+        position: usize,
+        entry: &Entry,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let selected = position == self.selected;
-        let dot = match entry.link {
-            Link::Online => theme.success,
-            Link::Connecting { .. } | Link::NeedsPassword | Link::Misconfigured => theme.warning,
-            Link::Offline { .. } => theme.danger,
-            Link::Idle => theme.muted_foreground.opacity(0.5),
-        };
+        let (tone, status) = link_status(entry.link);
+        let tone_color = tone.color(cx);
         let id = entry.id.clone();
-        h_flex()
+        // The tile takes the tone of the connection, so it never relies on
+        // colour alone: the status is also written out beside it.
+        let (tile, letter) = match tone {
+            Tone::Connected => (tone_color.opacity(0.12), tone_color),
+            Tone::Warning => (tone_color.opacity(0.12), tone_color),
+            Tone::Neutral => (theme.muted, theme.muted_foreground),
+        };
+        let row = h_flex()
             .id(("project", position))
-            .h(px(ROW_HEIGHT))
-            .px_3()
-            .gap_3()
-            .flex_shrink_0()
+            .role(Role::ListBoxOption)
+            .aria_label(entry.accessible_name())
+            .aria_position_in_set(position + 1)
+            .aria_size_of_set(count)
+            .aria_selected(selected)
+            .size_full()
+            .px(px(space::S))
+            .gap(px(space::M))
             .items_center()
+            .rounded(px(size::RADIUS))
             .cursor_pointer()
-            .when(selected, |row| row.bg(theme.accent))
-            .hover(|row| row.bg(theme.accent))
+            .when(selected, |row| row.bg(theme.list_active))
+            .when(!selected, |row| row.hover(|row| row.bg(theme.list_hover)))
+            // Whatever the row had to cut short is in the tooltip, whole.
+            .tooltip({
+                let full = SharedString::from(format!("{}\n{}", entry.name, entry.full_detail()));
+                move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+            })
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(SwitcherEvent::Pick(id.clone()));
             }))
             .child(
-                Icon::new(IconName::Database)
-                    .small()
-                    .text_color(theme.muted_foreground),
+                div()
+                    .size(px(AVATAR))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(size::RADIUS))
+                    .bg(tile)
+                    .text_color(letter)
+                    .text_size(px(text::BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(entry.initial()),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().text_sm().truncate().child(entry.name.clone()))
-                            .children(link_label(entry.link).map(|label| {
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(label)
-                            })),
+                        div()
+                            .truncate()
+                            .text_size(px(text::BODY))
+                            .when(selected, |name| {
+                                name.text_color(theme.primary)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .child(entry.name.clone()),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .truncate()
+                        // The detail gives way first; the short text that
+                        // tells same-named projects apart never does.
+                        h_flex()
+                            .gap(px(space::XS))
+                            .text_size(px(text::META))
                             .text_color(theme.muted_foreground)
-                            .child(entry.detail.clone()),
+                            .child(div().min_w_0().truncate().child(entry.detail.clone()))
+                            .when(!entry.distinguisher.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(160.))
+                                        .truncate()
+                                        .child(format!("· {}", entry.distinguisher)),
+                                )
+                            }),
                     ),
             )
-            .children(entry.tables.map(|tables| {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(match tables {
-                        1 => "1 table".to_owned(),
-                        n => format!("{n} tables"),
-                    })
-            }))
-            .child(div().size_2().flex_shrink_0().rounded_full().bg(dot))
             .child(
-                div().w_4().flex_shrink_0().children(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(text::META))
+                    .text_color(tone_color)
+                    .child(status),
+            )
+            .child(
+                div().w(px(size::ICON)).flex_shrink_0().children(
                     entry
                         .active
-                        .then(|| Icon::new(IconName::Check).small().text_color(theme.success)),
+                        .then(|| icon(IconName::Check).text_color(theme.muted_foreground)),
                 ),
-            )
+            );
+        div()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px(px(space::S))
+            .py(px(space::XS / 2.))
+            .child(row)
+            .into_any_element()
     }
 }
 
@@ -220,6 +268,7 @@ impl Render for Switcher {
             format!("switcher|{}|{selected}", self.input.read(cx).value())
         });
         let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
         let count = self.ranked.len();
         let empty = if self.entries.is_empty() {
             "No projects yet. Add one from Supabase or PostgreSQL."
@@ -251,15 +300,32 @@ impl Render for Switcher {
                 cx.stop_propagation();
             }))
             .child(
-                div().p_2().border_b_1().border_color(theme.border).child(
-                    Input::new(&self.input)
-                        .aria_label("Switch project")
-                        .appearance(false)
-                        .prefix(Icon::new(IconName::Search).small()),
-                ),
+                div()
+                    .p(px(space::M))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        // The field always has focus here, so it always wears
+                        // the focus ring.
+                        div()
+                            .rounded(px(size::RADIUS + 2.))
+                            .border_2()
+                            .border_color(theme.primary)
+                            .px(px(space::XS))
+                            .child(
+                                Input::new(&self.input)
+                                    .aria_label("Switch project")
+                                    .appearance(false)
+                                    .prefix(icon(IconName::Search).text_color(muted))
+                                    .suffix(Kbd::label("esc")),
+                            ),
+                    ),
             )
             .child(if count == 0 {
                 div()
+                    .id("project-switcher-empty")
+                    .role(Role::Status)
+                    .aria_label(empty)
                     .h(px(ROW_HEIGHT * 2.))
                     .flex()
                     .items_center()
@@ -271,7 +337,7 @@ impl Render for Switcher {
             } else {
                 // Only the rows in view are built, so opening the palette and
                 // each keystroke cost the same with 4 projects or 400.
-                uniform_list(
+                let list = uniform_list(
                     "project-switcher-list",
                     count,
                     cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
@@ -282,27 +348,35 @@ impl Render for Switcher {
                         range
                             .map(|position| {
                                 let entry = this.entries[this.ranked[position]].clone();
-                                this.render_row(position, &entry, cx)
+                                let count = this.ranked.len();
+                                this.render_row(position, &entry, count, cx)
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
-                .h(px(ROW_HEIGHT * count.min(MAX_ROWS as usize) as f32))
-                .into_any_element()
+                .h(px(ROW_HEIGHT * count.min(MAX_ROWS as usize) as f32));
+                div()
+                    .id("project-switcher-options")
+                    .role(Role::ListBox)
+                    .aria_label(match count {
+                        1 => "Projects, 1 shown".to_owned(),
+                        n => format!("Projects, {n} shown"),
+                    })
+                    .child(list)
+                    .into_any_element()
             })
             .child(
                 h_flex()
-                    .px_3()
-                    .py_1p5()
-                    .gap_4()
+                    .px(px(space::L))
+                    .py(px(space::S))
+                    .justify_between()
                     .border_t_1()
                     .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("↑↓ Navigate")
-                    .child("↵ Open")
-                    .child("Esc Close"),
+                    .text_size(px(text::META))
+                    .text_color(muted)
+                    .child("↑↓  Navigate")
+                    .child("↵  Open project"),
             )
     }
 }

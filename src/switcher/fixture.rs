@@ -313,13 +313,18 @@ impl Fixture {
             self.read(cx, |view, cx| {
                 view.project_pane_for(&id).map(|pane| {
                     let pane = pane.read(cx);
-                    (pane.cached_list(), pane.cached_label(MANY_TABLES - 1))
+                    (
+                        pane.cached_list(),
+                        pane.cached_label(MANY_TABLES - 1),
+                        pane.cached_row_of(MANY_TABLES - 1),
+                    )
                 })
             })?
             .ok_or_else(|| "Analytics has no pane".to_string())
         };
 
-        let ((count, built, _), expected) = pane(cx)?;
+        let ((count, built, _), expected, last_row) = pane(cx)?;
+        let last_row = last_row.ok_or("the last table has no row")?;
         check(
             count == MANY_TABLES,
             &format!("the cached list holds {count} tables, not {MANY_TABLES}"),
@@ -338,11 +343,11 @@ impl Fixture {
         });
         self.frame(cx).await;
         self.frame(cx).await;
-        let ((_, built, last), _) = pane(cx)?;
+        let ((_, built, last), ..) = pane(cx)?;
         check(
-            built.contains(&(MANY_TABLES - 1)) && built.len() <= 60,
+            built.contains(&last_row) && built.len() <= 60,
             &format!(
-                "after scrolling to table {} the list built {built:?}",
+                "after scrolling to table {} (row {last_row}) the list built {built:?}",
                 MANY_TABLES - 1
             ),
         )?;
@@ -357,7 +362,7 @@ impl Fixture {
         });
         self.frame(cx).await;
         self.frame(cx).await;
-        let ((_, built, _), _) = pane(cx)?;
+        let ((_, built, _), ..) = pane(cx)?;
         check(
             built.contains(&0),
             &format!("after scrolling back the list built {built:?}"),

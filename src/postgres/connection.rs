@@ -226,6 +226,7 @@ impl TableRef {
         &self.name
     }
 
+    #[cfg(any(test, feature = "trace"))]
     pub fn label(&self) -> String {
         format!("{}.{}", self.schema, self.name)
     }
