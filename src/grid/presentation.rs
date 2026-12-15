@@ -89,17 +89,17 @@ pub fn initial_width<'a>(
     sample: impl Iterator<Item = &'a Cell>,
 ) -> f32 {
     let (min, max, glyph) = match kind {
-        CellKind::Numeric => (88., 228., 7.5),
+        CellKind::Numeric => (88., 272., 8.),
         CellKind::Uuid => (180., 212., 7.8),
         CellKind::Temporal => (176., 252., 7.5),
-        CellKind::Boolean => (84., 148., 7.),
+        CellKind::Boolean => (104., 148., 7.),
         CellKind::Binary => (104., 176., 7.),
         CellKind::Json => (128., 220., 7.),
         CellKind::Text => (112., 240., 7.),
     };
     let header = (name.chars().count() as f32 * 7.)
         + (type_name.chars().count() as f32 * 6.)
-        + if key { 37. } else { 24. };
+        + if key { 42. } else { 34. };
     let values = match kind {
         CellKind::Uuid | CellKind::Binary | CellKind::Boolean => 0.,
         _ => {

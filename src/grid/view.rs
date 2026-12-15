@@ -122,7 +122,11 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        div().id("header").child(gutter("#", cx))
+        div().id("header").child(gutter(
+            "#",
+            self.source.row_offset() + self.source.row_count(),
+            cx,
+        ))
     }
 
     fn render_tr(
@@ -131,9 +135,11 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        div()
-            .id(("row", row))
-            .child(gutter((self.source.row_offset() + row + 1).to_string(), cx))
+        div().id(("row", row)).child(gutter(
+            (self.source.row_offset() + row + 1).to_string(),
+            self.source.row_offset() + self.source.row_count(),
+            cx,
+        ))
     }
 
     fn render_th(
@@ -162,7 +168,7 @@ impl TableDelegate for GridDelegate {
             )
             .child(
                 div()
-                    .max_w(relative(0.65))
+                    .max_w(relative(0.7))
                     .truncate()
                     .text_size(px(text::META))
                     .text_color(cx.theme().muted_foreground)
@@ -195,7 +201,10 @@ impl TableDelegate for GridDelegate {
         let kind = self.source.column_kind(col);
         let width = (self.widths[col] - 2. * space::S - 1.).max(1.);
         let cell = self.cell(row, col, &self.drawn);
-        let (shown, muted) = cell_display(&cell, kind, width);
+        let (mut shown, muted) = cell_display(&cell, kind, width);
+        if cell.is_preview() && !shown.ends_with('…') {
+            shown.push('…');
+        }
         div()
             .size_full()
             .px(px(space::S))
@@ -214,17 +223,6 @@ impl TableDelegate for GridDelegate {
                 el.font_family(cx.theme().mono_font_family.clone())
             })
             .child(shown)
-            .when(cell.is_preview(), |el| {
-                el.relative().pr(px(2. * space::S + space::XS)).child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right(px(space::XS))
-                        .text_size(px(text::META))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("…"),
-                )
-            })
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
@@ -232,14 +230,9 @@ impl TableDelegate for GridDelegate {
         Some(format!("{}, {}", self.header_label(col), cell.label()).into())
     }
 
-    /// Assistive technology only asks for visible columns and the focused cell.
     fn row_label(&self, row: usize, _: &App) -> Option<SharedString> {
-        let mut label = format!("Row {}", thousands(self.source.row_offset() + row + 1));
-        for col in self.visible_cols.clone() {
-            label.push_str(", ");
-            label.push_str(&self.cell(row, col, &self.labelled).label());
-        }
-        Some(label.into())
+        // Each virtualized cell supplies its own name when the tree is active.
+        Some(format!("Row {}", thousands(self.source.row_offset() + row + 1)).into())
     }
 
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
@@ -689,9 +682,16 @@ Preview only · full value unavailable for copy
     }
 }
 
-fn gutter(label: impl Into<SharedString>, cx: &App) -> Div {
+fn gutter(label: impl Into<SharedString>, last_row: usize, cx: &App) -> Div {
+    let width = if last_row >= 100_000 {
+        68.
+    } else if last_row >= 10_000 {
+        54.
+    } else {
+        48.
+    };
     h_flex()
-        .w(px(48.))
+        .w(px(width))
         .h_full()
         .flex_shrink_0()
         .items_center()

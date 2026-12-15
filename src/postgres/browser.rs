@@ -983,7 +983,7 @@ impl PostgresPane {
         let pages = self.page.as_ref().map(|page| {
             let label = match (page.rows, page.ordered) {
                 (0, _) => "No visible rows".into(),
-                (rows, false) => format!("Rows 1–{rows} · unordered"),
+                (rows, false) => format!("Rows 1–{rows} · unordered preview"),
                 (rows, true) => format!("Rows {}–{}", page.offset + 1, page.offset + rows),
             };
             Pages {
