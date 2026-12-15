@@ -428,6 +428,30 @@ impl PostgresPane {
         cx.notify();
     }
 
+    /// Work the app must stop when it closes this project: a retry timer and
+    /// an offline state, published like a real failed connection.
+    #[cfg(feature = "trace")]
+    pub fn fixture_hold_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.link = Link::Offline {
+            attempts: 1,
+            retry_at: i64::MAX,
+        };
+        self.start_ticker(window, cx);
+        self.publish(cx);
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_has_work(&self) -> bool {
+        self.ticker.is_some() || self.pending.is_some() || self.session.is_some()
+    }
+
+    /// Reports a state as if this pane had just reached it, for checking that
+    /// a closed pane's late reports are ignored.
+    #[cfg(feature = "trace")]
+    pub fn fixture_report(&self, link: Link, cx: &mut Context<Self>) {
+        cx.emit(PaneEvent::Link(link));
+    }
+
     /// The app is closing this project to make room. Stops everything it has
     /// started, so nothing can report back afterwards. The saved tables stay.
     pub fn release(&mut self) {

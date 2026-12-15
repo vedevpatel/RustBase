@@ -65,6 +65,12 @@ impl<T> OpenProjects<T> {
             .map(|(_, value)| value)
     }
 
+    /// Takes a project out, whatever its place in the order.
+    pub fn remove(&mut self, profile_id: &str) -> Option<T> {
+        let index = self.entries.iter().position(|(id, _)| id == profile_id)?;
+        Some(self.entries.remove(index).1)
+    }
+
     /// Adds a newly opened project and returns the ones that no longer fit.
     pub fn open(&mut self, profile_id: &str, value: T) -> Vec<(String, T)> {
         self.entries.push((profile_id.to_owned(), value));
@@ -822,6 +828,21 @@ mod tests {
             ["b"]
         );
         assert!(open.get("a").is_some());
+    }
+
+    #[test]
+    fn removing_a_project_leaves_the_others_in_order() {
+        let mut open = OpenProjects::default();
+        for id in ["a", "b", "c"] {
+            open.open(id, id.to_uppercase());
+        }
+        assert_eq!(open.remove("b").as_deref(), Some("B"));
+        assert!(open.remove("b").is_none() && open.remove("zzz").is_none());
+        assert!(open.get("a").is_some() && open.get("c").is_some());
+        // Room freed by a removal is not filled by closing anything else.
+        assert!(open.open("d", "D".into()).is_empty());
+        assert!(open.open("e", "E".into()).is_empty());
+        assert_eq!(open.open("f", "F".into()).len(), 1);
     }
 
     #[test]

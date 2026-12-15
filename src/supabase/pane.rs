@@ -49,6 +49,8 @@ pub enum SupabaseEvent {
     OpenPostgres,
     /// A project was saved as a connection.
     Added(String),
+    /// An account was removed, and with it these saved projects.
+    AccountRemoved(Vec<String>),
 }
 
 impl EventEmitter<SupabaseEvent> for SupabasePane {}
@@ -423,6 +425,14 @@ impl SupabasePane {
             self.signing_in = None;
         }
         let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
+        // The projects that go with the account, for the app to close.
+        let projects: Vec<String> = workspace
+            .read(cx)
+            .profiles()
+            .iter()
+            .filter(|profile| profile.account_id.as_deref() == Some(id.as_str()))
+            .map(|profile| profile.id.clone())
+            .collect();
         self.removing = Some(cx.spawn(async move |this, cx| {
             let forgotten = TokenVault::new(secrets).forget(&id).await;
             let removed = match &forgotten {
@@ -453,6 +463,7 @@ impl SupabasePane {
                     (Ok(()), _) => {
                         pane.tokens.remove(&id);
                         pane.account = None;
+                        cx.emit(SupabaseEvent::AccountRemoved(projects));
                         let next = pane
                             .workspace
                             .read(cx)
