@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::sidebar::{
@@ -10,6 +13,11 @@ use gpui_kit::*;
 
 use crate::grid::{GridConfig, GridPane};
 use crate::postgres::PostgresPane;
+use crate::supabase;
+use crate::supabase::cache::{Cache, CatalogSnapshot};
+use crate::supabase::management::Discovery;
+use crate::supabase::store::Store;
+use crate::supabase::workspace::Workspace;
 
 const CONTEXT: &str = "RustBase";
 
@@ -103,26 +111,8 @@ impl Section {
     }
 }
 
-struct Project {
-    name: &'static str,
-    host: &'static str,
-}
-
-/// Placeholders until connections land in P1.1.
-const PROJECTS: [Project; 2] = [
-    Project {
-        name: "Sample cloud project",
-        host: "supabase.co",
-    },
-    Project {
-        name: "Sample self-hosted",
-        host: "localhost:54321",
-    },
-];
-
 /// Window state with no GPUI dependency, so it can be unit tested.
 struct Shell {
-    project: usize,
     tabs: Vec<Section>,
     active_tab: usize,
     sidebar_collapsed: bool,
@@ -131,7 +121,6 @@ struct Shell {
 impl Default for Shell {
     fn default() -> Self {
         Self {
-            project: 0,
             tabs: vec![Section::Tables],
             active_tab: 0,
             sidebar_collapsed: false,
@@ -159,14 +148,6 @@ impl Shell {
         if ix < self.tabs.len() {
             self.active_tab = ix;
         }
-    }
-
-    fn select_project(&mut self, ix: usize) {
-        self.project = ix % PROJECTS.len();
-    }
-
-    fn next_project(&mut self) {
-        self.select_project(self.project + 1);
     }
 
     fn cycle_tab(&mut self, forward: bool) {
@@ -198,6 +179,9 @@ pub struct RustBase {
     shell: Shell,
     grid: Entity<GridPane>,
     postgres: Option<Entity<PostgresPane>>,
+    workspace: Workspace,
+    /// Shown above the work area when local storage could not be opened.
+    notice: Option<String>,
 }
 
 impl RustBase {
@@ -206,9 +190,25 @@ impl RustBase {
     pub fn view(
         config: GridConfig,
         empty: bool,
+        isolated: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let (store, mut notice) = supabase::open_store(isolated);
+        let cache = Cache::new(store.clone());
+        let workspace = Workspace::load(store, cache.clone()).unwrap_or_else(|error| {
+            notice = Some(format!("Could not read saved projects: {error}"));
+            let store = Arc::new(Store::open_in_memory().expect("in-memory database opens"));
+            Workspace::load(store.clone(), Cache::new(store)).expect("an empty database loads")
+        });
+        // Reading the cache from disk can wait: until it finishes, lookups
+        // read SQLite directly and return the same answers.
+        let warm = cx.background_executor().spawn(async move {
+            // Failures only mean lookups keep reading from disk.
+            let _ = cache.warm::<Discovery>();
+            let _ = cache.warm::<CatalogSnapshot>();
+        });
+        warm.detach();
         cx.new(|cx| {
             let grid = cx.new(|cx| GridPane::new(config, window, cx));
             let mut shell = Shell::default();
@@ -223,6 +223,8 @@ impl RustBase {
                 shell,
                 grid,
                 postgres: None,
+                workspace,
+                notice,
             }
         })
     }
@@ -252,26 +254,45 @@ impl RustBase {
         cx.notify();
     }
 
+    /// Switches the active project. Cached tables and the connection state
+    /// come from memory, so the call does no I/O.
+    fn switch_project(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        if self.workspace.switch_to(profile_id).is_some() {
+            cx.notify();
+        }
+    }
+
     fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let current = self.shell.project;
         let view = cx.entity();
-        let project = &PROJECTS[current];
+        let active = self.workspace.active().map(|profile| profile.id.clone());
+        let label = match self.workspace.active() {
+            Some(profile) => profile.name.clone(),
+            None => "No project".to_owned(),
+        };
+        let projects: Vec<(String, String)> = self
+            .workspace
+            .profiles()
+            .iter()
+            .map(|profile| (profile.id.clone(), profile.name.clone()))
+            .collect();
 
         Button::new("project-switcher")
             .ghost()
             .w_full()
             .icon(IconName::Database)
-            .label(project.name)
+            .label(label)
             .dropdown_menu(move |mut menu, _, _| {
-                for (ix, project) in PROJECTS.iter().enumerate() {
+                if projects.is_empty() {
+                    return menu.item(PopupMenuItem::new("No projects yet").disabled(true));
+                }
+                for (id, name) in &projects {
                     let view = view.clone();
+                    let target = id.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(project.name)
-                            .checked(ix == current)
+                        PopupMenuItem::new(name.clone())
+                            .checked(active.as_deref() == Some(id.as_str()))
                             .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.apply(cx, |s| s.select_project(ix))
-                                });
+                                view.update(cx, |this, cx| this.switch_project(&target, cx));
                             }),
                     );
                 }
@@ -334,16 +355,15 @@ impl RustBase {
                 .child(self.grid.clone())
                 .into_any_element();
         }
-        let project = &PROJECTS[self.shell.project];
+        let context = match self.workspace.active() {
+            Some(profile) => format!("{} · {}", profile.name, profile.host),
+            None => "No project selected".to_owned(),
+        };
         let body = match self.shell.active_section() {
             Some(section) => v_flex()
                 .gap_2()
                 .child(div().text_xl().child(section.label()))
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{} · {}", project.name, project.host)),
-                )
+                .child(div().text_color(theme.muted_foreground).child(context))
                 .child(
                     div()
                         .text_sm()
@@ -394,9 +414,11 @@ impl Render for RustBase {
                 cx.listener(|this, _: &PreviousTab, _, cx| this.apply(cx, |s| s.cycle_tab(false))),
             )
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.apply(cx, Shell::close_tab)))
-            .on_action(
-                cx.listener(|this, _: &NextProject, _, cx| this.apply(cx, Shell::next_project)),
-            )
+            .on_action(cx.listener(|this, _: &NextProject, _, cx| {
+                if this.workspace.next_project().is_some() {
+                    cx.notify();
+                }
+            }))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -410,6 +432,14 @@ impl Render for RustBase {
                     .h_full()
                     .border_l_1()
                     .border_color(theme.border)
+                    .children(self.notice.clone().map(|notice| {
+                        Alert::warning("storage-notice", notice)
+                            .banner()
+                            .on_close(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            }))
+                    }))
                     .child(self.render_tabs(cx))
                     .child(self.render_work_area(cx)),
             )
@@ -418,7 +448,7 @@ impl Render for RustBase {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROJECTS, Section, Shell};
+    use super::{Section, Shell};
 
     #[test]
     fn starts_on_tables() {
@@ -466,15 +496,6 @@ mod tests {
         let mut shell = Shell::default();
         shell.select_tab(5);
         assert_eq!(shell.active_tab, 0);
-    }
-
-    #[test]
-    fn next_project_wraps() {
-        let mut shell = Shell::default();
-        for _ in 0..PROJECTS.len() {
-            shell.next_project();
-        }
-        assert_eq!(shell.project, 0);
     }
 
     #[test]

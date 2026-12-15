@@ -45,7 +45,7 @@ fn usage() -> ! {
          \x20               [--script launch|idle:S|diagonal:S|check] [--trace FILE.json]"
     );
     #[cfg(feature = "trace")]
-    eprintln!("PostgreSQL fixture validation: --script postgres-fixture");
+    eprintln!("fixture validation: --script postgres-fixture | keychain-fixture");
     std::process::exit(2);
 }
 
@@ -76,6 +76,9 @@ fn main() {
             _ => usage(),
         }
     }
+
+    // Scripted runs measure the app itself; they must not touch saved projects.
+    let isolated = metrics.script.is_some();
 
     gpui_kit::application()
         .with_assets(AppAssets)
@@ -114,7 +117,7 @@ fn main() {
                 #[cfg(feature = "trace")]
                 let (postgres_pane, script) = (postgres_pane.clone(), metrics.script);
                 move |window, cx| {
-                    let view = RustBase::view(config, empty, window, cx);
+                    let view = RustBase::view(config, empty, isolated, window, cx);
                     *grid.borrow_mut() = Some(view.read(cx).grid().downgrade());
                     #[cfg(feature = "trace")]
                     if script == Some(Script::PostgresFixture) {
@@ -134,6 +137,10 @@ fn main() {
                             && let Some(grid) = grid.borrow_mut().take()
                         {
                             grid::run_check(grid, handle, cx);
+                        }
+                        #[cfg(feature = "trace")]
+                        if metrics.script == Some(Script::KeychainFixture) {
+                            supabase::keychain::run_fixture(cx);
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {

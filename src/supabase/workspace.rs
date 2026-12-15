@@ -166,6 +166,14 @@ impl Workspace {
         })
     }
 
+    pub fn cache(&self) -> &Arc<Cache> {
+        &self.cache
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
     pub fn accounts(&self) -> &[Account] {
         &self.accounts
     }
