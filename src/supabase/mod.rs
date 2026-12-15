@@ -5,3 +5,4 @@ pub mod management;
 mod mock;
 pub mod store;
 pub mod token;
+pub mod workspace;
