@@ -8,6 +8,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -177,6 +178,11 @@ impl Switcher {
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.list_active))
             .when(!selected, |row| row.hover(|row| row.bg(theme.list_hover)))
+            // Whatever the row had to cut short is in the tooltip, whole.
+            .tooltip({
+                let full = SharedString::from(format!("{}\n{}", entry.name, entry.full_detail()));
+                move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+            })
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(SwitcherEvent::Pick(id.clone()));
             }))
@@ -209,11 +215,22 @@ impl Switcher {
                             .child(entry.name.clone()),
                     )
                     .child(
-                        div()
-                            .truncate()
+                        // The detail gives way first; the short text that
+                        // tells same-named projects apart never does.
+                        h_flex()
+                            .gap(px(space::XS))
                             .text_size(px(text::META))
                             .text_color(theme.muted_foreground)
-                            .child(entry.detail.clone()),
+                            .child(div().min_w_0().truncate().child(entry.detail.clone()))
+                            .when(!entry.distinguisher.is_empty(), |line| {
+                                line.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(160.))
+                                        .truncate()
+                                        .child(format!("· {}", entry.distinguisher)),
+                                )
+                            }),
                     ),
             )
             .child(

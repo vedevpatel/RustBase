@@ -147,11 +147,16 @@ impl Catalog {
 pub enum Row {
     /// A schema header. `shown` is how many of its tables the list holds
     /// right now: all of them when browsing, the matches when searching.
+    /// `nth` counts from 1 among the headers listed now and `of` is how many
+    /// there are, so while a search leaves two schemas, they are 1 of 2 and
+    /// 2 of 2 whatever their place in the whole catalog.
     Schema {
         group: u32,
         shown: u32,
         total: u32,
         expanded: bool,
+        nth: u32,
+        of: u32,
     },
     /// A table. `nth` counts from 1 among the tables shown in its schema and
     /// `of` is how many there are, for assistive technology: a virtualized
@@ -339,6 +344,23 @@ impl CatalogView {
         self.cursor
     }
 
+    /// Everything a frame shows of this list's state, as one string: the
+    /// query, how many rows are listed, where the highlight is, and how many
+    /// schemas are collapsed. The benchmark waits for a frame whose key equals
+    /// the state an input should have produced, so a redraw of the state
+    /// before the input cannot answer it. The trailing `;` ends the key, so
+    /// one state is never a prefix of another.
+    #[cfg(any(test, feature = "trace"))]
+    pub fn state_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{};",
+            self.query,
+            self.rows.len(),
+            self.cursor_position().map_or(-1, |at| at as i64),
+            self.collapsed.len()
+        )
+    }
+
     pub fn cursor_position(&self) -> Option<usize> {
         self.position_of(self.cursor?)
     }
@@ -434,11 +456,14 @@ impl CatalogView {
             let total = schema.entries.len() as u32;
             if searching {
                 let header = self.rows.len();
+                let nth = self.schemas_shown as u32 + 1;
                 self.rows.push(Row::Schema {
                     group,
                     shown: 0,
                     total,
                     expanded: true,
+                    nth,
+                    of: 0,
                 });
                 let mut shown = 0;
                 for entry in schema.entries.clone() {
@@ -464,6 +489,8 @@ impl CatalogView {
                     shown,
                     total,
                     expanded: true,
+                    nth,
+                    of: 0,
                 };
                 for row in &mut self.rows[header + 1..] {
                     if let Row::Table { of, .. } = row {
@@ -478,6 +505,8 @@ impl CatalogView {
                     shown: total,
                     total,
                     expanded,
+                    nth: group + 1,
+                    of: 0,
                 });
                 if expanded {
                     for (nth, entry) in schema.entries.clone().enumerate() {
@@ -491,6 +520,12 @@ impl CatalogView {
                 self.matches += total as usize;
             }
             self.schemas_shown += 1;
+        }
+        let listed = self.schemas_shown as u32;
+        for row in &mut self.rows {
+            if let Row::Schema { of, .. } = row {
+                *of = listed;
+            }
         }
         if self
             .cursor
@@ -1050,6 +1085,126 @@ mod tests {
         assert!(rows <= 10 + view.catalog().schema_count());
         view.set_query("");
         assert!(view.rows().len() >= 10_000);
+    }
+
+    #[test]
+    fn the_state_key_tells_every_state_an_input_can_leave_apart() {
+        let pairs = synthetic(200, 8);
+        let owned: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(s, n)| (s.as_str(), n.as_str()))
+            .collect();
+        let mut view = CatalogView::new(Arc::new(Catalog::new(owned)));
+        view.set_cursor(None);
+        let start = view.state_key();
+
+        // Each input changes the key, so a frame of the state before it can
+        // never answer a marker made for the state after.
+        let mut seen = vec![start.clone()];
+        fn note(seen: &mut Vec<String>, view: &CatalogView, what: &str) {
+            let key = view.state_key();
+            assert!(!seen.contains(&key), "{what} left the key as it was: {key}");
+            seen.push(key);
+        }
+        view.set_query("t");
+        note(&mut seen, &view, "typing a letter");
+        view.set_query("ta");
+        note(&mut seen, &view, "typing another");
+        view.set_query("");
+        assert_ne!(view.state_key(), start, "the highlight stays after a clear");
+        view.set_cursor(None);
+        assert_eq!(view.state_key(), start, "clearing returns to the start");
+        view.move_cursor(1);
+        note(&mut seen, &view, "moving the highlight");
+        view.move_cursor(1);
+        note(&mut seen, &view, "moving it again");
+        view.move_cursor(-1);
+        assert_eq!(
+            view.state_key(),
+            seen[seen.len() - 2],
+            "moving back is the state of one move"
+        );
+        view.set_cursor(None);
+        assert_eq!(view.state_key(), start);
+        assert!(view.set_expanded(0, false));
+        note(&mut seen, &view, "collapsing a schema");
+        assert!(view.set_expanded(0, true));
+        assert_eq!(view.state_key(), start, "expanding returns to the start");
+
+        // The key ends its own text, so no state is a prefix of another:
+        // matching a marker by prefix cannot be fooled by a longer query or a
+        // larger count.
+        view.set_query("ta");
+        let short = view.state_key();
+        view.set_query("tab");
+        let long = view.state_key();
+        assert!(!long.starts_with(&short) && !short.starts_with(&long));
+        assert!(!"q|123|3|0;".starts_with("q|12|3|0;"));
+    }
+
+    /// Position and set size of every schema header in the list now.
+    fn header_places(view: &CatalogView) -> Vec<(u32, u32, u32)> {
+        view.rows()
+            .iter()
+            .filter_map(|row| match *row {
+                Row::Schema { group, nth, of, .. } => Some((group, nth, of)),
+                Row::Table { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn schema_headers_count_themselves_among_those_listed_not_among_all() {
+        // Forty schemas; only the last two hold a table named "needle".
+        let mut pairs: Vec<(String, String)> = (0..40)
+            .map(|n| (format!("s{n:02}"), "hay".to_owned()))
+            .collect();
+        pairs[38].1 = "needle".into();
+        pairs[39].1 = "needle".into();
+        let owned: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(s, n)| (s.as_str(), n.as_str()))
+            .collect();
+        let mut view = CatalogView::new(Arc::new(Catalog::new(owned)));
+        // Browsing: every schema is listed, so place and size are the whole.
+        let all = header_places(&view);
+        assert_eq!(all.len(), 40);
+        assert!(
+            all.iter()
+                .all(|&(group, nth, of)| nth == group + 1 && of == 40)
+        );
+
+        // Searching leaves two: they are 1 of 2 and 2 of 2, not 39 and 40 of 40.
+        view.set_query("needle");
+        assert_eq!(header_places(&view), [(38, 1, 2), (39, 2, 2)]);
+        // The tables inside say the same of themselves.
+        let tables: Vec<(u32, u32)> = view
+            .rows()
+            .iter()
+            .filter_map(|row| match *row {
+                Row::Table { nth, of, .. } => Some((nth, of)),
+                Row::Schema { .. } => None,
+            })
+            .collect();
+        assert_eq!(tables, [(1, 1), (1, 1)]);
+
+        // One match in the middle is the only header: 1 of 1.
+        view.set_query("s20.hay");
+        assert_eq!(header_places(&view), [(20, 1, 1)]);
+
+        // Clearing returns to the whole set.
+        view.set_query("");
+        assert_eq!(header_places(&view)[39], (39, 40, 40));
+
+        // Negative control: the figures the code used before, the original
+        // index and the catalog's schema count, are exactly what this test
+        // rejects for the filtered list.
+        view.set_query("needle");
+        let wrong: Vec<(u32, u32, u32)> = header_places(&view)
+            .iter()
+            .map(|&(group, _, _)| (group, group + 1, view.catalog().schema_count() as u32))
+            .collect();
+        assert_ne!(wrong, header_places(&view));
     }
 
     #[test]

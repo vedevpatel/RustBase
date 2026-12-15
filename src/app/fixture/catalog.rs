@@ -690,6 +690,242 @@ impl Fixture {
         )?;
         self.update(cx, |view, window, cx| window.focus(&view.focus, cx))?;
         self.frames(2, cx).await;
+        self.focus_ownership(&ids, cx).await
+    }
+
+    /// Opens project `id` with a small live catalog and a delivered page, so
+    /// it has a grid to take focus.
+    async fn open_with_grid(&self, id: &str, cx: &mut AsyncApp) -> Result<(), String> {
+        let list = synthetic(30, 3);
+        self.update(cx, |view, window, cx| {
+            view.fixture_open_project(id, window, cx);
+        })?;
+        self.frames(2, cx).await;
+        if self.with_pane(id, cx, |pane, _, cx| pane.fixture_grid_focus(cx).is_none())? {
+            self.change_pane(id, cx, |pane, _, cx| {
+                pane.fixture_install_catalog(&list, true, cx)
+            })?;
+            self.deliver(id, cx)?;
+        }
+        self.frames(2, cx).await;
+        Ok(())
+    }
+
+    /// Gives focus to a handle of the scenario's own, standing for wherever
+    /// focus was in a project (its grid, in the app). It is not drawn, so keys
+    /// do not reach it; the scenario calls the window's methods directly.
+    fn place_focus(&self, cx: &mut AsyncApp) -> Result<FocusHandle, String> {
+        self.update(cx, |_, window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        })
+    }
+
+    fn holds_focus(&self, handle: &FocusHandle, cx: &mut AsyncApp) -> Result<bool, String> {
+        self.read(cx, |_, window, _| handle.is_focused(window))
+    }
+
+    /// What `/` does, called directly: a key reaches it only from a drawn
+    /// element.
+    fn slash(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        self.update(cx, |view, window, cx| view.focus_catalog_search(window, cx))
+    }
+
+    fn click_search(&self, id: &str, cx: &mut AsyncApp) -> Result<(), String> {
+        self.change_pane(id, cx, |pane, window, cx| pane.focus_search(window, cx))
+    }
+
+    fn restore_targets(&self, cx: &mut AsyncApp) -> Result<(bool, bool), String> {
+        self.read(cx, |view, _, _| {
+            (view.drawer_restore.is_some(), view.search_restore.is_some())
+        })
+    }
+
+    /// Where Escape and the switcher send focus must never be a place the
+    /// window no longer shows. Each scenario has a positive case, where the
+    /// noted place is still right and is used, and a case with a stale place
+    /// put back by hand after the code that forgets it has run, so the check
+    /// on the scene is what is being tested, not only the forgetting.
+    async fn focus_ownership(&self, ids: &[String], cx: &mut AsyncApp) -> Result<(), String> {
+        let at = |what: &str| format!("focus ownership: {what}");
+        let (a, b, c, d, e) = (
+            ids[3].clone(),
+            ids[4].clone(),
+            ids[5].clone(),
+            ids[6].clone(),
+            ids[7].clone(),
+        );
+        self.resize(1280., 800., cx).await?;
+        let cmd_k = if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        };
+
+        // Positive control: `/` then Escape comes back to where focus was.
+        self.open_with_grid(&a, cx).await?;
+        let here = self.place_focus(cx)?;
+        self.slash(cx)?;
+        self.frames(2, cx).await;
+        check(
+            !self.holds_focus(&here, cx)?,
+            &at("`/` must move focus to the search"),
+        )?;
+        self.tap("escape", cx).await?;
+        check(
+            self.holds_focus(&here, cx)?,
+            &at("Escape must return to where `/` came from"),
+        )?;
+
+        // Search in A, switch to B, dismiss search in B.
+        let here_a = self.place_focus(cx)?;
+        self.slash(cx)?;
+        let stale = self.update(cx, |view, _, _| view.search_restore.take())?;
+        check(stale.is_some(), &at("`/` must note where focus was"))?;
+        self.open_with_grid(&b, cx).await?;
+        // The code that forgets has run; put the old place back by hand.
+        self.update(cx, |view, _, _| view.search_restore = stale)?;
+        self.click_search(&b, cx)?;
+        self.frames(2, cx).await;
+        self.tap("escape", cx).await?;
+        check(
+            self.grid_focused(&b, cx)?,
+            &at("Escape in B must land on B's grid"),
+        )?;
+        check(
+            !self.holds_focus(&here_a, cx)?,
+            &at("Escape in B must not go to where A's search was opened from"),
+        )?;
+
+        // Cmd-K while the search is focused: Escape closes the switcher and
+        // the search has focus again; picking a project leaves nothing noted.
+        self.open_with_grid(&c, cx).await?;
+        self.place_focus(cx)?;
+        self.slash(cx)?;
+        self.frames(2, cx).await;
+        self.key(cmd_k, cx)?;
+        self.frames(2, cx).await;
+        check(
+            self.read(cx, |view, _, _| view.switcher.is_some())?,
+            &at("Cmd-K must open the switcher over a focused search"),
+        )?;
+        self.tap("escape", cx).await?;
+        check(
+            self.with_pane(&c, cx, |pane, window, cx| {
+                pane.fixture_search_focused(window, cx)
+            })?,
+            &at("closing the switcher must return to the search it covered"),
+        )?;
+        self.key(cmd_k, cx)?;
+        self.frames(2, cx).await;
+        let target = d.clone();
+        self.update(cx, |view, window, cx| {
+            view.close_switcher(false, window, cx);
+            view.switch_project(&target, window, cx);
+        })?;
+        self.open_with_grid(&d, cx).await?;
+        check(
+            self.restore_targets(cx)? == (false, false),
+            &at("picking a project must leave no place noted from the one left"),
+        )?;
+        self.click_search(&d, cx)?;
+        self.frames(2, cx).await;
+        self.tap("escape", cx).await?;
+        check(
+            self.grid_focused(&d, cx)?,
+            &at("Escape after a pick must land on the new project's grid"),
+        )?;
+
+        // Navigate away and return.
+        let before = self.place_focus(cx)?;
+        self.slash(cx)?;
+        self.update(cx, |view, _, cx| view.show_launch(cx))?;
+        self.frames(2, cx).await;
+        check(
+            self.restore_targets(cx)? == (false, false),
+            &at("leaving the screen must forget where Escape would have gone"),
+        )?;
+        self.open_with_grid(&d, cx).await?;
+        self.click_search(&d, cx)?;
+        self.frames(2, cx).await;
+        self.tap("escape", cx).await?;
+        check(
+            self.grid_focused(&d, cx)? && !self.holds_focus(&before, cx)?,
+            &at("Escape after returning must use what is showing now"),
+        )?;
+
+        // Switch projects while the compact drawer is open.
+        self.resize(900., 600., cx).await?;
+        self.open_with_grid(&d, cx).await?;
+        let from_d = self.place_focus(cx)?;
+        self.update(cx, |view, window, cx| view.toggle_sidebar(window, cx))?;
+        self.frames(2, cx).await;
+        let stale = self.update(cx, |view, _, _| view.drawer_restore.take())?;
+        check(stale.is_some(), &at("opening the drawer must note focus"))?;
+        self.open_with_grid(&e, cx).await?;
+        self.update(cx, |view, _, _| view.drawer_restore = stale)?;
+        self.update(cx, |view, window, cx| view.close_drawer(window, cx))?;
+        self.frames(2, cx).await;
+        check(
+            !self.holds_focus(&from_d, cx)?
+                && self.read(cx, |view, window, _| view.focus.is_focused(window))?,
+            &at("closing the drawer after a project switch must not focus the old place"),
+        )?;
+        // Positive control: the same close with nothing in between returns
+        // to where it was opened from.
+        let from_e = self.place_focus(cx)?;
+        self.update(cx, |view, window, cx| view.toggle_sidebar(window, cx))?;
+        self.frames(2, cx).await;
+        self.update(cx, |view, window, cx| view.close_drawer(window, cx))?;
+        self.frames(2, cx).await;
+        check(
+            self.holds_focus(&from_e, cx)?,
+            &at("closing an undisturbed drawer must return to where it was opened from"),
+        )?;
+        self.resize(1280., 800., cx).await?;
+
+        // Evict, then remove, the project a place was noted in.
+        self.open_with_grid(&a, cx).await?;
+        let from_a = self.place_focus(cx)?;
+        self.slash(cx)?;
+        let stale = self.update(cx, |view, _, _| view.search_restore.take())?;
+        let mut others = vec![b.clone(), c.clone(), d.clone(), e.clone()];
+        others.extend(ids.iter().take(3).cloned());
+        for id in others {
+            self.open_with_grid(&id, cx).await?;
+            if !self.read(cx, |view, _, _| view.has_project_pane(&a))? {
+                break;
+            }
+        }
+        check(
+            !self.read(cx, |view, _, _| view.has_project_pane(&a))?,
+            &at("A must have been evicted"),
+        )?;
+        self.update(cx, |view, _, _| view.search_restore = stale)?;
+        let current = self
+            .read(cx, |view, _, cx| {
+                view.workspace().read(cx).active().map(|p| p.id.clone())
+            })?
+            .ok_or("no active project")?;
+        self.click_search(&current, cx)?;
+        self.frames(2, cx).await;
+        self.tap("escape", cx).await?;
+        check(
+            self.grid_focused(&current, cx)? && !self.holds_focus(&from_a, cx)?,
+            &at("Escape after the noted project was evicted must land on the one showing"),
+        )?;
+        self.update(cx, |view, window, cx| {
+            view.search_restore = view.note_focus(window, cx);
+            view.drawer_restore = view.note_focus(window, cx);
+            view.fixture_remove_projects(std::slice::from_ref(&current), cx);
+        })?;
+        check(
+            self.restore_targets(cx)? == (false, false),
+            &at("removing a project must forget the places noted in it"),
+        )?;
+        self.update(cx, |view, window, cx| window.focus(&view.focus, cx))?;
+        self.frames(2, cx).await;
         Ok(())
     }
 }

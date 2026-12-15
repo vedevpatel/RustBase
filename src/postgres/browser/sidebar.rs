@@ -292,12 +292,13 @@ impl PostgresPane {
                 .into_any_element();
         }
 
+        // Names the project and the state of its list, for the benchmark.
+        #[cfg(feature = "trace")]
         crate::metrics::drawn(|| {
             format!(
-                "catalog|{}|{}|{}",
+                "catalog|{}|{}",
                 self.profile_id.as_deref().unwrap_or(""),
-                self.sidebar.view.query(),
-                self.sidebar.view.rows().len()
+                self.sidebar.view.state_key()
             )
         });
 
@@ -451,7 +452,6 @@ impl PostgresPane {
                     .into_any_element(),
             }
         };
-        let schemas = view.catalog().schema_count();
 
         range
             .filter_map(|position| view.row(position))
@@ -464,6 +464,8 @@ impl PostgresPane {
                         shown,
                         total,
                         expanded,
+                        nth,
+                        of,
                     } => {
                         let name = view.catalog().schema(group).name.clone();
                         let label = view.schema_label(group, shown, total, expanded);
@@ -472,8 +474,8 @@ impl PostgresPane {
                             .role(Role::TreeItem)
                             .aria_label(label)
                             .aria_level(1)
-                            .aria_position_in_set(group as usize + 1)
-                            .aria_size_of_set(schemas)
+                            .aria_position_in_set(nth as usize)
+                            .aria_size_of_set(of as usize)
                             .aria_expanded(expanded)
                             .when(cursor == Some(key), |row| row.aria_active_descendant())
                             .size_full()
