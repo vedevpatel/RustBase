@@ -174,6 +174,23 @@ case "${RUSTBASE_FIXTURE_WORKLOADS:-}" in
     *) echo "RUSTBASE_FIXTURE_WORKLOADS must be empty or 'realistic'." >&2; exit 1 ;;
 esac
 
+# Two more databases for the connection experience checks: one with nothing
+# the role may read, and one whose only table is too slow to read in time
+# (its row policy sleeps), for the read-timeout state.
+"${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE DATABASE rustbase_bare;
+CREATE DATABASE rustbase_slow;
+SQL
+"${fixture_psql[@]}" -d rustbase_slow -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE FUNCTION public.slow() RETURNS boolean LANGUAGE plpgsql VOLATILE
+    AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN true; END $$;
+CREATE TABLE public.slow_rows (id integer PRIMARY KEY);
+INSERT INTO public.slow_rows SELECT generate_series(1, 100);
+ALTER TABLE public.slow_rows ENABLE ROW LEVEL SECURITY;
+CREATE POLICY slow_reads ON public.slow_rows FOR SELECT TO rustbase_reader USING (public.slow());
+GRANT SELECT ON public.slow_rows TO rustbase_reader;
+SQL
+
 # Invented tables for the catalog screenshots; see scripts/catalog-gallery.sh.
 if [[ -n "${RUSTBASE_FIXTURE_GALLERY:-}" ]]; then
     "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <scripts/fixtures/catalog-gallery.sql

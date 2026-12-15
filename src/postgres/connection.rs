@@ -1271,26 +1271,30 @@ mod tests {
                     .err()
                     .map(|error| {
                         // Shown only when the test fails, so a wrong class says why.
-                        eprintln!("connect failed as {:?}: {}", error.kind, error.message);
-                        error.kind
+                        eprintln!(
+                            "connect failed as {:?}/{:?}: {}",
+                            error.kind, error.reason, error.message
+                        );
+                        (error.kind, error.reason)
                     })
             };
 
             // Rejected password, unknown role: the server's SQLSTATE says Auth.
             assert_eq!(
                 kind(fixture_endpoint(), b"not-the-password".to_vec()).await,
-                Some(ConnectKind::Auth)
+                Some((ConnectKind::Auth, ConnectReason::PasswordRejected))
             );
             let mut unknown_role = fixture_endpoint();
             unknown_role.user = "no_such_role".into();
             assert_eq!(
                 kind(unknown_role, password.to_vec()).await,
-                Some(ConnectKind::Auth)
+                // PostgreSQL answers an unknown role like a wrong password, on purpose.
+                Some((ConnectKind::Auth, ConnectReason::PasswordRejected))
             );
             // No password given to a server that wants one.
             assert_eq!(
                 kind(fixture_endpoint(), Vec::new()).await,
-                Some(ConnectKind::Auth)
+                Some((ConnectKind::Auth, ConnectReason::PasswordNeeded))
             );
 
             // A database that does not exist.
@@ -1298,7 +1302,7 @@ mod tests {
             missing.database = "no_such_database".into();
             assert_eq!(
                 kind(missing, password.to_vec()).await,
-                Some(ConnectKind::Config)
+                Some((ConnectKind::Config, ConnectReason::UnknownDatabase))
             );
 
             // Hostname does not match the certificate.
@@ -1306,7 +1310,7 @@ mod tests {
             mismatch.host = "127.0.0.1".into();
             assert_eq!(
                 kind(mismatch, password.to_vec()).await,
-                Some(ConnectKind::Config)
+                Some((ConnectKind::Config, ConnectReason::Tls))
             );
 
             // Nothing listening.
@@ -1314,7 +1318,17 @@ mod tests {
             refused.port = closed_port();
             assert_eq!(
                 kind(refused, password.to_vec()).await,
-                Some(ConnectKind::Network)
+                Some((ConnectKind::Network, ConnectReason::Unreachable))
+            );
+
+            // A host name that does not resolve.
+            let mut nowhere = fixture_endpoint();
+            nowhere.host = "no-such-host.invalid".into();
+            assert_eq!(
+                kind(nowhere, password.to_vec())
+                    .await
+                    .map(|(_, reason)| reason),
+                Some(ConnectReason::BadAddress)
             );
 
             // The same endpoint with the right password still connects.

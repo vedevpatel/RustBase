@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use super::{Mode, SupabasePane, TokenState};
+use super::dialogs;
+use super::{Credential, Mode, SupabasePane, TokenState};
 use crate::app::RustBase;
 use crate::postgres::{Endpoint, PostgresPane};
 use crate::supabase::cache::Problem;
@@ -163,6 +164,131 @@ impl Fixture {
         .await
     }
 
+    /// Saves screenshots of this window (and only this window) at both sizes,
+    /// when `RUSTBASE_GALLERY_DIR` is set. Otherwise does nothing.
+    async fn snap(&self, cx: &mut AsyncApp, name: &str) -> Result<(), String> {
+        let Ok(dir) = std::env::var("RUSTBASE_GALLERY_DIR") else {
+            return Ok(());
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for (width, height, tag) in [(1280., 800., "1280"), (900., 600., "900")] {
+            cx.update_window(self.window, |_, window, _| {
+                window.resize(size(px(width), px(height)));
+            })
+            .map_err(|_| "The window closed.".to_string())?;
+            for _ in 0..4 {
+                cx.update_window(self.window, |_, window, _| window.refresh())
+                    .map_err(|_| "The window closed.".to_string())?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+            crate::app::capture_window(&dir.join(format!("{tag}-{name}.png")))?;
+        }
+        cx.update_window(self.window, |_, window, _| {
+            window.resize(size(px(1280.), px(800.)));
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    fn dialog_open(&self, cx: &mut AsyncApp) -> Result<bool, String> {
+        cx.update_window(self.window, |_, window, cx| {
+            crate::dialog::is_open(window, cx)
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    fn press(&self, cx: &mut AsyncApp, key: &'static str) -> Result<(), String> {
+        let keystroke = Keystroke::parse(key).map_err(|e| e.to_string())?;
+        cx.update_window(self.window, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    async fn settle(&self, cx: &mut AsyncApp) {
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+    }
+
+    /// The account dialogs while the saved token is being rejected by the
+    /// server: what each says, that asking never deletes, and that backing
+    /// out leaves everything as it was.
+    async fn dialogs_while_expired(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        self.snap(cx, "09-expired-token").await?;
+        // The account list says what is wrong, with no request of its own.
+        let requests = self.api.requests().len();
+        self.update(cx, |pane, window, cx| pane.open_accounts(window, cx))?;
+        self.settle(cx).await;
+        if !self.dialog_open(cx)? {
+            return Err("The accounts dialog did not open.".into());
+        }
+        let standing = self.update(cx, |pane, _, cx| {
+            let id = pane.account.clone().unwrap();
+            (
+                pane.credential(&id),
+                dialogs::standing(&pane.cache(cx).view::<Discovery>(&id)),
+            )
+        })?;
+        if standing.0 != Credential::Present
+            || !standing
+                .1
+                .as_ref()
+                .is_some_and(|(text, bad)| *bad && text.contains("rejected"))
+        {
+            return Err(format!(
+                "The account list misreported an expired token: {standing:?}"
+            ));
+        }
+        self.snap(cx, "10-accounts").await?;
+        self.settle(cx).await;
+        if self.api.requests().len() != requests {
+            return Err("Opening the account list made a network request.".into());
+        }
+
+        // Asking to remove deletes nothing; Cancel is where focus starts, so
+        // Enter backs out and brings the list back.
+        let id = self.update(cx, |pane, _, _| pane.account.clone().unwrap())?;
+        self.update(cx, |pane, window, cx| pane.request_remove(id, window, cx))?;
+        self.settle(cx).await;
+        self.snap(cx, "11-remove-confirmation").await?;
+        self.press(cx, "enter")?;
+        self.settle(cx).await;
+        let after = self.update(cx, |pane, _, cx| {
+            (
+                pane.workspace.read(cx).accounts().len(),
+                memory_keys(pane).len(),
+                pane.remove_target.is_some(),
+                pane.removing.is_some(),
+                pane.dialog_open(),
+            )
+        })?;
+        if after != (1, 1, false, false, true) {
+            return Err(format!(
+                "Enter on the removal dialog did not back out: {after:?}"
+            ));
+        }
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if self.dialog_open(cx)? {
+            return Err("Escape did not close the accounts dialog.".into());
+        }
+
+        // The token dialog: nothing is added by dismissing it.
+        self.update(cx, |pane, window, cx| pane.sign_in(None, window, cx))?;
+        self.settle(cx).await;
+        self.snap(cx, "12-connect-supabase").await?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let (open, accounts) = (self.dialog_open(cx)?, self.accounts(cx)?);
+        if open || accounts != 1 || self.update(cx, |pane, _, _| pane.signing_in.is_some())? {
+            return Err("Dismissing the token dialog changed something.".into());
+        }
+        Ok(())
+    }
+
     /// Removes the open account the way a person does: ask, then confirm.
     /// Nothing is deleted until the confirmation, which this checks.
     fn remove_selected(&self, cx: &mut AsyncApp) -> Result<(), String> {
@@ -252,6 +378,7 @@ impl Fixture {
             (projects == 3 && matches!(pane.mode, Mode::Browse)).then_some(())
         })
         .await?;
+        self.snap(cx, "08-project-discovery").await?;
         let sent = self
             .api
             .requests()
@@ -370,6 +497,7 @@ impl Fixture {
             (view.problem == Some(Problem::NeedsToken) && view.value.is_some()).then_some(())
         })
         .await?;
+        self.dialogs_while_expired(cx).await?;
         self.api.set("/v1/organizations", organizations());
         let renewed = format!("sbp_{}", "d4".repeat(20));
         // The replacement goes through the dialog, for the open account.
@@ -415,6 +543,7 @@ impl Fixture {
                     .flatten()
             })
             .await?;
+        self.snap(cx, "13-removal-keychain-failure").await?;
         let kept = self.update(cx, |pane, _, cx| {
             (
                 pane.workspace.read(cx).accounts().len(),

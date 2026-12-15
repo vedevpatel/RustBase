@@ -821,7 +821,7 @@ impl PostgresPane {
             ),
             Link::NeedsPassword => notice(
                 warn(IconName::Lock),
-                failed.map_or("Database password needed", |p| p.what),
+                failed.map_or("Database password needed", |p| p.what.trim_end_matches('.')),
                 failed.map_or_else(
                     || format!("Enter the password for {user} on {host}."),
                     |p| p.next.to_owned(),
@@ -846,7 +846,7 @@ impl PostgresPane {
                         let read = problem::read_problem(ReadKind::Lost);
                         (read.title.to_owned(), read.detail.text())
                     }
-                    (None, Some(p)) => (p.what.to_owned(), p.next.to_owned()),
+                    (None, Some(p)) => (p.what.trim_end_matches('.').to_owned(), p.next.to_owned()),
                     (None, None) => (format!("Could not reach {host}."), String::new()),
                 };
                 let wait = (retry_at - now()).max(0);
@@ -867,10 +867,10 @@ impl PostgresPane {
                         .gap(px(space::S))
                         .child(self.action(
                             "project-retry",
-                            if saved_project {
-                                "Retry now"
-                            } else {
-                                "Connect…"
+                            match (saved_project, lost.is_some()) {
+                                (true, _) => "Retry now",
+                                (false, true) => "Reconnect",
+                                (false, false) => "Connect…",
                             },
                             true,
                             reconnect,
@@ -890,7 +890,9 @@ impl PostgresPane {
             }
             Link::Misconfigured => notice(
                 warn(IconName::TriangleAlert),
-                failed.map_or("The connection settings need a change.", |p| p.what),
+                failed.map_or("The connection settings need a change.", |p| {
+                    p.what.trim_end_matches('.')
+                }),
                 failed.map_or_else(String::new, |p| p.next.to_owned()),
                 Some("Trying again with the same settings will not help.".into()),
                 self.action("project-edit", "Edit connection…", true, Then::Dialog, cx),
@@ -1032,6 +1034,101 @@ enum Then {
     Connect,
 }
 
+/// What the connection fixture reads from a pane: everything a person could
+/// see or feel, and nothing secret.
+#[cfg(feature = "trace")]
+pub struct FixtureState {
+    pub failure: Option<Problem>,
+    pub field_errors: Vec<Field>,
+    pub busy: bool,
+    pub link: Link,
+    pub dialog: bool,
+    pub connected: bool,
+    pub stopped: Option<ReadKind>,
+    pub stopped_table: Option<String>,
+    pub host: String,
+    pub port: String,
+    pub database: String,
+    pub user: String,
+    pub password_chars: usize,
+    pub error: Option<String>,
+    pub tables: usize,
+    pub open_table: bool,
+    pub rows: Option<usize>,
+}
+
+#[cfg(feature = "trace")]
+impl PostgresPane {
+    pub fn fixture_state(&self, cx: &App) -> FixtureState {
+        FixtureState {
+            failure: self.failure,
+            field_errors: self.field_errors.iter().map(|(field, _)| *field).collect(),
+            busy: self.pending.is_some(),
+            link: self.link,
+            dialog: self.dialog_open(),
+            connected: self.session.is_some(),
+            stopped: self.stopped.as_ref().map(|stopped| stopped.kind),
+            stopped_table: self
+                .stopped
+                .as_ref()
+                .and_then(|stopped| stopped.table.clone()),
+            host: self.form.host.read(cx).value().to_string(),
+            port: self.form.port.read(cx).value().to_string(),
+            database: self.form.database.read(cx).value().to_string(),
+            user: self.form.user.read(cx).value().to_string(),
+            password_chars: self.form.password.read(cx).value().chars().count(),
+            error: self.error.clone(),
+            tables: self.session.as_ref().map_or(0, |s| s.tables.len()),
+            open_table: self.page.is_some(),
+            rows: self.page.as_ref().map(|page| page.rows),
+        }
+    }
+
+    /// Types into the form, as a person would, without connecting.
+    pub fn fixture_fill(
+        &mut self,
+        fields: [(Field, &str); 6],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (field, value) in fields {
+            self.form
+                .input(field)
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The field that has focus, if one does.
+    pub fn fixture_focused_field(&self, window: &Window, cx: &App) -> Option<Field> {
+        [
+            Field::Host,
+            Field::Port,
+            Field::Database,
+            Field::User,
+            Field::Password,
+            Field::CaFile,
+        ]
+        .into_iter()
+        .find(|field| {
+            self.form
+                .input(*field)
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
+    }
+
+    pub fn fixture_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(window, cx);
+    }
+
+    /// Ends the session as a failed read would, to look at what it leaves.
+    pub fn fixture_stop(&mut self, kind: ReadKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(kind, window, cx);
+    }
+}
+
 /// What the shell runs after a table is chosen from the drawer.
 pub type OnOpen = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -1150,10 +1247,11 @@ impl PostgresPane {
         self.session.is_some()
     }
 
-    /// Whether this is the manual pane with no session: it has no tables to
-    /// show, so it gets no catalog.
+    /// Whether this is the manual pane with nothing to show: no session and
+    /// no table list from an earlier one. Once it has been connected, the
+    /// list stays, marked as saved, like a saved project's.
     pub fn is_form(&self) -> bool {
-        self.session.is_none() && self.profile_id.is_none()
+        self.session.is_none() && self.profile_id.is_none() && self.saved.is_none()
     }
 }
 

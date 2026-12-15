@@ -46,6 +46,8 @@ pub enum Script {
     #[cfg(feature = "trace")]
     CatalogGallery,
     #[cfg(feature = "trace")]
+    ConnectionFixture,
+    #[cfg(feature = "trace")]
     CatalogBench,
 }
 
@@ -90,6 +92,8 @@ impl Script {
             ("catalog-fixture", []) => Some(Script::CatalogFixture),
             #[cfg(feature = "trace")]
             ("catalog-gallery", []) => Some(Script::CatalogGallery),
+            #[cfg(feature = "trace")]
+            ("connection-fixture", []) => Some(Script::ConnectionFixture),
             #[cfg(feature = "trace")]
             ("catalog-bench", []) => Some(Script::CatalogBench),
             #[cfg(feature = "trace")]
@@ -325,6 +329,8 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         Script::CatalogFixture => {}
         #[cfg(feature = "trace")]
         Script::CatalogGallery => {}
+        #[cfg(feature = "trace")]
+        Script::ConnectionFixture => {}
         #[cfg(feature = "trace")]
         Script::CatalogBench => {}
         Script::Diagonal(secs, idle) => {

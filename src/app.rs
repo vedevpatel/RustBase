@@ -34,8 +34,11 @@ mod fixture;
 #[cfg(feature = "trace")]
 pub use fixture::{
     run as run_shell_fixture, run_bench as run_catalog_bench, run_catalog as run_catalog_fixture,
-    run_gallery as run_catalog_gallery,
+    run_connection as run_connection_fixture, run_gallery as run_catalog_gallery,
 };
+
+#[cfg(feature = "trace")]
+pub(crate) use fixture::capture_window;
 
 const CONTEXT: &str = "RustBase";
 /// The key context of the sidebar drawer, so Escape closes it.

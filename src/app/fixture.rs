@@ -8,15 +8,18 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use super::{ConnectPostgres, ConnectSupabase, Mode, RustBase, Screen};
+use super::{ConnectPostgres, ConnectSupabase, Mode, OpenSwitcher, RustBase, Screen};
 
 mod bench;
 mod catalog;
+mod connection;
 mod gallery;
 use crate::launch::{self, LaunchEvent};
 use crate::supabase::workspace::Link;
 pub use bench::run_bench;
 pub use catalog::run_catalog;
+pub use connection::run_connection;
+pub(crate) use gallery::capture_window;
 pub use gallery::run_gallery;
 
 pub fn run(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut App) {

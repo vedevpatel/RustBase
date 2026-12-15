@@ -214,8 +214,13 @@ impl SupabasePane {
         let opened = open(
             view.clone(),
             &pane,
-            // Enter never deletes: it only presses the focused button.
-            |_, _, _| false,
+            // Enter is the dialog's default action, and for a deletion the
+            // default is to back out. Removing takes a click, or Tab to the
+            // button and Space.
+            move |pane, window, cx| {
+                pane.cancel_remove(from_list, window, cx);
+                false
+            },
             move |pane, window, cx| {
                 pane.cancel_remove(from_list, window, cx);
                 false
@@ -295,18 +300,27 @@ impl SupabasePane {
 
 pub(super) struct TokenDialog {
     pane: Entity<SupabasePane>,
+    placed: bool,
 }
 
 impl TokenDialog {
     fn new(pane: Entity<SupabasePane>, cx: &mut Context<Self>) -> Self {
         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-        Self { pane }
+        Self {
+            pane,
+            placed: false,
+        }
     }
 }
 
 impl Render for TokenDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane_entity = self.pane.clone();
+        if !self.placed {
+            self.placed = true;
+            let handle = pane_entity.read(cx).token_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
         let pane = pane_entity.read(cx);
         let theme = cx.theme().clone();
         let busy = pane.signing_in.is_some();
@@ -409,7 +423,7 @@ impl AccountsDialog {
 }
 
 /// What the cached discovery says about an account's token, with no request.
-fn standing(view: &View<Discovery>) -> Option<(String, bool)> {
+pub(super) fn standing(view: &View<Discovery>) -> Option<(String, bool)> {
     let fetched = |at: i64| accounts::ago(now(), at);
     Some(match (view.problem, view.fetched_at) {
         (Some(Problem::NeedsToken), _) => ("Token rejected or expired.".into(), true),
@@ -609,12 +623,20 @@ impl Render for AccountsDialog {
 pub(super) struct RemoveDialog {
     pane: Entity<SupabasePane>,
     from_list: bool,
+    /// Focus starts on Cancel, so Enter backs out and never deletes.
+    cancel: FocusHandle,
+    placed: bool,
 }
 
 impl RemoveDialog {
     fn new(pane: Entity<SupabasePane>, from_list: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-        Self { pane, from_list }
+        Self {
+            pane,
+            from_list,
+            cancel: cx.focus_handle(),
+            placed: false,
+        }
     }
 }
 
@@ -622,6 +644,11 @@ impl Render for RemoveDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane_entity = self.pane.clone();
         let from_list = self.from_list;
+        if !self.placed {
+            self.placed = true;
+            window.focus(&self.cancel, cx);
+        }
+        let cancel_focus = self.cancel.clone();
         let pane = pane_entity.read(cx);
         let workspace = pane.workspace.read(cx);
         let target = pane.remove_target.clone().unwrap_or_default();
@@ -673,6 +700,7 @@ impl Render for RemoveDialog {
             .child(
                 Button::new("remove-cancel")
                     .label("Cancel")
+                    .track_focus(&cancel_focus)
                     .disabled(busy)
                     .on_click({
                         let pane = pane_entity.clone();
