@@ -16,8 +16,8 @@ use crate::grid::{Cell, CellKind, GridSource};
 
 /// 300 tenant tables, 4 `app` tables, 6 `analytics` tables (a partitioned
 /// parent and its 3 partitions among them), plus the 6 stress-fixture tables
-/// this role can read in the "Demo Space" schema.
-const EXPECTED_CATALOG: usize = 300 + 4 + 6 + 6;
+/// this role can read in the "Demo Space" schema and the 2 in "Fidelity".
+const EXPECTED_CATALOG: usize = 300 + 4 + 6 + 6 + 2;
 
 fn endpoint() -> Endpoint {
     Endpoint {

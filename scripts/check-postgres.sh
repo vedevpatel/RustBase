@@ -124,6 +124,34 @@ CREATE DOMAIN "Demo Space".nested_amount AS "Demo Space".exact_amount;
 CREATE TABLE "Demo Space"."Empty" (id integer PRIMARY KEY, note "Demo Space".nested_amount);
 CREATE TABLE "Demo Space"."Other session" (id integer PRIMARY KEY, marker text);
 INSERT INTO "Demo Space"."Other session" VALUES (1, 'second role only');
+-- Whitespace and boundary values for the clipboard checks, and a table whose
+-- first and second pages differ at every coordinate for the pagination check.
+-- Their own schema keeps the "Demo Space" stress fixtures and baselines as they were.
+CREATE SCHEMA "Fidelity";
+CREATE DOMAIN "Fidelity".code AS char(4);
+CREATE TABLE "Fidelity"."Whitespace" (
+    id integer PRIMARY KEY, fixed char(8), varying varchar(40), body text,
+    coded "Fidelity".code, edge char(512), over char(513)
+);
+INSERT INTO "Fidelity"."Whitespace" VALUES
+    (1, 'ab', 'ab  ', '  ab  ', 'ab', 'edge', 'over'),
+    (2, ' ', '   ', E' \t\n ', ' ', NULL, NULL),
+    (3, NULL, NULL, E'\u00a0\u3000', NULL, NULL, NULL),
+    (4, '', '', '', '', NULL, NULL),
+    (5, NULL, NULL, NULL, NULL, NULL, NULL),
+    (6, NULL, NULL, E'\n lead\ttrail \n', NULL, NULL, NULL),
+    (7, NULL, NULL, ' ' || repeat('b', 509) || ' ', NULL, NULL, NULL),
+    (8, NULL, NULL, ' ' || repeat('c', 510) || ' ', NULL, NULL, NULL),
+    (9, NULL, NULL, ' ' || repeat('d', 511) || ' ', NULL, NULL, NULL),
+    (10, NULL, NULL, ' ' || repeat('e', 512) || ' ', NULL, NULL, NULL),
+    (11, NULL, NULL, repeat('🦀', 512), NULL, NULL, NULL),
+    (12, NULL, NULL, repeat('🦀', 513), NULL, NULL, NULL),
+    (13, NULL, NULL, NULL, NULL, repeat('z', 512), repeat('y', 513));
+CREATE TABLE "Fidelity"."Paged" (id integer PRIMARY KEY, code text, kind text);
+INSERT INTO "Fidelity"."Paged"
+SELECT i, 'code-' || lpad(i::text, 3, '0'), 'same' FROM generate_series(1, 130) AS i;
+GRANT USAGE ON SCHEMA "Fidelity" TO rustbase_reader;
+GRANT SELECT ON "Fidelity"."Whitespace", "Fidelity"."Paged" TO rustbase_reader;
 GRANT USAGE ON SCHEMA "Demo Space" TO rustbase_reader;
 GRANT USAGE ON SCHEMA "Demo Space" TO rustbase_other;
 GRANT SELECT, INSERT ON "Demo Space"."Events ""archive""" TO rustbase_reader;
@@ -156,7 +184,7 @@ if [[ $# -gt 0 ]]; then
     "$@"
 else
     cargo test --locked --color never postgres::connection::tests:: -- --ignored | tee "$fixture/results"
-    for test in browses_postgres_over_verified_tls recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said; do
+    for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2
             exit 1

@@ -638,6 +638,7 @@ impl TablePage {
             .await
             .map_err(|err| ReadError::postgres("Could not list columns", err))?;
         let mut key = Vec::new();
+        let mut blank_padded = Vec::new();
         let columns: Vec<_> = metadata
             .iter()
             .enumerate()
@@ -646,6 +647,7 @@ impl TablePage {
                 if let Some(position) = position {
                     key.push((position, index));
                 }
+                blank_padded.push(row.get::<_, Option<&str>>(5) == Some("bpchar"));
                 PreviewColumn {
                     name: row.get(0),
                     type_name: row.get(4),
@@ -672,7 +674,8 @@ impl TablePage {
             .collect();
         let previews = names
             .iter()
-            .map(|name| format!("left(source.{name}::text, {})", MAX_CELL_CHARS + 1))
+            .zip(&blank_padded)
+            .map(|(name, &padded)| preview_expression(name, padded))
             .collect::<Vec<_>>()
             .join(", ");
         let schema = identifier(&table.schema);
@@ -789,6 +792,28 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// The bounded text of one column: at most `MAX_CELL_CHARS` plus one look-ahead
+/// character, cut on the server so a large value never crosses the wire.
+///
+/// Casting `character(n)` to `text` removes its trailing padding, which would
+/// make the clipboard differ from what the server stores and psql prints.
+/// A column whose base type is `bpchar`, including through domains, is read
+/// through the type's output function instead (`format('%s')`), which keeps the
+/// padding: `char(8)` `'ab'` copies as `ab` followed by six spaces. Every
+/// other type keeps the `::text` cast, because `format` changes some of
+/// their text (`boolean` would read `t`). The NULL test keeps SQL NULL apart
+/// from `format`'s empty string for NULL.
+fn preview_expression(name: &str, blank_padded: bool) -> String {
+    let limit = MAX_CELL_CHARS + 1;
+    if blank_padded {
+        format!(
+            "left(CASE WHEN source.{name} IS NULL THEN NULL ELSE format('%s', source.{name}) END, {limit})"
+        )
+    } else {
+        format!("left(source.{name}::text, {limit})")
+    }
+}
+
 fn preview(text: &str) -> Cell {
     match text.char_indices().nth(MAX_CELL_CHARS) {
         Some((end, _)) => {
@@ -820,6 +845,12 @@ mod tests {
         assert_eq!(preview(&format!("{text}🦀")), Cell::Preview(text));
         let prefix = "x".repeat(MAX_CELL_CHARS - 1);
         assert_eq!(preview(&format!("{prefix}e\u{301}")), Cell::Preview(prefix));
+        // Only blank-padded columns leave the plain cast.
+        assert_eq!(
+            preview_expression("\"a\"\"b\"", false),
+            "left(source.\"a\"\"b\"::text, 513)"
+        );
+        assert!(preview_expression("\"a\"", true).contains("format('%s', source.\"a\")"));
         let literal = format!("{}…", "x".repeat(MAX_CELL_CHARS - 1));
         assert_eq!(
             preview(&literal).clipboard_text().as_deref(),
@@ -1248,6 +1279,130 @@ mod tests {
             assert!(Session::connect(&endpoint, &password).await.is_err());
         });
     }
+    /// Whitespace as the user would paste it, read through the real query,
+    /// type metadata and `Cell` conversion, then resolved by the same
+    /// `clipboard_text` the grid's copy shortcut uses. The values live in
+    /// "Fidelity"."Whitespace" (scripts/check-postgres.sh), one row per id.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn preserves_whitespace_through_the_read_path() {
+        let endpoint = fixture_endpoint();
+        let password = fixture_password();
+        runtime().unwrap().block_on(async {
+            let (session, _ended) = Session::connect(&endpoint, &password).await.unwrap();
+            let table = table_named(&session, "Whitespace");
+            let page = session.reader.load_page(table, 0).await.unwrap();
+            let [id, fixed, varying, body, coded, edge, over] = std::array::from_fn(|n| n);
+            assert_eq!(
+                (0..7).map(|col| page.column_type(col)).collect::<Vec<_>>(),
+                [
+                    "int4",
+                    "character(8)",
+                    "character varying(40)",
+                    "text",
+                    "\"Fidelity\".code",
+                    "character(512)",
+                    "character(513)"
+                ]
+            );
+            assert_eq!(page.row_count(), 13);
+            let row = |wanted: usize| {
+                (0..page.row_count())
+                    .find(|&row| page.cell(row, id).raw() == wanted.to_string())
+                    .unwrap()
+            };
+            let copy = |wanted: usize, col: usize| page.cell(row(wanted), col).clipboard_text();
+            let complete = |wanted: usize, col: usize, expected: &str| {
+                let cell = page.cell(row(wanted), col);
+                assert!(
+                    !cell.is_preview() && matches!(cell, Cell::Text(_)),
+                    "id {wanted} column {col}: {cell:?}"
+                );
+                assert_eq!(
+                    copy(wanted, col).as_deref(),
+                    Some(expected),
+                    "id {wanted} column {col}"
+                );
+            };
+            let incomplete = |wanted: usize, col: usize, prefix: &str| {
+                let cell = page.cell(row(wanted), col);
+                assert!(cell.is_preview(), "id {wanted} column {col}: not a preview");
+                assert_eq!(cell.raw(), prefix, "id {wanted} column {col}");
+                assert_eq!(
+                    cell.clipboard_text(),
+                    None,
+                    "an incomplete value is never copied"
+                );
+            };
+
+            // character(n) is stored and printed padded to n. The preview
+            // keeps that padding rather than the cast's stripped text.
+            complete(1, fixed, "ab      ");
+            complete(1, coded, "ab  ");
+            // varchar and text keep every space, tab and newline as stored.
+            complete(1, varying, "ab  ");
+            complete(1, body, "  ab  ");
+            complete(2, fixed, "        ");
+            complete(2, coded, "    ");
+            complete(2, varying, "   ");
+            complete(2, body, " \t\n ");
+            complete(3, body, "\u{a0}\u{3000}");
+            complete(6, body, "\n lead\ttrail \n");
+            // An empty character(n) is a full run of spaces; elsewhere it is
+            // empty, and it is never SQL NULL.
+            complete(4, fixed, "        ");
+            complete(4, coded, "    ");
+            complete(4, varying, "");
+            complete(4, body, "");
+            assert_eq!(page.cell(row(4), body), Cell::Text(String::new()));
+            for col in [fixed, varying, body, coded, edge, over] {
+                assert_eq!(page.cell(row(5), col), Cell::Null);
+                assert_eq!(copy(5, col), None, "SQL NULL leaves the clipboard alone");
+            }
+
+            // 512 characters is complete, 513 is not, whatever the edges are.
+            let bounded =
+                |fill: char, length: usize| format!(" {} ", fill.to_string().repeat(length - 2));
+            complete(7, body, &bounded('b', 511));
+            complete(8, body, &bounded('c', 512));
+            let thirteen = bounded('d', 513);
+            incomplete(9, body, &thirteen[..512]);
+            let fourteen = bounded('e', 514);
+            incomplete(10, body, &fourteen[..512]);
+            complete(11, body, &"🦀".repeat(512));
+            incomplete(12, body, &"🦀".repeat(512));
+            for length in [511, 512, 513, 514] {
+                assert_eq!(
+                    page.cell(row(length - 504), body).raw().chars().count(),
+                    length.min(512)
+                );
+            }
+
+            // Fixed-width columns around the same boundary: char(512) fits,
+            // and char(513) holds 513 characters, so it is a preview.
+            complete(13, edge, &"z".repeat(512));
+            incomplete(13, over, &"y".repeat(512));
+            complete(1, edge, &format!("edge{}", " ".repeat(508)));
+            incomplete(1, over, &format!("over{}", " ".repeat(508)));
+
+            // Negative control: the cast the preview used to apply to every
+            // column strips char(n) padding, so the fixture would catch it.
+            let client = session.reader.client.lock().await;
+            let stripped = client
+                .query_one(
+                    "SELECT fixed::text, coded::text, varying::text, body::text
+                     FROM \"Fidelity\".\"Whitespace\" WHERE id = 1",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(stripped.get::<_, &str>(0), "ab");
+            assert_eq!(stripped.get::<_, &str>(1), "ab");
+            assert_eq!(stripped.get::<_, &str>(2), "ab  ");
+            assert_eq!(stripped.get::<_, &str>(3), "  ab  ");
+        });
+    }
+
     fn table_named<'a>(session: &'a Session, name: &str) -> &'a TableRef {
         session
             .tables

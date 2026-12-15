@@ -431,16 +431,41 @@ impl GridPane {
         {
             return;
         }
-        let table = self.table.read(cx);
-        if let Some((row, col)) = table.selected_cell() {
-            let source = &table.delegate().source;
-            if row < source.row_count() && col < source.column_count() {
-                if let Some(text) = source.cell_view(row, col).clipboard_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-                cx.stop_propagation();
+        if let Some(copy) = self.selected_copy(cx) {
+            if let Some(text) = copy {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            cx.stop_propagation();
         }
+    }
+
+    /// What the copy shortcut would put on the clipboard: `None` without a
+    /// selected cell, `Some(None)` when the cell has nothing to copy.
+    fn selected_copy(&self, cx: &App) -> Option<Option<String>> {
+        let table = self.table.read(cx);
+        let (row, col) = table.selected_cell()?;
+        let source = &table.delegate().source;
+        (row < source.row_count() && col < source.column_count())
+            .then(|| source.cell_view(row, col).clipboard_text())
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_cell(&self, cx: &App) -> Option<(usize, usize)> {
+        self.table.read(cx).selected_cell()
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_copy(&self, cx: &App) -> Option<Option<String>> {
+        self.selected_copy(cx)
+    }
+
+    /// Selects a cell the way a click does, without touching column widths.
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_pick(&self, row: usize, col: usize, cx: &mut App) {
+        self.table.update(cx, |table, cx| {
+            table.set_selected_cell(row, col, cx);
+            table.scroll_to_row(row, cx);
+        });
     }
 
     #[cfg(feature = "trace")]
@@ -613,6 +638,11 @@ impl Render for GridPane {
 
 pub struct GridStatus {
     table: Table,
+    /// How many times the footer was drawn, and what it said the last time.
+    #[cfg(feature = "trace")]
+    draws: u64,
+    #[cfg(feature = "trace")]
+    drawn: Option<(String, String)>,
     _events: Subscription,
 }
 
@@ -629,8 +659,51 @@ impl GridStatus {
                 cx.notify();
             }
         });
-        Self { table, _events }
+        Self {
+            table,
+            #[cfg(feature = "trace")]
+            draws: 0,
+            #[cfg(feature = "trace")]
+            drawn: None,
+            _events,
+        }
     }
+
+    /// The footer's draw count and its last (shown value, tooltip); `None`
+    /// text means the footer was drawn empty.
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_drawn(&self) -> (u64, Option<(String, String)>) {
+        (self.draws, self.drawn.clone())
+    }
+}
+
+/// The shown value and the tooltip for the selected cell of `source`.
+fn footer_text(source: &dyn GridSource, row: usize, col: usize) -> (String, String) {
+    let cell = source.cell_view(row, col);
+    let label = cell.label();
+    let value = if cell.is_preview() {
+        format!("{}…", single_line(&label))
+    } else {
+        single_line(&label).into_owned()
+    };
+    let tooltip = if cell.is_preview() {
+        format!(
+            "{} · Row {}
+Preview only · full value unavailable for copy
+{}",
+            source.column_name(col),
+            thousands(source.row_offset() + row + 1),
+            cell.raw()
+        )
+    } else {
+        format!(
+            "{} · Row {}
+{label}",
+            source.column_name(col),
+            thousands(source.row_offset() + row + 1)
+        )
+    };
+    (value, tooltip)
 }
 
 impl Render for GridStatus {
@@ -641,32 +714,20 @@ impl Render for GridStatus {
             .selected_cell()
             .filter(|&(row, col)| row < source.row_count() && col < source.column_count())
         else {
+            #[cfg(feature = "trace")]
+            {
+                self.draws += 1;
+                self.drawn = None;
+            }
             return div().id("selected-cell");
         };
-        let cell = source.cell_view(row, col);
-        let label = cell.label();
-        let value = if cell.is_preview() {
-            format!("{}…", single_line(&label))
-        } else {
-            single_line(&label).into_owned()
-        };
-        let tooltip = if cell.is_preview() {
-            format!(
-                "{} · Row {}
-Preview only · full value unavailable for copy
-{}",
-                source.column_name(col),
-                thousands(source.row_offset() + row + 1),
-                cell.raw()
-            )
-        } else {
-            format!(
-                "{} · Row {}
-{label}",
-                source.column_name(col),
-                thousands(source.row_offset() + row + 1)
-            )
-        };
+        let (value, tooltip) = footer_text(source.as_ref(), row, col);
+        let uuid = source.column_kind(col) == CellKind::Uuid;
+        #[cfg(feature = "trace")]
+        {
+            self.draws += 1;
+            self.drawn = Some((value.clone(), tooltip.clone()));
+        }
         div()
             .id("selected-cell")
             .role(Role::Status)
@@ -674,7 +735,7 @@ Preview only · full value unavailable for copy
             .min_w_0()
             .max_w_full()
             .truncate()
-            .when(source.column_kind(col) == CellKind::Uuid, |el| {
+            .when(uuid, |el| {
                 el.font_family(cx.theme().mono_font_family.clone())
             })
             .child(value)
