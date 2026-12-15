@@ -160,6 +160,10 @@ pub struct RustBase {
     /// Shown above the work area when local storage could not be opened.
     notice: Option<String>,
     switcher: Option<OpenSwitcherState>,
+    /// The pane whose table was just chosen in the drawer: its grid takes
+    /// focus when the rows arrive, if the user is still where the pick left
+    /// them. Anything the user does in the meantime drops it.
+    awaiting_grid: Option<EntityId>,
 }
 
 /// The switcher while it is open, and where focus returns when it closes.
@@ -179,19 +183,24 @@ impl RustBase {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let opened = std::time::Instant::now();
         let (store, mut notice) = supabase::open_store(isolated);
         let cache = Cache::new(store.clone());
+        let open = opened.elapsed();
         let workspace = Workspace::load(store, cache.clone()).unwrap_or_else(|error| {
             notice = Some(format!("Could not read saved projects: {error}"));
             let store = Arc::new(Store::open_in_memory().expect("in-memory database opens"));
             Workspace::load(store.clone(), Cache::new(store)).expect("an empty database loads")
         });
+        crate::metrics::storage_loaded(open, opened.elapsed() - open);
         // Reading the cache from disk can wait: until it finishes, lookups
         // read SQLite directly and return the same answers.
         let warm = cx.background_executor().spawn(async move {
+            let started = std::time::Instant::now();
             // Failures only mean lookups keep reading from disk.
             let _ = cache.warm::<Discovery>();
             let _ = cache.warm::<CatalogSnapshot>();
+            crate::metrics::cache_warmed(started.elapsed());
         });
         warm.detach();
         let secrets = Rc::new(AppSecrets::Os(GpuiSecrets::new(cx.to_async())));
@@ -236,6 +245,7 @@ impl RustBase {
                 projects: OpenProjects::default(),
                 notice,
                 switcher: None,
+                awaiting_grid: None,
             }
         })
     }
@@ -256,6 +266,7 @@ impl RustBase {
     }
 
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.awaiting_grid = None;
         self.shell.show(screen);
         cx.notify();
     }
@@ -287,12 +298,18 @@ impl RustBase {
         }
         let secrets = self.secrets.clone();
         let pane = cx.new(|cx| PostgresPane::new(secrets, window, cx));
-        cx.subscribe(&pane, |this, pane, event: &PaneEvent, cx| {
-            if let PaneEvent::Save(endpoint) = event {
-                this.save_manual_connection(endpoint, cx);
-                pane.update(cx, |pane, cx| pane.saved_as_project(cx));
-            }
-        })
+        cx.subscribe_in(
+            &pane,
+            window,
+            |this, pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::Save(endpoint) => {
+                    this.save_manual_connection(endpoint, cx);
+                    pane.update(cx, |pane, cx| pane.saved_as_project(cx));
+                }
+                PaneEvent::PageSettled(grid) => this.page_settled(pane, grid, window, cx),
+                _ => {}
+            },
+        )
         .detach();
         // The header and status bar read this pane's state.
         cx.observe(&pane, |this, _, cx| {
@@ -373,6 +390,7 @@ impl RustBase {
     /// state come from memory, so the switch does no I/O; a project that is
     /// not connected starts connecting in the background.
     fn switch_project(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.awaiting_grid = None;
         let previous = self
             .workspace
             .read(cx)
@@ -409,40 +427,47 @@ impl RustBase {
                     )
                 });
                 let id = switched.profile.id.clone();
-                cx.subscribe(&pane, move |this, sender, event: &PaneEvent, cx| {
-                    // Only the pane now registered for this project may speak
-                    // for it: a closed pane says nothing more, and neither does
-                    // an older one for a project that was opened again.
-                    let current = this.project_pane(&id).map(|pane| pane.entity_id());
-                    if current != Some(sender.entity_id()) {
-                        return;
-                    }
-                    match event {
-                        PaneEvent::Link(link) => {
-                            this.workspace.update(cx, |workspace, _| {
-                                if let Some(slot) = workspace.link_mut(&id) {
-                                    *slot = *link;
-                                }
-                            });
-                            cx.notify();
+                cx.subscribe_in(
+                    &pane,
+                    window,
+                    move |this, sender, event: &PaneEvent, window, cx| {
+                        // Only the pane now registered for this project may speak
+                        // for it: a closed pane says nothing more, and neither does
+                        // an older one for a project that was opened again.
+                        let current = this.project_pane(&id).map(|pane| pane.entity_id());
+                        if current != Some(sender.entity_id()) {
+                            return;
                         }
-                        PaneEvent::Catalog(snapshot) => {
-                            // The write goes to SQLite, so it stays off the UI thread.
-                            let cache = this.workspace.read(cx).cache().clone();
-                            let (id, snapshot) = (id.clone(), snapshot.clone());
-                            cx.background_executor()
-                                .spawn(async move {
-                                    if let Some(refresh) =
-                                        cache.begin_refresh::<CatalogSnapshot>(&id, true)
-                                    {
-                                        refresh.finish(Ok(snapshot));
+                        match event {
+                            PaneEvent::Link(link) => {
+                                this.workspace.update(cx, |workspace, _| {
+                                    if let Some(slot) = workspace.link_mut(&id) {
+                                        *slot = *link;
                                     }
-                                })
-                                .detach();
+                                });
+                                cx.notify();
+                            }
+                            PaneEvent::Catalog(snapshot) => {
+                                // The write goes to SQLite, so it stays off the UI thread.
+                                let cache = this.workspace.read(cx).cache().clone();
+                                let (id, snapshot) = (id.clone(), snapshot.clone());
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        if let Some(refresh) =
+                                            cache.begin_refresh::<CatalogSnapshot>(&id, true)
+                                        {
+                                            refresh.finish(Ok(snapshot));
+                                        }
+                                    })
+                                    .detach();
+                            }
+                            PaneEvent::PageSettled(grid) => {
+                                this.page_settled(sender, grid, window, cx)
+                            }
+                            PaneEvent::Save(_) => {}
                         }
-                        PaneEvent::Save(_) => {}
-                    }
-                })
+                    },
+                )
                 .detach();
                 // The status bar and table list read the active pane's state.
                 let observed = switched.profile.id.clone();
@@ -510,6 +535,9 @@ impl RustBase {
     /// stops, and its connection state stops claiming a live session, so
     /// switching back connects again. Its cached tables stay.
     fn close_project(&mut self, id: &str, pane: &Entity<PostgresPane>, cx: &mut Context<Self>) {
+        if self.awaiting_grid == Some(pane.entity_id()) {
+            self.awaiting_grid = None;
+        }
         pane.update(cx, |pane, _| pane.release());
         self.workspace
             .update(cx, |workspace, _| workspace.release(id));
@@ -521,6 +549,7 @@ impl RustBase {
         if self.switcher.is_some() {
             return;
         }
+        self.awaiting_grid = None;
         let rows = entries(self.workspace.read(cx));
         let restore = window.focused(cx);
         let panel = cx.new(|cx| Switcher::new(rows, window, cx));
@@ -614,6 +643,7 @@ impl RustBase {
 
     /// The toggle button, Cmd-B and the menu all end up here.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.awaiting_grid = None;
         let mode = self.shell.mode;
         let was_open = self.shell.sidebar.open(mode);
         let had_focus = self.sidebar_focus.contains_focused(window, cx);
@@ -654,12 +684,41 @@ impl RustBase {
     }
 
     /// A table was chosen in the drawer: close it and let the grid take focus
-    /// once its rows arrive.
-    fn drawer_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// once its rows arrive, if the user is still here when they do.
+    fn drawer_choice(&mut self, pane: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.sidebar.close_drawer() {
             self.drawer_restore = None;
             window.focus(&self.focus, cx);
+            self.awaiting_grid = Some(pane);
             cx.notify();
+        }
+    }
+
+    /// Rows arrived for a table chosen in the drawer, or its read ended
+    /// without any. The grid takes focus only if this pane is still the one
+    /// on screen and nothing has moved focus off the window since the pick:
+    /// no navigation, no switcher, no other control. Otherwise the user keeps
+    /// what they chose.
+    fn page_settled(
+        &mut self,
+        pane: &Entity<PostgresPane>,
+        grid: &Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.awaiting_grid != Some(pane.entity_id()) {
+            return;
+        }
+        self.awaiting_grid = None;
+        let Some(grid) = grid else {
+            return;
+        };
+        let on_screen = self.browser_pane(cx).as_ref() == Some(pane);
+        let undisturbed = window
+            .focused(cx)
+            .is_none_or(|focused| focused == self.focus);
+        if on_screen && self.switcher.is_none() && undisturbed {
+            window.focus(grid, cx);
         }
     }
 
@@ -831,6 +890,15 @@ impl RustBase {
             )
     }
 
+    /// What a table chosen in the drawer tells the window.
+    fn drawer_open_callback(&self, pane: &Entity<PostgresPane>, cx: &mut Context<Self>) -> OnOpen {
+        let weak = cx.entity().downgrade();
+        let pane = pane.entity_id();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.drawer_choice(pane, window, cx));
+        })
+    }
+
     /// The catalog sidebar, docked or in the drawer.
     fn render_sidebar(
         &self,
@@ -839,12 +907,7 @@ impl RustBase {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let weak = cx.entity().downgrade();
-        let on_open: Option<OnOpen> = drawer.then(|| {
-            Rc::new(move |window: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |this, cx| this.drawer_choice(window, cx));
-            }) as Rc<dyn Fn(&mut Window, &mut App)>
-        });
+        let on_open = drawer.then(|| self.drawer_open_callback(pane, cx));
         let tables = pane.read(cx).table_count();
         let list = pane.update(cx, |pane, pcx| pane.catalog(on_open, pcx));
         v_flex()

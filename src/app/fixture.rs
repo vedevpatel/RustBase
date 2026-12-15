@@ -13,11 +13,15 @@ use crate::launch::{self, LaunchEvent};
 use crate::supabase::workspace::Link;
 
 pub fn run(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut App) {
-    let fixture = Fixture { view, window };
+    let fixture = Fixture {
+        view,
+        window,
+        stray: Default::default(),
+    };
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
             Ok(()) => eprintln!(
-                "shell fixture: fresh and returning launch, both entry points, opening a saved project, sidebar collapse and focus, responsive drawer"
+                "shell fixture: fresh and returning launch, both entry points, opening a saved project, sidebar collapse and focus, responsive drawer, focus after a late table load"
             ),
             Err(error) => {
                 eprintln!("shell fixture failed: {error}");
@@ -32,6 +36,8 @@ pub fn run(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut App) {
 struct Fixture {
     view: WeakEntity<RustBase>,
     window: AnyWindowHandle,
+    /// A control a scenario gave focus to, to check it keeps it.
+    stray: std::cell::RefCell<Option<FocusHandle>>,
 }
 
 fn check(ok: bool, what: &str) -> Result<(), String> {
@@ -373,6 +379,193 @@ impl Fixture {
             self.read(cx, |view, _, _| view.shell.sidebar.docked(view.shell.mode))?,
             &at("the docked sidebar is back"),
         )?;
-        Ok(())
+
+        // --- A table chosen in the drawer: who gets focus when rows arrive ---
+        let other = self
+            .read(cx, |view, _, cx| {
+                view.workspace
+                    .read(cx)
+                    .profiles()
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .find(|p| *p != id)
+            })?
+            .ok_or("the seed needs a second project")?;
+        self.resize(900., 600., cx).await?;
+        self.drawer_focus_scenarios(&id, &other, cx).await
+    }
+
+    /// The grid takes focus when rows arrive for a table picked in the drawer,
+    /// but only if the user is still where the pick left them. Each scenario
+    /// holds the read, lets the user do something else, then delivers the
+    /// rows. They all run, so a failure lists every scenario that broke.
+    async fn drawer_focus_scenarios(
+        &self,
+        id: &str,
+        other: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        type Interfere<'a> = Box<dyn Fn(&Fixture, &mut AsyncApp) -> Result<(), String> + 'a>;
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-b"
+        } else {
+            "ctrl-b"
+        };
+        let mut failures = Vec::new();
+        let scenarios: Vec<(&str, Interfere, bool)> = vec![
+            ("nothing else happened", Box::new(|_, _| Ok(())), true),
+            (
+                "the project switcher is open",
+                Box::new(|f, cx| f.update(cx, |v, w, cx| v.open_switcher(w, cx))),
+                false,
+            ),
+            (
+                "the project switcher was opened and dismissed",
+                Box::new(|f, cx| {
+                    f.update(cx, |v, w, cx| v.open_switcher(w, cx))?;
+                    f.key("escape", cx)
+                }),
+                false,
+            ),
+            (
+                "another project was picked",
+                Box::new(|f, cx| f.update(cx, |v, w, cx| v.switch_project(other, w, cx))),
+                false,
+            ),
+            (
+                "the launch screen is showing",
+                Box::new(|f, cx| f.update(cx, |v, _, cx| v.show_launch(cx))),
+                false,
+            ),
+            (
+                "the launch screen was visited and the project reopened",
+                Box::new(|f, cx| {
+                    f.update(cx, |v, _, cx| v.show_launch(cx))?;
+                    f.update(cx, |v, w, cx| v.switch_project(id, w, cx))
+                }),
+                false,
+            ),
+            (
+                "account management is showing",
+                Box::new(|f, cx| f.update(cx, |v, _, cx| v.show_supabase(cx))),
+                false,
+            ),
+            (
+                "another control took focus",
+                Box::new(|f, cx| {
+                    f.update(cx, |_, w, cx| {
+                        let handle = cx.focus_handle();
+                        w.focus(&handle, cx);
+                        *f.stray.borrow_mut() = Some(handle);
+                    })
+                }),
+                false,
+            ),
+            (
+                "the drawer was opened again",
+                Box::new(|f, cx| {
+                    f.key(shortcut, cx)?;
+                    Ok(())
+                }),
+                false,
+            ),
+        ];
+        for (name, interfere, expect_grid) in scenarios {
+            let outcome = async {
+                self.arm(id, shortcut, cx).await?;
+                interfere(self, cx)?;
+                self.frames(2, cx).await;
+                self.deliver(id, cx)?;
+                self.frames(2, cx).await;
+                let focused = self.grid_focused(id, cx)?;
+                check(
+                    focused == expect_grid,
+                    &if expect_grid {
+                        "the grid must take focus when the user stayed put".to_owned()
+                    } else {
+                        "the grid took focus the user had moved elsewhere".to_owned()
+                    },
+                )?;
+                if let Some(stray) = self.stray.borrow().as_ref() {
+                    check(
+                        self.read(cx, |_, window, _| stray.is_focused(window))?,
+                        "the control the user focused lost focus to the grid",
+                    )?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            if let Err(error) = outcome {
+                failures.push(format!("[{name}] {error}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("drawer focus: {}", failures.join("; ")))
+        }
+    }
+
+    /// Starts every drawer scenario from the same place: project `id` on
+    /// screen, the drawer closed, focus on the window. Then opens the drawer
+    /// and picks a table, so the read is pending and the grid is promised focus.
+    async fn arm(&self, id: &str, shortcut: &'static str, cx: &mut AsyncApp) -> Result<(), String> {
+        *self.stray.borrow_mut() = None;
+        self.update(cx, |view, window, cx| {
+            view.close_switcher(false, window, cx);
+            view.switch_project(id, window, cx);
+            view.close_drawer(window, cx);
+            window.focus(&view.focus, cx);
+        })?;
+        self.frames(2, cx).await;
+        self.key(shortcut, cx)?;
+        self.frames(2, cx).await;
+        check(
+            self.read(cx, |view, window, cx| {
+                view.shell.sidebar.drawer(view.shell.mode)
+                    && view.sidebar_focus.contains_focused(window, cx)
+            })?,
+            "the drawer must open with focus inside it",
+        )?;
+        let pane = self
+            .read(cx, |view, _, _| view.project_pane(id))?
+            .ok_or("the project has no pane")?;
+        let on_open = self.update(cx, |view, _, cx| view.drawer_open_callback(&pane, cx))?;
+        cx.update_window(self.window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.fixture_pick_from_drawer(&on_open, window, cx)
+            })
+        })
+        .map_err(|_| "The window closed.".to_string())?;
+        self.frames(2, cx).await;
+        check(
+            self.read(cx, |view, window, _| {
+                !view.shell.sidebar.drawer(view.shell.mode) && view.focus.is_focused(window)
+            })?,
+            "picking a table must close the drawer and leave focus on the window",
+        )
+    }
+
+    /// The pending read finishes: rows arrive for project `id`'s pane.
+    fn deliver(&self, id: &str, cx: &mut AsyncApp) -> Result<(), String> {
+        let pane = self
+            .read(cx, |view, _, _| view.project_pane(id))?
+            .ok_or("the project has no pane")?;
+        cx.update_window(self.window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.fixture_deliver_page(window, cx))
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    fn grid_focused(&self, id: &str, cx: &mut AsyncApp) -> Result<bool, String> {
+        let pane = self
+            .read(cx, |view, _, _| view.project_pane(id))?
+            .ok_or("the project has no pane")?;
+        cx.update_window(self.window, |_, window, cx| {
+            pane.read(cx)
+                .fixture_grid_focus(cx)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+        .map_err(|_| "The window closed.".to_string())
     }
 }

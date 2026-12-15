@@ -191,6 +191,7 @@ impl Launch {
 impl Render for Launch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = rows(self.workspace.read(cx));
+        crate::metrics::list_drawn();
         let theme = cx.theme().clone();
 
         let heading = v_flex()

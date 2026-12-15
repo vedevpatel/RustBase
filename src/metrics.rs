@@ -8,6 +8,7 @@
 //! marker functions compile to nothing.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -211,15 +212,57 @@ pub fn counter(name: &'static str, value: f64) {
     let _ = (name, value);
 }
 
-/// Reports when the grid first built cells, then quits. Gives up after
-/// `frames` frames, for an empty grid.
+/// How long opening the local database and reading the saved projects took,
+/// both on the thread that creates the window.
+static STORAGE: OnceLock<(Duration, Duration)> = OnceLock::new();
+/// How long reading the cached catalogs into memory took, in the background.
+static WARM: OnceLock<Duration> = OnceLock::new();
+/// When the project list was first drawn.
+static LIST_DRAWN: OnceLock<Instant> = OnceLock::new();
+
+/// Records what `open_store` and `Workspace::load` cost at startup.
+pub fn storage_loaded(open: Duration, load: Duration) {
+    let _ = STORAGE.set((open, load));
+}
+
+/// Records how long the background cache read took.
+pub fn cache_warmed(took: Duration) {
+    let _ = WARM.set(took);
+}
+
+/// Called each time the project list is drawn; only the first counts.
+#[inline]
+pub fn list_drawn() {
+    if LIST_DRAWN.get().is_none() {
+        let _ = LIST_DRAWN.set(Instant::now());
+    }
+}
+
+/// Reports when the grid first built cells or the project list was first
+/// drawn, then quits. Gives up after `frames` frames, for an empty grid.
 fn wait_for_cells(launched: Instant, frames: u32, window: &mut Window, cx: &mut App) {
-    match crate::grid::first_cell_at() {
-        Some(at) => {
-            eprintln!(
-                "launch: first cells in {:?}",
-                at.saturating_duration_since(launched)
-            );
+    let cells = crate::grid::first_cell_at();
+    let list = LIST_DRAWN.get().copied();
+    match cells.or(list) {
+        Some(_) => {
+            if let Some(at) = cells {
+                eprintln!(
+                    "launch: first cells in {:?}",
+                    at.saturating_duration_since(launched)
+                );
+            }
+            if let Some(at) = list {
+                eprintln!(
+                    "launch: project list drawn in {:?}",
+                    at.saturating_duration_since(launched)
+                );
+            }
+            if let Some((open, load)) = STORAGE.get() {
+                eprintln!("launch: storage open {open:?}, workspace load {load:?}");
+            }
+            if let Some(took) = WARM.get() {
+                eprintln!("launch: cache warm {took:?}");
+            }
             cx.quit();
         }
         None if frames == 0 => cx.quit(),

@@ -120,6 +120,10 @@ pub enum PaneEvent {
     Catalog(CatalogSnapshot),
     /// The user asked to keep this manual connection as a project.
     Save(Endpoint),
+    /// A read of rows ended, or was dropped. Carries the new grid's focus
+    /// handle when rows arrived. Whether the grid takes focus is the
+    /// window's call: it alone knows where the user is by now.
+    PageSettled(Option<FocusHandle>),
 }
 
 impl EventEmitter<PaneEvent> for PostgresPane {}
@@ -149,8 +153,6 @@ pub struct PostgresPane {
     editing: bool,
     saved: Option<Saved>,
     ticker: Option<Task<()>>,
-    /// Move focus into the grid when the next page arrives.
-    focus_grid_on_load: bool,
     cached_scroll: UniformListScrollHandle,
     /// The rows of the cached list built for the last frame, and the label
     /// of the last of them, for the fixture.
@@ -206,7 +208,6 @@ impl PostgresPane {
             editing: false,
             saved: None,
             ticker: None,
-            focus_grid_on_load: false,
             cached_scroll: UniformListScrollHandle::new(),
             #[cfg(feature = "trace")]
             cached_built: Rc::default(),
@@ -516,6 +517,8 @@ impl PostgresPane {
         self.link.reset();
         self.keychain_status = None;
         self.ticker = None;
+        // A read in flight is gone, and so is whatever waited for it.
+        cx.emit(PaneEvent::PageSettled(None));
         self.publish(cx);
         cx.notify();
     }
@@ -537,6 +540,7 @@ impl PostgresPane {
             Ok(runtime) => runtime,
             Err(message) => {
                 self.error = Some(message);
+                cx.emit(PaneEvent::PageSettled(None));
                 cx.notify();
                 return;
             }
@@ -567,6 +571,50 @@ impl PostgresPane {
         cx.notify();
     }
 
+    /// A table was chosen in the catalog. From the drawer, the window is
+    /// told, and decides whether the grid takes focus once it has rows.
+    fn open_from_catalog(
+        &mut self,
+        index: usize,
+        on_open: Option<&OnOpen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Told first, so a read that cannot start settles the wait it began.
+        if let Some(on_open) = on_open {
+            on_open(window, cx);
+        }
+        self.load_page(index, 0, window, cx);
+    }
+
+    /// Chooses a table in the drawer without a server: the same steps as the
+    /// click, with no read behind them.
+    #[cfg(feature = "trace")]
+    pub fn fixture_pick_from_drawer(
+        &mut self,
+        on_open: &OnOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_from_catalog(0, Some(on_open), window, cx);
+    }
+
+    /// Finishes the read a drawer pick started, as if its rows had just
+    /// arrived, so a test decides exactly when that happens.
+    #[cfg(feature = "trace")]
+    pub fn fixture_deliver_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        self.finish_page(generation, Ok(TablePage::synthetic()), window, cx);
+    }
+
+    /// The open table's grid handle, for checking where focus went.
+    #[cfg(feature = "trace")]
+    pub fn fixture_grid_focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.page
+            .as_ref()
+            .map(|page| page.grid.read(cx).focus_handle(cx))
+    }
+
     fn finish_page(
         &mut self,
         generation: u64,
@@ -589,14 +637,14 @@ impl PostgresPane {
                     preview_limit_reached: page.preview_limit_reached,
                     grid: cx.new(|cx| GridPane::from_source(page, window, cx)),
                 });
-                if std::mem::take(&mut self.focus_grid_on_load)
-                    && let Some(page) = &self.page
-                {
-                    window.focus(&page.grid.read(cx).focus_handle(cx), cx);
-                }
+                let grid = self
+                    .page
+                    .as_ref()
+                    .map(|page| page.grid.read(cx).focus_handle(cx));
+                cx.emit(PaneEvent::PageSettled(grid));
             }
             Err(error) => {
-                self.focus_grid_on_load = false;
+                cx.emit(PaneEvent::PageSettled(None));
                 if error.reconnect {
                     self.disconnect(cx);
                     self.link.lost(now());
@@ -1071,12 +1119,12 @@ impl PostgresPane {
                                     .on_click({
                                         let on_open = on_open.clone();
                                         cx.listener(move |pane, _, window, cx| {
-                                            pane.load_page(index, 0, window, cx);
-                                            // From the drawer, the grid takes focus once it has rows.
-                                            if let Some(on_open) = &on_open {
-                                                pane.focus_grid_on_load = true;
-                                                on_open(window, cx);
-                                            }
+                                            pane.open_from_catalog(
+                                                index,
+                                                on_open.as_ref(),
+                                                window,
+                                                cx,
+                                            );
                                         })
                                     })
                                     .child(
