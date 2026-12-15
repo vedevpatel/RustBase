@@ -1,0 +1,532 @@
+//! The set of projects the user can switch between, and whether each one is
+//! connected. No GPUI and no I/O on the switching path, so it can be tested
+//! and benchmarked on its own.
+//!
+//! Switching is a memory operation: profiles are loaded once, and the cached
+//! catalog for the target is already in the cache. Everything slow (connect,
+//! revalidate) is started by the caller afterwards and reports back through
+//! `Link` and the cache, keyed by profile so a late result cannot reach any
+//! other project.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::cache::{Cache, CatalogSnapshot, View};
+use super::store::{Account, Profile, Store, StoreError};
+
+const BACKOFF_BASE_SECS: i64 = 2;
+const BACKOFF_MAX_SECS: i64 = 60;
+
+/// Why a connection attempt failed, as far as retrying is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// No route, timeout, reset, or a server that is down. Worth retrying.
+    Network,
+    /// The login was rejected. Retrying with the same password would only
+    /// risk locking the role, so wait for the user.
+    Auth,
+    /// The address, database name or certificate is wrong. Wait for an edit.
+    Config,
+}
+
+/// The connection state of one project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// Not connected this run, and nothing is wrong.
+    Idle,
+    /// `attempts` carries over from the failures before it, so backoff keeps
+    /// growing across retries.
+    Connecting {
+        attempts: u32,
+    },
+    Online,
+    /// Lost or unreachable. Retries on its own at `retry_at` (unix seconds).
+    Offline {
+        attempts: u32,
+        retry_at: i64,
+    },
+    NeedsPassword,
+    Misconfigured,
+}
+
+impl Link {
+    /// Whether an automatic attempt should start now.
+    pub fn due(&self, now: i64) -> bool {
+        match self {
+            Self::Idle => true,
+            Self::Offline { retry_at, .. } => now >= *retry_at,
+            _ => false,
+        }
+    }
+
+    pub fn is_online(&self) -> bool {
+        matches!(self, Self::Online)
+    }
+
+    /// Cached data may be shown, marked as possibly out of date.
+    pub fn shows_cached(&self) -> bool {
+        !self.is_online()
+    }
+
+    pub fn connecting(&mut self) {
+        *self = Self::Connecting {
+            attempts: self.attempts(),
+        };
+    }
+
+    fn attempts(&self) -> u32 {
+        match self {
+            Self::Offline { attempts, .. } | Self::Connecting { attempts } => *attempts,
+            _ => 0,
+        }
+    }
+
+    pub fn connected(&mut self) {
+        *self = Self::Online;
+    }
+
+    pub fn failed(&mut self, failure: Failure, now: i64) {
+        let previous = self.attempts();
+        *self = match failure {
+            Failure::Network => Self::offline(previous + 1, now),
+            Failure::Auth => Self::NeedsPassword,
+            Failure::Config => Self::Misconfigured,
+        };
+    }
+
+    /// A live session ended without the user asking for it.
+    pub fn lost(&mut self, now: i64) {
+        *self = Self::offline(1, now);
+    }
+
+    /// The user asked to reconnect, or the OS reported the network is back.
+    /// Skips any wait. A rejected password is only retried by `reset`.
+    pub fn retry_now(&mut self, now: i64) {
+        if let Self::Offline { attempts, .. } = self {
+            *self = Self::Offline {
+                attempts: *attempts,
+                retry_at: now,
+            };
+        }
+    }
+
+    /// The password, address or certificate changed.
+    pub fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+
+    fn offline(attempts: u32, now: i64) -> Self {
+        let wait = (BACKOFF_BASE_SECS << (attempts - 1).min(5)).min(BACKOFF_MAX_SECS);
+        Self::Offline {
+            attempts,
+            retry_at: now + wait,
+        }
+    }
+}
+
+/// What to draw the instant the user picks a project.
+pub struct Switched {
+    pub profile: Profile,
+    /// The last known tables, from memory. May be absent, and may be stale.
+    pub catalog: View<CatalogSnapshot>,
+    pub link: Link,
+}
+
+pub struct Workspace {
+    store: Arc<Store>,
+    cache: Arc<Cache>,
+    accounts: Vec<Account>,
+    profiles: Vec<Profile>,
+    active: Option<String>,
+    links: HashMap<String, Link>,
+}
+
+impl Workspace {
+    pub fn load(store: Arc<Store>, cache: Arc<Cache>) -> Result<Self, StoreError> {
+        let accounts = store.accounts()?;
+        let profiles = store.profiles()?;
+        Ok(Self {
+            store,
+            cache,
+            accounts,
+            profiles,
+            active: None,
+            links: HashMap::new(),
+        })
+    }
+
+    pub fn accounts(&self) -> &[Account] {
+        &self.accounts
+    }
+
+    pub fn profiles(&self) -> &[Profile] {
+        &self.profiles
+    }
+
+    pub fn active(&self) -> Option<&Profile> {
+        let id = self.active.as_deref()?;
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    pub fn link(&self, profile_id: &str) -> Link {
+        self.links.get(profile_id).copied().unwrap_or(Link::Idle)
+    }
+
+    pub fn link_mut(&mut self, profile_id: &str) -> Option<&mut Link> {
+        self.profiles
+            .iter()
+            .any(|profile| profile.id == profile_id)
+            .then(|| {
+                self.links
+                    .entry(profile_id.to_owned())
+                    .or_insert(Link::Idle)
+            })
+    }
+
+    /// Makes `profile_id` the active project. Memory only. An unknown id
+    /// changes nothing.
+    pub fn switch_to(&mut self, profile_id: &str) -> Option<Switched> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)?
+            .clone();
+        self.active = Some(profile.id.clone());
+        Some(Switched {
+            catalog: self.cache.view::<CatalogSnapshot>(&profile.id),
+            link: self.link(&profile.id),
+            profile,
+        })
+    }
+
+    /// Cycles to the next project in list order, starting from the first.
+    pub fn next_project(&mut self) -> Option<Switched> {
+        let next = match self.active.as_deref() {
+            Some(id) => {
+                let index = self.profiles.iter().position(|profile| profile.id == id);
+                (index.map_or(0, |index| index + 1)) % self.profiles.len().max(1)
+            }
+            None => 0,
+        };
+        let id = self.profiles.get(next)?.id.clone();
+        self.switch_to(&id)
+    }
+
+    /// The projects to reconnect right now. Only the active project connects
+    /// by itself: background projects wait until they are switched to, so
+    /// switching away never leaves connections retrying unseen.
+    pub fn due_reconnects(&self, now: i64) -> Option<&Profile> {
+        let profile = self.active()?;
+        self.link(&profile.id).due(now).then_some(profile)
+    }
+
+    /// Stores the tables seen over a live connection for the next launch and
+    /// for offline use. Applies only to this profile.
+    pub fn record_catalog(&self, profile_id: &str, snapshot: CatalogSnapshot) -> bool {
+        self.cache
+            .begin_refresh::<CatalogSnapshot>(profile_id, true)
+            .is_some_and(|refresh| refresh.finish(Ok(snapshot)))
+    }
+
+    pub fn save_profile(&mut self, profile: &Profile) -> Result<Profile, StoreError> {
+        let saved = self.store.save_profile(profile)?;
+        match self
+            .profiles
+            .iter_mut()
+            .find(|existing| existing.id == saved.id)
+        {
+            Some(existing) => *existing = saved.clone(),
+            None => self.profiles.push(saved.clone()),
+        }
+        self.profiles
+            .sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        // An edit may change the address or user, so start fresh.
+        if let Some(link) = self.links.get_mut(&saved.id) {
+            link.reset();
+        }
+        Ok(saved)
+    }
+
+    pub fn remove_profile(&mut self, profile_id: &str) -> Result<bool, StoreError> {
+        let removed = self.cache.remove_profile(profile_id)?;
+        self.forget_profile(profile_id);
+        Ok(removed)
+    }
+
+    /// Removes an account with its profiles and cached data. The caller
+    /// removes the token from the keychain.
+    pub fn remove_account(&mut self, account_id: &str) -> Result<bool, StoreError> {
+        let removed = self.cache.remove_account(account_id)?;
+        let ids: Vec<_> = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.account_id.as_deref() == Some(account_id))
+            .map(|profile| profile.id.clone())
+            .collect();
+        for id in ids {
+            self.forget_profile(&id);
+        }
+        self.accounts.retain(|account| account.id != account_id);
+        Ok(removed)
+    }
+
+    pub fn add_account(&mut self, label: &str) -> Result<Account, StoreError> {
+        let account = self.store.add_account(label)?;
+        self.accounts.push(account.clone());
+        self.accounts
+            .sort_by(|a, b| (&a.label, &a.id).cmp(&(&b.label, &b.id)));
+        Ok(account)
+    }
+
+    fn forget_profile(&mut self, profile_id: &str) {
+        self.profiles.retain(|profile| profile.id != profile_id);
+        self.links.remove(profile_id);
+        if self.active.as_deref() == Some(profile_id) {
+            self.active = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::Endpoint;
+    use crate::supabase::cache::CachedTable;
+
+    fn workspace() -> Workspace {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let cache = Cache::new(store.clone());
+        Workspace::load(store, cache).unwrap()
+    }
+
+    fn add(workspace: &mut Workspace, account: Option<&Account>, name: &str) -> Profile {
+        let endpoint = Endpoint {
+            host: format!("{name}.example.com"),
+            port: 5432,
+            database: "postgres".into(),
+            user: "reader".into(),
+            ca_file: None,
+        };
+        workspace
+            .save_profile(&Profile::new(
+                account.map(|a| a.id.clone()),
+                None,
+                name,
+                &endpoint,
+            ))
+            .unwrap()
+    }
+
+    fn snapshot(table: &str) -> CatalogSnapshot {
+        CatalogSnapshot {
+            role: "reader".into(),
+            tables: vec![CachedTable {
+                schema: "public".into(),
+                name: table.into(),
+            }],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn switching_shows_only_the_target_projects_cached_tables() {
+        let mut ws = workspace();
+        let a = add(&mut ws, None, "alpha");
+        let b = add(&mut ws, None, "beta");
+        assert!(ws.record_catalog(&a.id, snapshot("alpha_table")));
+        assert!(ws.record_catalog(&b.id, snapshot("beta_table")));
+
+        let to_a = ws.switch_to(&a.id).unwrap();
+        assert_eq!(to_a.catalog.value.unwrap().tables[0].name, "alpha_table");
+        let to_b = ws.switch_to(&b.id).unwrap();
+        assert_eq!(to_b.profile.id, b.id);
+        assert_eq!(to_b.catalog.value.unwrap().tables[0].name, "beta_table");
+        assert_eq!(ws.active().unwrap().id, b.id);
+
+        // A project with nothing cached yet shows nothing, not another's tables.
+        let c = add(&mut ws, None, "gamma");
+        assert!(ws.switch_to(&c.id).unwrap().catalog.value.is_none());
+    }
+
+    #[test]
+    fn an_unknown_project_changes_nothing() {
+        let mut ws = workspace();
+        let a = add(&mut ws, None, "alpha");
+        ws.switch_to(&a.id).unwrap();
+        assert!(ws.switch_to("missing").is_none());
+        assert_eq!(ws.active().unwrap().id, a.id);
+    }
+
+    #[test]
+    fn next_project_cycles_in_list_order_and_wraps() {
+        let mut ws = workspace();
+        assert!(ws.next_project().is_none());
+        let ids: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|n| add(&mut ws, None, n).id)
+            .collect();
+        let order: Vec<_> = (0..4)
+            .map(|_| ws.next_project().unwrap().profile.id)
+            .collect();
+        assert_eq!(
+            order,
+            [&ids[0], &ids[1], &ids[2], &ids[0]].map(Clone::clone)
+        );
+    }
+
+    #[test]
+    fn each_project_keeps_its_own_connection_state() {
+        let mut ws = workspace();
+        let a = add(&mut ws, None, "alpha");
+        let b = add(&mut ws, None, "beta");
+        ws.link_mut(&a.id).unwrap().connected();
+        ws.link_mut(&b.id).unwrap().failed(Failure::Network, 100);
+        assert!(ws.link(&a.id).is_online());
+        assert!(matches!(
+            ws.switch_to(&b.id).unwrap().link,
+            Link::Offline { .. }
+        ));
+        assert!(ws.switch_to(&a.id).unwrap().link.is_online());
+        assert!(ws.link_mut("missing").is_none());
+    }
+
+    #[test]
+    fn network_failures_back_off_and_reconnect_by_themselves() {
+        let mut link = Link::Idle;
+        assert!(link.due(0));
+        link.connecting();
+        assert!(!link.due(0));
+        link.failed(Failure::Network, 100);
+        assert_eq!(
+            link,
+            Link::Offline {
+                attempts: 1,
+                retry_at: 102
+            }
+        );
+        assert!(!link.due(101) && link.due(102));
+        link.failed(Failure::Network, 102);
+        assert_eq!(
+            link,
+            Link::Offline {
+                attempts: 2,
+                retry_at: 106
+            }
+        );
+        for _ in 0..20 {
+            link.failed(Failure::Network, 1_000);
+        }
+        assert_eq!(
+            link,
+            Link::Offline {
+                attempts: 22,
+                retry_at: 1_060
+            }
+        );
+        link.connected();
+        assert!(link.is_online() && !link.due(10_000));
+    }
+
+    #[test]
+    fn a_lost_session_retries_soon_and_the_user_can_skip_the_wait() {
+        let mut link = Link::Online;
+        link.lost(500);
+        assert_eq!(
+            link,
+            Link::Offline {
+                attempts: 1,
+                retry_at: 502
+            }
+        );
+        link.connecting();
+        link.failed(Failure::Network, 502);
+        link.retry_now(503);
+        assert!(link.due(503));
+        assert!(matches!(link, Link::Offline { attempts: 2, .. }));
+    }
+
+    #[test]
+    fn a_rejected_login_or_bad_address_never_retries_by_itself() {
+        for (failure, expected) in [
+            (Failure::Auth, Link::NeedsPassword),
+            (Failure::Config, Link::Misconfigured),
+        ] {
+            let mut link = Link::Idle;
+            link.connecting();
+            link.failed(failure, 0);
+            assert_eq!(link, expected);
+            assert!(!link.due(1_000_000));
+            link.retry_now(1_000_000); // "network is back" does not retry a bad password
+            assert_eq!(link, expected);
+            assert!(link.shows_cached());
+            link.reset();
+            assert!(link.due(0));
+        }
+    }
+
+    #[test]
+    fn only_the_active_project_reconnects_automatically() {
+        let mut ws = workspace();
+        let a = add(&mut ws, None, "alpha");
+        let b = add(&mut ws, None, "beta");
+        assert!(ws.due_reconnects(0).is_none());
+        ws.switch_to(&a.id).unwrap();
+        ws.link_mut(&a.id).unwrap().lost(0);
+        ws.link_mut(&b.id).unwrap().lost(0);
+        assert!(ws.due_reconnects(1).is_none());
+        assert_eq!(ws.due_reconnects(2).unwrap().id, a.id);
+        ws.switch_to(&b.id).unwrap();
+        assert_eq!(ws.due_reconnects(2).unwrap().id, b.id);
+    }
+
+    #[test]
+    fn editing_a_profile_resets_its_connection_state() {
+        let mut ws = workspace();
+        let a = add(&mut ws, None, "alpha");
+        ws.link_mut(&a.id).unwrap().failed(Failure::Auth, 0);
+        let mut edited = a.clone();
+        edited.name = "alpha renamed".into();
+        ws.save_profile(&edited).unwrap();
+        assert_eq!(ws.link(&a.id), Link::Idle);
+        assert_eq!(ws.profiles().len(), 1);
+        assert_eq!(ws.profiles()[0].name, "alpha renamed");
+    }
+
+    #[test]
+    fn removing_a_project_or_account_clears_state_and_cache() {
+        let mut ws = workspace();
+        let acct = ws.add_account("Work").unwrap();
+        let a = add(&mut ws, Some(&acct), "alpha");
+        let b = add(&mut ws, None, "beta");
+        ws.record_catalog(&a.id, snapshot("a"));
+        ws.record_catalog(&b.id, snapshot("b"));
+        ws.switch_to(&a.id).unwrap();
+
+        assert!(ws.remove_account(&acct.id).unwrap());
+        assert!(ws.active().is_none());
+        assert!(ws.accounts().is_empty());
+        assert_eq!(ws.profiles().len(), 1);
+        assert!(ws.switch_to(&a.id).is_none());
+        assert!(ws.switch_to(&b.id).unwrap().catalog.value.is_some());
+
+        assert!(ws.remove_profile(&b.id).unwrap());
+        assert!(ws.profiles().is_empty() && ws.active().is_none());
+        assert!(!ws.remove_profile(&b.id).unwrap());
+    }
+
+    #[test]
+    fn a_reloaded_workspace_switches_with_the_cache_from_last_run() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let cache = Cache::new(store.clone());
+        let mut ws = Workspace::load(store.clone(), cache).unwrap();
+        let a = add(&mut ws, None, "alpha");
+        ws.record_catalog(&a.id, snapshot("users"));
+
+        let fresh_cache = Cache::new(store.clone());
+        fresh_cache.warm::<CatalogSnapshot>().unwrap();
+        let mut next_run = Workspace::load(store, fresh_cache).unwrap();
+        let switched = next_run.switch_to(&a.id).unwrap();
+        assert_eq!(switched.catalog.value.unwrap().tables[0].name, "users");
+        assert_eq!(switched.link, Link::Idle);
+    }
+}
