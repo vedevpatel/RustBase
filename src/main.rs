@@ -2,6 +2,9 @@ mod app;
 mod grid;
 mod metrics;
 mod postgres;
+// Wired into the app in the profile and project-switching changes that follow.
+#[allow(dead_code)]
+mod supabase;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
