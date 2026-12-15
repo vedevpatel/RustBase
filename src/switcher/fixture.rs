@@ -25,6 +25,8 @@ const NAMED: [(&str, &str); 3] = [
     ("Blog", "hobby"),
 ];
 pub const PROJECTS: usize = 40;
+/// More tables than the list once stopped at, in one project.
+const MANY_TABLES: usize = 1200;
 
 fn project_ref(index: usize) -> String {
     // References are 20 lowercase letters.
@@ -161,6 +163,10 @@ pub(super) struct State {
     pub selected: Option<String>,
     pub query: String,
     pub visible: usize,
+    /// Row position of the selection, and the rows the list built for the
+    /// last frame.
+    pub position: usize,
+    pub built: std::ops::Range<usize>,
     pub active: Option<String>,
 }
 
@@ -195,6 +201,8 @@ impl Fixture {
                         selected: panel.selected_name().map(str::to_owned),
                         query: panel.input().read(cx).value().to_string(),
                         visible: panel.visible(),
+                        position: panel.selected_position(),
+                        built: panel.built(),
                         active,
                     }
                 }
@@ -207,7 +215,13 @@ impl Fixture {
     }
 
     pub(super) async fn frame(&self, cx: &mut AsyncApp) {
-        let _ = cx.update_window(self.window, |_, window, _| window.refresh());
+        // A covered window gets no frames, and the checks of what is built
+        // need frames, so keep it in front.
+        cx.update(|cx| cx.activate(true));
+        let _ = cx.update_window(self.window, |_, window, _| {
+            window.activate_window();
+            window.refresh();
+        });
         cx.background_executor()
             .timer(Duration::from_millis(60))
             .await;
@@ -230,6 +244,130 @@ impl Fixture {
         let _ = cx.update_window(self.window, |_, window, cx| {
             window.dispatch_keystroke(keystroke, cx);
         });
+    }
+
+    /// Gives Analytics, which no check above opens, a catalog longer than the
+    /// cached list once allowed.
+    fn seed_many_tables(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let seeded = self.read(cx, |view, cx| {
+            let workspace = view.workspace().read(cx);
+            let profile = workspace
+                .profiles()
+                .iter()
+                .find(|profile| profile.name == "Analytics")?;
+            let tables = (0..MANY_TABLES)
+                .map(|n| CachedTable {
+                    schema: "public".into(),
+                    name: format!("table_{n:04}"),
+                })
+                .collect();
+            Some(workspace.record_catalog(
+                &profile.id,
+                CatalogSnapshot {
+                    role: "postgres".into(),
+                    tables,
+                    truncated: false,
+                },
+            ))
+        })?;
+        seeded
+            .filter(|saved| *saved)
+            .map(|_| ())
+            .ok_or_else(|| "Could not seed a long catalog for Analytics".into())
+    }
+
+    /// The cached table list of a project with 1,200 tables builds a few rows,
+    /// and its last table can be scrolled to and drawn.
+    async fn check_many_tables(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let started = Instant::now();
+        let check = |ok: bool, what: &str| -> Result<(), String> {
+            ok.then_some(())
+                .ok_or_else(|| format!("{what} (after {:?})", started.elapsed()))
+        };
+        self.key(shortcut("k"), cx).await?;
+        self.type_text("ana", cx).await?;
+        let state = self.key("enter", cx).await?;
+        check(
+            state.active.as_deref() == Some("Analytics"),
+            &format!("expected Analytics, found {:?}", state.active),
+        )?;
+        self.frame(cx).await;
+        self.frame(cx).await;
+        let id = self
+            .read(cx, |view, cx| {
+                view.workspace()
+                    .read(cx)
+                    .active()
+                    .map(|profile| profile.id.clone())
+            })?
+            .ok_or("No project was active")?;
+        let pane = |cx: &mut AsyncApp| {
+            self.read(cx, |view, cx| {
+                view.project_pane_for(&id).map(|pane| {
+                    let pane = pane.read(cx);
+                    (pane.cached_list(), pane.cached_label(MANY_TABLES - 1))
+                })
+            })?
+            .ok_or_else(|| "Analytics has no pane".to_string())
+        };
+
+        let ((count, built, _), expected) = pane(cx)?;
+        check(
+            count == MANY_TABLES,
+            &format!("the cached list holds {count} tables, not {MANY_TABLES}"),
+        )?;
+        check(
+            built.start == 0 && !built.is_empty() && built.len() <= 60,
+            &format!("{MANY_TABLES} tables built rows {built:?}, not just those in view"),
+        )?;
+
+        // Scroll to the last table. It must be built, and be the right one.
+        let pane_entity = self
+            .read(cx, |view, _| view.project_pane_for(&id))?
+            .ok_or("Analytics has no pane")?;
+        let _ = cx.update_window(self.window, |_, _, cx| {
+            pane_entity.update(cx, |pane, cx| pane.scroll_cached_to(MANY_TABLES - 1, cx));
+        });
+        self.frame(cx).await;
+        self.frame(cx).await;
+        let ((_, built, last), _) = pane(cx)?;
+        check(
+            built.contains(&(MANY_TABLES - 1)) && built.len() <= 60,
+            &format!(
+                "after scrolling to table {} the list built {built:?}",
+                MANY_TABLES - 1
+            ),
+        )?;
+        check(
+            Some(&last) == expected.as_ref(),
+            &format!("the last row built was {last:?}, not {expected:?}"),
+        )?;
+
+        // And back to the first.
+        let _ = cx.update_window(self.window, |_, _, cx| {
+            pane_entity.update(cx, |pane, cx| pane.scroll_cached_to(0, cx));
+        });
+        self.frame(cx).await;
+        self.frame(cx).await;
+        let ((_, built, _), _) = pane(cx)?;
+        check(
+            built.contains(&0),
+            &format!("after scrolling back the list built {built:?}"),
+        )?;
+        Ok(())
+    }
+
+    /// The list scrolls on the frame after a key, so give the selected row a
+    /// few frames to be built. A row that never appears still fails the check.
+    async fn settled(&self, mut state: State, cx: &mut AsyncApp) -> Result<State, String> {
+        for _ in 0..5 {
+            if state.built.contains(&state.position) {
+                break;
+            }
+            self.frame(cx).await;
+            state = self.state(cx)?;
+        }
+        Ok(state)
     }
 
     async fn key(&self, key: &'static str, cx: &mut AsyncApp) -> Result<State, String> {
@@ -260,6 +398,7 @@ impl Fixture {
             .timer(Duration::from_millis(300))
             .await;
         let _ = cx.update_window(self.window, |_, window, _| window.activate_window());
+        self.seed_many_tables(cx)?;
         let started = Instant::now();
         let check = |ok: bool, what: &str| -> Result<(), String> {
             ok.then_some(())
@@ -276,6 +415,47 @@ impl Fixture {
         check(
             state.active.is_none(),
             "a project was active before any pick",
+        )?;
+
+        // The list is virtual: a few rows are built, not all of them, and the
+        // selection is always one of them as it moves through the whole list.
+        check(
+            !state.built.is_empty() && state.built.len() <= 16,
+            &format!(
+                "built rows {:?} of {}, not just those in view",
+                state.built, state.visible
+            ),
+        )?;
+        for step in 0..PROJECTS + 1 {
+            let state = self.key("down", cx).await?;
+            let state = self.settled(state, cx).await?;
+            check(
+                state.built.contains(&state.position),
+                &format!(
+                    "after {} Down presses row {} was selected but only {:?} was built",
+                    step + 1,
+                    state.position,
+                    state.built
+                ),
+            )?;
+        }
+        let state = self.key("up", cx).await?;
+        let state = self.settled(state, cx).await?;
+        check(
+            state.position == PROJECTS && state.built.contains(&PROJECTS),
+            &format!(
+                "Up from the first row selected row {} with {:?} built, not the last",
+                state.position, state.built
+            ),
+        )?;
+        let state = self.key("down", cx).await?;
+        let state = self.settled(state, cx).await?;
+        check(
+            state.position == 0 && state.built.contains(&0),
+            &format!(
+                "Down from the last row selected row {} with {:?} built, not the first",
+                state.position, state.built
+            ),
         )?;
 
         // Typing narrows the list and selects the best match.
@@ -379,6 +559,40 @@ impl Fixture {
             state.active.as_deref() == Some("Self-hosted staging"),
             "A self-hosted project could not be picked",
         )?;
+
+        // A row far down the list opens the project it names, not the one at
+        // that position in some other order.
+        self.key(shortcut("k"), cx).await?;
+        let mut far = self.state(cx)?;
+        for _ in 0..=PROJECTS {
+            if far.position >= 25 {
+                break;
+            }
+            far = self.key("down", cx).await?;
+            far = self.settled(far, cx).await?;
+            check(
+                far.built.contains(&far.position),
+                &format!(
+                    "row {} was selected but only {:?} was built",
+                    far.position, far.built
+                ),
+            )?;
+        }
+        let name = far
+            .selected
+            .clone()
+            .ok_or("no row was selected after moving down")?;
+        check(
+            far.position >= 25 && name != "Self-hosted staging",
+            &format!("row {} {name} is not far from the top", far.position),
+        )?;
+        let state = self.key("enter", cx).await?;
+        check(
+            !state.open && state.active.as_deref() == Some(name.as_str()),
+            &format!("Enter on {name} left {:?} active", state.active),
+        )?;
+
+        self.check_many_tables(cx).await?;
         Ok(())
     }
 }
