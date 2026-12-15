@@ -353,6 +353,14 @@ impl RustBase {
                     this.apply(cx, |shell| shell.open(Section::Postgres))
                 }
                 SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
+                SupabaseEvent::AccountRemoved(profiles) => {
+                    for id in profiles {
+                        if let Some(closed) = this.projects.remove(id) {
+                            this.close_project(id, &closed, cx);
+                        }
+                    }
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -414,9 +422,12 @@ impl RustBase {
                     )
                 });
                 let id = switched.profile.id.clone();
-                cx.subscribe(&pane, move |this, _, event: &PaneEvent, cx| {
-                    // A closed project says nothing more about itself.
-                    if this.project_pane(&id).is_none() {
+                cx.subscribe(&pane, move |this, sender, event: &PaneEvent, cx| {
+                    // Only the pane now registered for this project may speak
+                    // for it: a closed pane says nothing more, and neither does
+                    // an older one for a project that was opened again.
+                    let current = this.project_pane(&id).map(|pane| pane.entity_id());
+                    if current != Some(sender.entity_id()) {
                         return;
                     }
                     match event {
@@ -455,6 +466,23 @@ impl RustBase {
         };
         pane.update(cx, |pane, cx| pane.set_active(true, window, cx));
         self.apply(cx, |shell| shell.open(Section::Tables));
+    }
+
+    /// Opens a saved project exactly as choosing it in the switcher does.
+    #[cfg(feature = "trace")]
+    pub fn fixture_open_project(
+        &mut self,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PostgresPane>> {
+        self.switch_project(profile_id, window, cx);
+        self.project_pane(profile_id)
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
+        self.project_pane(profile_id)
     }
 
     fn project_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
