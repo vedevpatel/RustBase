@@ -768,7 +768,11 @@ mod tests {
                 Session::connect(&endpoint, &password)
                     .await
                     .err()
-                    .map(|error| error.kind)
+                    .map(|error| {
+                        // Shown only when the test fails, so a wrong class says why.
+                        eprintln!("connect failed as {:?}: {}", error.kind, error.message);
+                        error.kind
+                    })
             };
 
             // Rejected password, unknown role: the server's SQLSTATE says Auth.
