@@ -476,6 +476,12 @@ impl RustBase {
         self.project_pane(profile_id)
     }
 
+    /// Whether the table sidebar is showing, docked or as the open drawer.
+    #[cfg(feature = "trace")]
+    pub fn fixture_catalog_open(&self) -> bool {
+        self.shell.sidebar.open(self.shell.mode)
+    }
+
     #[cfg(feature = "trace")]
     pub fn fixture_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
         self.project_pane(profile_id)

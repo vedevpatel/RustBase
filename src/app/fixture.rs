@@ -115,8 +115,16 @@ impl Fixture {
         let started = Instant::now();
         let at = |what: &str| format!("{what} (after {:?})", started.elapsed());
         self.frames(2, cx).await;
-        // Whatever size the window opened at, start from the wide layout.
+        // Whatever size the window opened at (a small display clamps it, as on
+        // CI), start from the wide layout.
         self.resize(1280., 800., cx).await?;
+        let width = self.read(cx, |_, window, _| window.viewport_size().width.as_f32())?;
+        check(
+            width >= crate::theme::size::DRAWER_BREAKPOINT,
+            &at(&format!(
+                "the window could not be made wide enough to dock the sidebar: {width} px"
+            )),
+        )?;
 
         // --- Fresh installation: no saved projects -------------------------
         let (screen, rows, grid, panes) = self.read(cx, |view, _, cx| {

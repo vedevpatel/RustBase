@@ -293,6 +293,14 @@ impl Fixture {
         )?;
         self.frame(cx).await;
         self.frame(cx).await;
+        // The table list lives in the sidebar. A narrow window (as on a small
+        // CI display) keeps that as a closed drawer, so open it to see the list.
+        let opened_drawer = !self.read(cx, |view, _| view.fixture_catalog_open())?;
+        if opened_drawer {
+            self.key(shortcut("b"), cx).await?;
+            self.frame(cx).await;
+            self.frame(cx).await;
+        }
         let id = self
             .read(cx, |view, cx| {
                 view.workspace()
@@ -354,6 +362,9 @@ impl Fixture {
             built.contains(&0),
             &format!("after scrolling back the list built {built:?}"),
         )?;
+        if opened_drawer {
+            self.key(shortcut("b"), cx).await?;
+        }
         Ok(())
     }
 
@@ -602,6 +613,8 @@ fn shortcut(key: &str) -> &'static str {
     match (cfg!(target_os = "macos"), key) {
         (true, "k") => "cmd-k",
         (false, "k") => "ctrl-k",
-        _ => unreachable!("only the switcher shortcut is used"),
+        (true, "b") => "cmd-b",
+        (false, "b") => "ctrl-b",
+        _ => unreachable!("only the switcher and sidebar shortcuts are used"),
     }
 }
