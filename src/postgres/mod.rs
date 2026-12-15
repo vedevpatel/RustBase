@@ -8,3 +8,4 @@ mod workloads;
 pub use browser::run_fixture;
 pub use browser::{OnOpen, PaneEvent, PostgresPane, bind_catalog_keys};
 pub(crate) use connection::{ConnectKind, Endpoint, runtime};
+pub(crate) use problem::Field;

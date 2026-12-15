@@ -163,6 +163,25 @@ impl Fixture {
         .await
     }
 
+    /// Removes the open account the way a person does: ask, then confirm.
+    /// Nothing is deleted until the confirmation, which this checks.
+    fn remove_selected(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let before = self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone().expect("an account is open");
+            pane.request_remove(id, window, cx);
+            (
+                pane.workspace.read(cx).accounts().len(),
+                memory_keys(pane).len(),
+                pane.removing.is_some(),
+                pane.dialog_open(),
+            )
+        })?;
+        if before.2 || !before.3 {
+            return Err(format!("Asking to remove started a removal: {before:?}"));
+        }
+        self.update(cx, |pane, window, cx| pane.remove_account(window, cx))
+    }
+
     fn error(&self, cx: &mut AsyncApp) -> Result<Option<String>, String> {
         self.update(cx, |pane, _, _| pane.signin_error.clone())
     }
@@ -189,7 +208,7 @@ impl Fixture {
         let good = format!("sbp_{}", "c3".repeat(20));
 
         // A new install starts at sign-in.
-        if !self.update(cx, |pane, _, _| matches!(pane.mode, Mode::SignIn { .. }))? {
+        if !self.update(cx, |pane, _, _| matches!(pane.mode, Mode::SignIn))? {
             return Err("A fresh install did not start at sign-in.".into());
         }
 
@@ -353,6 +372,11 @@ impl Fixture {
         .await?;
         self.api.set("/v1/organizations", organizations());
         let renewed = format!("sbp_{}", "d4".repeat(20));
+        // The replacement goes through the dialog, for the open account.
+        self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone();
+            pane.sign_in(id, window, cx);
+        })?;
         self.submit(cx, &renewed).await?;
         self.wait_for(cx, "the renewed token", |pane, cx| {
             let id = pane.account.clone()?;
@@ -382,14 +406,12 @@ impl Fixture {
         // A keychain that refuses to delete the token keeps the account, says
         // why, and removing again retries.
         set_fail_delete(self, cx, true)?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         let notice = self
             .wait_for(cx, "the keychain failure notice", |pane, _| {
                 pane.removing
                     .is_none()
-                    .then(|| pane.notice.clone())
+                    .then(|| pane.remove_error.clone())
                     .flatten()
             })
             .await?;
@@ -407,16 +429,14 @@ impl Fixture {
             ));
         }
         set_fail_delete(self, cx, false)?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         self.wait_for(cx, "the account to be removed", |pane, cx| {
             let workspace = pane.workspace.read(cx);
             (workspace.accounts().is_empty()
                 && workspace.profiles().is_empty()
                 && memory_keys(pane).is_empty()
                 && pane.notice.is_none()
-                && matches!(pane.mode, Mode::SignIn { .. }))
+                && matches!(pane.mode, Mode::SignIn))
             .then_some(())
         })
         .await?;
@@ -439,14 +459,12 @@ impl Fixture {
             pane.refreshing.is_some().then_some(())
         })
         .await?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         self.wait_for(cx, "the removal during a refresh", |pane, cx| {
             let workspace = pane.workspace.read(cx);
             (workspace.accounts().is_empty()
                 && memory_keys(pane).is_empty()
-                && matches!(pane.mode, Mode::SignIn { .. }))
+                && matches!(pane.mode, Mode::SignIn))
             .then_some(())
         })
         .await?;
@@ -515,7 +533,7 @@ impl Fixture {
         // Two accounts.
         let mut accounts = Vec::new();
         for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.start_sign_in(None, cx))?;
+            self.update(cx, |pane, window, cx| pane.sign_in(None, window, cx))?;
             self.submit(cx, good).await?;
             let id = self
                 .wait_for(cx, "a signed-in account", |pane, _| {
@@ -572,9 +590,7 @@ impl Fixture {
         self.update(cx, |pane, _, cx| {
             pane.select_account(first.clone(), cx);
         })?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         self.wait_for(cx, "the first account to be removed", |pane, cx| {
             let workspace = pane.workspace.read(cx);
             (workspace

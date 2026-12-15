@@ -100,6 +100,14 @@ impl Fixture {
         }
     }
 
+    /// Whether a dialog is up over the window.
+    fn dialog_open(&self, cx: &mut AsyncApp) -> Result<bool, String> {
+        cx.update_window(self.window, |_, window, cx| {
+            crate::dialog::is_open(window, cx)
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
     fn key(&self, keystroke: &'static str, cx: &mut AsyncApp) -> Result<(), String> {
         let keystroke = Keystroke::parse(keystroke).map_err(|e| e.to_string())?;
         cx.update_window(self.window, |_, window, cx| {
@@ -195,16 +203,18 @@ impl Fixture {
         })
         .map_err(|_| "closed")?;
         self.frames(2, cx).await;
-        let form = self.read(cx, |view, _, cx| {
-            view.shell.screen == Screen::Postgres
-                && view
-                    .postgres
-                    .as_ref()
-                    .is_some_and(|pane| pane.read(cx).is_form())
-        })?;
+        // The form is a dialog over the screen the user was on.
         check(
-            form,
-            &at("Connect PostgreSQL on the launch screen must open the form"),
+            self.dialog_open(cx)?
+                && self.read(cx, |view, _, _| view.shell.screen == Screen::Launch)?,
+            &at("Connect PostgreSQL on the launch screen must open the dialog over it"),
+        )?;
+        self.key("escape", cx)?;
+        self.frames(2, cx).await;
+        check(
+            !self.dialog_open(cx)?
+                && self.read(cx, |view, _, _| view.shell.screen == Screen::Launch)?,
+            &at("Escape must close the PostgreSQL dialog and stay on the launch screen"),
         )?;
         self.update(cx, |view, _, cx| view.show_launch(cx))?;
         self.frame(cx).await;
@@ -219,14 +229,37 @@ impl Fixture {
             })?,
             &at("Connect Supabase on the launch screen must open the accounts section"),
         )?;
+        // With no account yet, the token dialog is open over it.
+        let no_accounts = self.read(cx, |view, _, cx| {
+            view.workspace.read(cx).accounts().is_empty()
+        })?;
+        check(
+            self.dialog_open(cx)? == no_accounts,
+            &at("Connect Supabase must ask for a token exactly when there is no account"),
+        )?;
+        if no_accounts {
+            self.key("escape", cx)?;
+            self.frames(2, cx).await;
+            check(
+                !self.dialog_open(cx)?,
+                &at("Escape must close the token dialog"),
+            )?;
+        }
         // The header's Connect menu dispatches these same actions.
         self.update(cx, |view, _, cx| view.show_launch(cx))?;
         self.frame(cx).await;
         self.action(Box::new(ConnectPostgres), cx)?;
         self.frames(2, cx).await;
         check(
-            self.read(cx, |view, _, _| view.shell.screen == Screen::Postgres)?,
-            &at("the Connect menu's PostgreSQL item must open the form"),
+            self.dialog_open(cx)?
+                && self.read(cx, |view, _, _| view.shell.screen == Screen::Launch)?,
+            &at("the Connect menu's PostgreSQL item must open the dialog"),
+        )?;
+        self.key("escape", cx)?;
+        self.frames(2, cx).await;
+        check(
+            !self.dialog_open(cx)?,
+            &at("Escape must close the dialog opened from the Connect menu"),
         )?;
         self.action(Box::new(ConnectSupabase), cx)?;
         self.frames(2, cx).await;

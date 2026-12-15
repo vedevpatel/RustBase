@@ -68,18 +68,19 @@ pub fn close(window: &mut Window, cx: &mut App) {
 /// short, and a footer that stays put. `label` also names the dialog for
 /// assistive technology.
 pub fn frame(
-    label: &'static str,
+    label: impl Into<SharedString>,
     body: impl IntoElement,
     footer: impl IntoElement,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let label: SharedString = label.into();
     let room = (window.viewport_size().height.as_f32() - VERTICAL_ROOM).max(160.);
     v_flex()
         .id("dialog-frame")
         .role(Role::Group)
-        .aria_label(label)
+        .aria_label(label.clone())
         .w_full()
         .max_h(px(room))
         .child(
@@ -118,9 +119,25 @@ pub fn frame(
         )
 }
 
+/// A control that gets a red outline when something is wrong with it. The
+/// border is always there, transparent when all is well, so a field does not
+/// move when an error appears.
+pub fn outlined(control: impl IntoElement, flagged: bool, cx: &App) -> Div {
+    div()
+        .rounded(px(size::RADIUS))
+        .border_1()
+        .border_color(if flagged {
+            cx.theme().danger
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .child(control)
+}
+
 /// A labelled field: its label, the control, and its error beneath it.
 pub fn field(label: &'static str, control: impl IntoElement, error: Option<&str>, cx: &App) -> Div {
     let theme = cx.theme();
+    let label: SharedString = label.into();
     v_flex()
         .gap(px(space::XS))
         .child(

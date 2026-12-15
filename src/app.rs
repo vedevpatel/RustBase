@@ -277,7 +277,7 @@ impl RustBase {
                 window,
                 |this, _, event: &LaunchEvent, window, cx| match event {
                     LaunchEvent::Open(id) => this.switch_project(id, window, cx),
-                    LaunchEvent::ConnectSupabase => this.show_supabase(cx),
+                    LaunchEvent::ConnectSupabase => this.connect_supabase(window, cx),
                     LaunchEvent::ConnectPostgres => this.connect_postgres(window, cx),
                 },
             )
@@ -344,6 +344,26 @@ impl RustBase {
         self.show(Screen::Supabase, cx);
     }
 
+    /// "Connect Supabase": the project list for a known account, or the
+    /// token dialog for a first one.
+    fn connect_supabase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_supabase(cx);
+        self.ensure_supabase(window, cx);
+        if self.workspace.read(cx).accounts().is_empty()
+            && let Some(pane) = self.supabase.clone()
+        {
+            pane.update(cx, |pane, cx| pane.sign_in(None, window, cx));
+        }
+    }
+
+    /// The account list, over whatever is on screen.
+    fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_supabase(window, cx);
+        if let Some(pane) = self.supabase.clone() {
+            pane.update(cx, |pane, cx| pane.open_accounts(window, cx));
+        }
+    }
+
     /// Opens the PostgreSQL connection dialog over whatever is on screen. A
     /// manual connection that is already live is shown instead.
     fn connect_postgres(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -355,6 +375,7 @@ impl RustBase {
         }
     }
 
+    #[cfg(feature = "trace")]
     fn show_postgres(
         &mut self,
         window: &mut Window,
@@ -432,9 +453,8 @@ impl RustBase {
             &pane,
             window,
             |this, _, event: &SupabaseEvent, window, cx| match event {
-                SupabaseEvent::OpenPostgres => {
-                    this.show_postgres(window, cx);
-                }
+                SupabaseEvent::OpenPostgres => this.connect_postgres(window, cx),
+                SupabaseEvent::ShowProjects => this.show_supabase(cx),
                 SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
                 SupabaseEvent::AccountRemoved(profiles) => this.remove_projects(profiles, cx),
             },
@@ -973,7 +993,7 @@ impl RustBase {
             .ghost()
             .px(px(space::S))
             .accessibility_label("Accounts")
-            .on_click(cx.listener(|this, _, _, cx| this.show_supabase(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_accounts(window, cx)))
             .child(
                 h_flex()
                     .gap(px(space::S))
@@ -1377,7 +1397,7 @@ impl Render for RustBase {
             }))
             .on_action(cx.listener(|this, _: &ConnectSupabase, window, cx| {
                 if !crate::dialog::is_open(window, cx) {
-                    this.show_supabase(cx);
+                    this.connect_supabase(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ConnectPostgres, window, cx| {
