@@ -514,6 +514,142 @@ mod tests {
         assert!(!ws.remove_profile(&b.id).unwrap());
     }
 
+    /// The claim behind "instant": the switching path never waits on SQLite.
+    /// Another thread holds the database lock for the whole switch, so any
+    /// read or write on that path would hang the switch and fail this test.
+    #[test]
+    fn switching_never_touches_the_database() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let cache = Cache::new(store.clone());
+        let mut ws = Workspace::load(store.clone(), cache).unwrap();
+        let ids: Vec<_> = (0..5)
+            .map(|i| add(&mut ws, None, &format!("p{i}")).id)
+            .collect();
+        for id in &ids[..4] {
+            ws.record_catalog(id, snapshot("users"));
+        }
+        // The fifth was never connected, so it has nothing cached. A fresh
+        // cache loaded from disk, as at startup, serves it as a final miss.
+        let mut ws = {
+            let next_run = Cache::new(store.clone());
+            next_run.warm::<CatalogSnapshot>().unwrap();
+            Workspace::load(store.clone(), next_run).unwrap()
+        };
+
+        let locked = store.conn();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (index, id) in ids.iter().enumerate().cycle().take(50) {
+                let switched = ws.switch_to(id).unwrap();
+                assert_eq!(switched.catalog.value.is_some(), index < 4);
+            }
+            ws.next_project().unwrap();
+            ws.link_mut(&ids[0]).unwrap().lost(0);
+            assert!(ws.due_reconnects(100).is_some() || ws.active().is_some());
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("switching waited on the database");
+        drop(locked);
+    }
+
+    /// `cargo test --release --locked supabase::workspace::tests::benchmark -- --ignored --nocapture`
+    ///
+    /// 200 projects with a 1,000-table catalog each, which is more than most
+    /// people will ever add. Prints the cost of loading the cache at startup
+    /// and the distribution of switch times once it is loaded.
+    #[test]
+    #[ignore = "benchmark; prints a table"]
+    fn benchmark_switching_between_large_cached_projects() {
+        use std::time::Instant;
+
+        const PROJECTS: usize = 200;
+        const TABLES: usize = 1_000;
+        const SWITCHES: usize = 20_000;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bench.sqlite3");
+        let store = Arc::new(Store::open(&path).unwrap());
+        let cache = Cache::new(store.clone());
+        let mut ws = Workspace::load(store, cache).unwrap();
+        let ids: Vec<_> = (0..PROJECTS)
+            .map(|i| add(&mut ws, None, &format!("project-{i:03}")).id)
+            .collect();
+        let tables = |project: usize| CatalogSnapshot {
+            role: "reader".into(),
+            tables: (0..TABLES)
+                .map(|t| CachedTable {
+                    schema: format!("schema_{}", t % 12),
+                    name: format!("table_{project}_{t}"),
+                })
+                .collect(),
+            truncated: false,
+        };
+        let started = Instant::now();
+        for (index, id) in ids.iter().enumerate() {
+            assert!(ws.record_catalog(id, tables(index)));
+        }
+        let write = started.elapsed();
+        drop(ws);
+
+        // A new process: open the file, load the cache, then switch.
+        let started = Instant::now();
+        let store = Arc::new(Store::open(&path).unwrap());
+        let open = started.elapsed();
+        let cache = Cache::new(store.clone());
+        let started = Instant::now();
+        let loaded = cache.warm::<CatalogSnapshot>().unwrap();
+        let warm = started.elapsed();
+        assert_eq!(loaded, PROJECTS);
+        let mut ws = Workspace::load(store, cache).unwrap();
+
+        let mut samples = Vec::with_capacity(SWITCHES);
+        for step in 0..SWITCHES {
+            // A stride coprime with the count visits every project evenly.
+            let id = &ids[(step * 37) % PROJECTS];
+            let started = Instant::now();
+            let switched = ws.switch_to(id).unwrap();
+            let tables = switched
+                .catalog
+                .value
+                .as_ref()
+                .map_or(0, |value| value.tables.len());
+            samples.push(started.elapsed());
+            assert_eq!(tables, TABLES);
+        }
+        samples.sort();
+        let at = |q: f64| samples[((samples.len() - 1) as f64 * q) as usize];
+        let micros = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+
+        println!("\n| {PROJECTS} projects, {TABLES} tables each | Value |");
+        println!("| --- | ---: |");
+        println!(
+            "| Write {PROJECTS} catalogs (ms) | {:.1} |",
+            write.as_secs_f64() * 1e3
+        );
+        println!(
+            "| Open the database (ms) | {:.2} |",
+            open.as_secs_f64() * 1e3
+        );
+        println!(
+            "| Load all catalogs into memory (ms) | {:.1} |",
+            warm.as_secs_f64() * 1e3
+        );
+        println!("| Switch p50 (µs) | {:.1} |", micros(at(0.50)));
+        println!("| Switch p95 (µs) | {:.1} |", micros(at(0.95)));
+        println!("| Switch p99 (µs) | {:.1} |", micros(at(0.99)));
+        println!("| Switch max (µs) | {:.1} |", micros(at(1.0)));
+
+        // A frame is 16.7 ms. A switch must be a small fraction of one even
+        // in an unoptimized build.
+        assert!(
+            at(0.99) < std::time::Duration::from_millis(2),
+            "{:?}",
+            at(0.99)
+        );
+    }
+
     #[test]
     fn a_reloaded_workspace_switches_with_the_cache_from_last_run() {
         let store = Arc::new(Store::open_in_memory().unwrap());
