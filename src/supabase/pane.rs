@@ -149,6 +149,8 @@ pub struct SupabasePane {
     signing_in: Option<Task<()>>,
     loading_token: Option<Task<()>>,
     refreshing: Option<Task<()>>,
+    /// Set while an account is being removed; other account actions wait.
+    removing: Option<Task<()>>,
     add: Option<AddProject>,
     /// Something to tell the user about the last save.
     notice: Option<String>,
@@ -204,6 +206,7 @@ impl SupabasePane {
             signing_in: None,
             loading_token: None,
             refreshing: None,
+            removing: None,
             add: None,
             notice: None,
             confirm_remove: false,
@@ -253,6 +256,9 @@ impl SupabasePane {
     // ----- accounts and tokens -------------------------------------------
 
     fn select_account(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.removing.is_some() {
+            return;
+        }
         self.account = Some(id.clone());
         self.mode = Mode::Browse;
         self.signin_error = None;
@@ -268,7 +274,14 @@ impl SupabasePane {
                 let loaded = TokenVault::new(secrets).load(&id).await;
                 let _ = this.update(cx, |pane, cx| {
                     pane.loading_token = None;
-                    if let Ok(Some(token)) = loaded {
+                    // The account may have been removed while the keychain read ran.
+                    let exists = pane
+                        .workspace
+                        .read(cx)
+                        .accounts()
+                        .iter()
+                        .any(|account| account.id == id);
+                    if let (true, Ok(Some(token))) = (exists, loaded) {
                         pane.tokens.insert(id.clone(), Arc::new(token));
                         if pane.account.as_deref() == Some(id.as_str()) {
                             pane.refresh(false, cx);
@@ -289,7 +302,7 @@ impl SupabasePane {
     }
 
     fn submit_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.signing_in.is_some() {
+        if self.signing_in.is_some() || self.removing.is_some() {
             return;
         }
         let replacing = match &self.mode {
@@ -378,51 +391,92 @@ impl SupabasePane {
         cx.notify();
     }
 
+    /// Removes the account, and with it the token saved for it.
+    ///
+    /// The token goes first. If the keychain refuses, the account stays, with
+    /// a message, and removing it again retries. The other order would leave a
+    /// token behind with no account to retry from.
     fn remove_account(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.account.clone() else {
             return;
         };
+        if self.removing.is_some() {
+            return;
+        }
         if !self.confirm_remove {
             self.confirm_remove = true;
             cx.notify();
             return;
         }
-        let removed = self
-            .workspace
-            .update(cx, |workspace, _| workspace.remove_account(&id));
-        if removed.is_err() {
-            self.notice = Some("Could not remove the account from local storage.".into());
-            self.confirm_remove = false;
-            cx.notify();
-            return;
-        }
-        self.tokens.remove(&id);
-        self.account = None;
+        // Nothing started for this account may finish after it is gone: a
+        // token read could put the token back, a sign-in could save one.
+        self.confirm_remove = false;
+        self.notice = None;
         self.add = None;
         self.refreshing = None;
-        self.confirm_remove = false;
-        let secrets = self.secrets.clone();
-        cx.spawn(async move |_, _| {
-            // The account is already gone. A token left behind is unreachable
-            // by this app, and is removed on the next attempt to remove it.
-            let _ = TokenVault::new(secrets).forget(&id).await;
-        })
-        .detach();
-        let next = self
-            .workspace
-            .read(cx)
-            .accounts()
-            .first()
-            .map(|account| account.id.clone());
-        match next {
-            Some(next) => self.select_account(next, cx),
-            None => self.start_sign_in(None, cx),
+        self.loading_token = None;
+        let signing_in_here = match &self.mode {
+            Mode::SignIn { replacing } => replacing.as_deref() == Some(id.as_str()),
+            Mode::Browse => true,
+        };
+        if signing_in_here {
+            self.signing_in = None;
         }
+        let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
+        self.removing = Some(cx.spawn(async move |this, cx| {
+            let forgotten = TokenVault::new(secrets).forget(&id).await;
+            let removed = match &forgotten {
+                Ok(()) => Some(workspace.update(cx, |workspace, _| workspace.remove_account(&id))),
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |pane, cx| {
+                pane.removing = None;
+                match (forgotten, removed) {
+                    (Err(error), _) => {
+                        pane.select_account(id, cx);
+                        pane.notice = Some(format!(
+                            "{error} The account was not removed and its token is still saved. \
+                             Remove it again to retry."
+                        ));
+                    }
+                    (Ok(()), Some(Err(_))) => {
+                        // The token is gone but the local record is not, so the
+                        // account asks for a new token instead of failing quietly.
+                        pane.tokens.remove(&id);
+                        pane.select_account(id, cx);
+                        pane.notice = Some(
+                            "The saved token was deleted, but the account could not be removed \
+                             from local storage. Remove it again to retry."
+                                .into(),
+                        );
+                    }
+                    (Ok(()), _) => {
+                        pane.tokens.remove(&id);
+                        pane.account = None;
+                        let next = pane
+                            .workspace
+                            .read(cx)
+                            .accounts()
+                            .first()
+                            .map(|account| account.id.clone());
+                        match next {
+                            Some(next) => pane.select_account(next, cx),
+                            None => pane.start_sign_in(None, cx),
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     // ----- refresh -------------------------------------------------------
 
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.removing.is_some() {
+            return;
+        }
         let Some(id) = self.account.clone() else {
             return;
         };

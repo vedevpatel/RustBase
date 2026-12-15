@@ -79,7 +79,7 @@ pub fn run_fixture(
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
             Ok(()) => eprintln!(
-                "supabase fixture: sign-in, discovery, offline, rejected token, add and remove"
+                "supabase fixture: sign-in, discovery, offline, rejected token, add, failed and retried removal, removal during a refresh"
             ),
             Err(error) => {
                 eprintln!("supabase fixture failed: {error}");
@@ -356,7 +356,34 @@ impl Fixture {
             return Err("The stored token is not the renewed one.".into());
         }
 
-        // Removing the account removes its profiles, cache and token.
+        // A keychain that refuses to delete the token keeps the account, says
+        // why, and removing again retries.
+        set_fail_delete(self, cx, true)?;
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
+        }
+        let notice = self
+            .wait_for(cx, "the keychain failure notice", |pane, _| {
+                pane.removing
+                    .is_none()
+                    .then(|| pane.notice.clone())
+                    .flatten()
+            })
+            .await?;
+        let kept = self.update(cx, |pane, _, cx| {
+            (
+                pane.workspace.read(cx).accounts().len(),
+                memory_keys(pane).len(),
+                pane.account.is_some(),
+                matches!(pane.mode, Mode::Browse),
+            )
+        })?;
+        if !notice.contains("not removed") || kept != (1, 1, true, true) {
+            return Err(format!(
+                "A failed token deletion was handled wrongly: {notice:?} {kept:?}"
+            ));
+        }
+        set_fail_delete(self, cx, false)?;
         for _ in 0..2 {
             self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
         }
@@ -365,12 +392,72 @@ impl Fixture {
             (workspace.accounts().is_empty()
                 && workspace.profiles().is_empty()
                 && memory_keys(pane).is_empty()
+                && pane.notice.is_none()
                 && matches!(pane.mode, Mode::SignIn { .. }))
             .then_some(())
         })
         .await?;
+
+        // Removing an account while its request is still pending leaves
+        // nothing behind once the answer would have arrived.
+        self.submit(cx, &good).await?;
+        self.wait_for(cx, "the second account's list", |pane, cx| {
+            let id = pane.account.clone()?;
+            (pane.cache(cx).view::<Discovery>(&id).value.is_some()).then_some(())
+        })
+        .await?;
+        let id = self.update(cx, |pane, _, _| pane.account.clone().unwrap())?;
+        self.api.set(
+            "/v1/organizations",
+            organizations().delayed(Duration::from_millis(800)),
+        );
+        self.update(cx, |pane, _, cx| pane.refresh(true, cx))?;
+        self.wait_for(cx, "the pending refresh", |pane, _| {
+            pane.refreshing.is_some().then_some(())
+        })
+        .await?;
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
+        }
+        self.wait_for(cx, "the removal during a refresh", |pane, cx| {
+            let workspace = pane.workspace.read(cx);
+            (workspace.accounts().is_empty()
+                && memory_keys(pane).is_empty()
+                && matches!(pane.mode, Mode::SignIn { .. }))
+            .then_some(())
+        })
+        .await?;
+        // Well past the delayed reply.
+        cx.background_executor()
+            .timer(Duration::from_millis(1200))
+            .await;
+        let left = self.update(cx, |pane, _, cx| {
+            (
+                pane.workspace.read(cx).accounts().len(),
+                pane.workspace.read(cx).profiles().len(),
+                memory_keys(pane).len(),
+                pane.tokens.len(),
+                pane.refreshing.is_some(),
+                pane.cache(cx).view::<Discovery>(&id).value.is_some(),
+            )
+        })?;
+        if left != (0, 0, 0, 0, false, false) {
+            return Err(format!(
+                "A pending refresh left state behind after removal: {left:?}"
+            ));
+        }
         Ok(())
     }
+}
+
+fn set_fail_delete(fixture: &Fixture, cx: &mut AsyncApp, fail: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .fail_delete
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
 }
 
 fn memory_keys(pane: &SupabasePane) -> Vec<String> {
