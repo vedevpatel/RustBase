@@ -4,7 +4,6 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
 };
@@ -20,7 +19,9 @@ use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
 use crate::supabase::management::Discovery;
 use crate::supabase::pane::{SupabaseEvent, SupabasePane};
 use crate::supabase::store::{Profile, Store};
-use crate::supabase::workspace::{Link, Workspace};
+use crate::supabase::switcher::{entries, link_label};
+use crate::supabase::workspace::Workspace;
+use crate::switcher::{Switcher, SwitcherEvent};
 
 const CONTEXT: &str = "RustBase";
 
@@ -33,6 +34,7 @@ gpui_kit::actions!(
         PreviousTab,
         CloseTab,
         NextProject,
+        OpenSwitcher,
     ]
 );
 
@@ -55,6 +57,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(CONTEXT)),
         KeyBinding::new(primary!("w"), CloseTab, Some(CONTEXT)),
         KeyBinding::new(primary!("shift-p"), NextProject, Some(CONTEXT)),
+        KeyBinding::new(primary!("k"), OpenSwitcher, Some(CONTEXT)),
     ]);
 }
 
@@ -193,17 +196,14 @@ pub struct RustBase {
     projects: Vec<(String, Entity<PostgresPane>)>,
     /// Shown above the work area when local storage could not be opened.
     notice: Option<String>,
+    switcher: Option<OpenSwitcherState>,
 }
 
-/// What to say next to a project's name, when there is something to say.
-fn link_text(link: Link) -> Option<&'static str> {
-    match link {
-        Link::Idle | Link::Online => None,
-        Link::Connecting { .. } => Some("Connecting"),
-        Link::Offline { .. } => Some("Offline"),
-        Link::NeedsPassword => Some("Password needed"),
-        Link::Misconfigured => Some("Check settings"),
-    }
+/// The switcher while it is open, and where focus returns when it closes.
+struct OpenSwitcherState {
+    panel: Entity<Switcher>,
+    restore: Option<FocusHandle>,
+    _subscription: Subscription,
 }
 
 impl RustBase {
@@ -253,6 +253,7 @@ impl RustBase {
                 supabase: None,
                 projects: Vec::new(),
                 notice,
+                switcher: None,
             }
         })
     }
@@ -459,50 +460,111 @@ impl RustBase {
     }
 
     fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let view = cx.entity();
         let workspace = self.workspace.read(cx);
-        let active = workspace.active().map(|profile| profile.id.clone());
         let label = match workspace.active() {
-            Some(profile) => profile.name.clone(),
+            Some(profile) => match link_label(workspace.link(&profile.id)) {
+                Some(state) => format!("{} · {state}", profile.name),
+                None => profile.name.clone(),
+            },
             None => "No project".to_owned(),
         };
-        let projects: Vec<(String, String)> = workspace
-            .profiles()
-            .iter()
-            .map(|profile| {
-                let state = link_text(workspace.link(&profile.id));
-                let name = match state {
-                    Some(state) => format!("{} · {state}", profile.name),
-                    None => profile.name.clone(),
-                };
-                (profile.id.clone(), name)
-            })
-            .collect();
-
         Button::new("project-switcher")
             .ghost()
             .w_full()
             .icon(IconName::Database)
             .label(label)
-            .dropdown_menu(move |mut menu, _, _| {
-                if projects.is_empty() {
-                    return menu.item(PopupMenuItem::new("No projects yet").disabled(true));
+            .tooltip(format!("Switch project ({})", primary!("K")))
+            .on_click(cx.listener(|this, _, window, cx| this.open_switcher(window, cx)))
+    }
+
+    /// Opens the switcher over the window. The rows come from memory, so it
+    /// appears on the next frame whatever the network is doing.
+    fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher.is_some() {
+            return;
+        }
+        let rows = entries(self.workspace.read(cx));
+        let restore = window.focused(cx);
+        let panel = cx.new(|cx| Switcher::new(rows, window, cx));
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &SwitcherEvent, window, cx| match event {
+                SwitcherEvent::Pick(id) => {
+                    this.close_switcher(false, window, cx);
+                    this.switch_project(id, window, cx);
                 }
-                for (id, name) in &projects {
-                    let view = view.clone();
-                    let target = id.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(active.as_deref() == Some(id.as_str()))
-                            .on_click(move |_, window, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.switch_project(&target, window, cx)
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
+                SwitcherEvent::Close => this.close_switcher(true, window, cx),
+            },
+        );
+        self.switcher = Some(OpenSwitcherState {
+            panel,
+            restore,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Closes the switcher. Focus goes back to where it was, unless a project
+    /// was picked, in which case the window takes it so shortcuts keep working.
+    fn close_switcher(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.switcher.take() else {
+            return;
+        };
+        match open.restore.filter(|_| restore) {
+            Some(handle) => window.focus(&handle, cx),
+            None => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+
+    /// Prepares the switcher fixture: an in-memory keychain and a workspace
+    /// of saved projects with cached tables. Nothing connects anywhere.
+    #[cfg(feature = "trace")]
+    pub fn open_switcher_fixture(&mut self, cx: &mut Context<Self>) {
+        self.secrets = Rc::new(AppSecrets::Memory(Default::default()));
+        self.workspace
+            .update(cx, |workspace, _| crate::switcher::seed(workspace));
+        cx.notify();
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn workspace(&self) -> &Entity<Workspace> {
+        &self.workspace
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn has_project_pane(&self, profile_id: &str) -> bool {
+        self.project_pane(profile_id).is_some()
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn switcher_panel(&self) -> Option<Entity<Switcher>> {
+        self.switcher.as_ref().map(|open| open.panel.clone())
+    }
+
+    fn render_switcher_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let open = self.switcher.as_ref()?;
+        Some(deferred(
+            div()
+                .id("switcher-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(96.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_switcher(true, window, cx);
+                }))
+                // Clicks inside the panel must not reach the backdrop.
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(open.panel.clone()),
+                ),
+        ))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -634,6 +696,7 @@ impl Render for RustBase {
 
         h_flex()
             .id("rustbase")
+            .relative()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(
@@ -646,6 +709,9 @@ impl Render for RustBase {
                 cx.listener(|this, _: &PreviousTab, _, cx| this.apply(cx, |s| s.cycle_tab(false))),
             )
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.apply(cx, Shell::close_tab)))
+            .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
+                this.open_switcher(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| {
                 let next = this.workspace.read(cx).next_after_active();
                 if let Some(id) = next {
@@ -676,6 +742,7 @@ impl Render for RustBase {
                     .child(self.render_tabs(cx))
                     .child(self.render_work_area(cx)),
             )
+            .children(self.render_switcher_overlay(cx))
     }
 }
 

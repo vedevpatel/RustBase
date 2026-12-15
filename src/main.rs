@@ -2,9 +2,11 @@ mod app;
 mod grid;
 mod metrics;
 mod postgres;
-// Connection state and catalog caching are wired in with the project switcher.
+// Parts of the Management API client, store and cache are not used by the
+// app yet: background revalidation of discovery and projects comes later.
 #[allow(dead_code)]
 mod supabase;
+mod switcher;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -51,7 +53,7 @@ fn usage() -> ! {
     );
     #[cfg(feature = "trace")]
     eprintln!(
-        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture"
+        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture"
     );
     std::process::exit(2);
 }
@@ -121,11 +123,17 @@ fn main() {
             let postgres_pane = Rc::new(RefCell::new(None));
             #[cfg(feature = "trace")]
             let supabase_pane = Rc::new(RefCell::new(None));
+            #[cfg(feature = "trace")]
+            let switcher_view = Rc::new(RefCell::new(None));
             let task = gpui_kit::open_window(options, cx, {
                 let grid = grid.clone();
                 #[cfg(feature = "trace")]
-                let (postgres_pane, supabase_pane, script) =
-                    (postgres_pane.clone(), supabase_pane.clone(), metrics.script);
+                let (postgres_pane, supabase_pane, switcher_view, script) = (
+                    postgres_pane.clone(),
+                    supabase_pane.clone(),
+                    switcher_view.clone(),
+                    metrics.script,
+                );
                 move |window, cx| {
                     let view = RustBase::view(config, empty, isolated, window, cx);
                     *grid.borrow_mut() = Some(view.read(cx).grid().downgrade());
@@ -143,6 +151,11 @@ fn main() {
                                 std::process::exit(1);
                             }
                         }
+                    }
+                    #[cfg(feature = "trace")]
+                    if script == Some(Script::SwitcherFixture) {
+                        view.update(cx, |view, cx| view.open_switcher_fixture(cx));
+                        *switcher_view.borrow_mut() = Some(view.downgrade());
                     }
                     #[cfg(feature = "trace")]
                     if script == Some(Script::PostgresFixture) {
@@ -170,6 +183,10 @@ fn main() {
                         #[cfg(feature = "trace")]
                         if let Some((pane, api)) = supabase_pane.borrow_mut().take() {
                             supabase::pane::run_fixture(pane, api, handle, cx);
+                        }
+                        #[cfg(feature = "trace")]
+                        if let Some(view) = switcher_view.borrow_mut().take() {
+                            switcher::run_fixture(view, handle, cx);
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {
