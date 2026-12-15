@@ -16,7 +16,7 @@
 //! until the caller forces a refresh, for example after a new token is saved.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{OptionalExtension as _, params};
@@ -130,6 +130,8 @@ struct State {
     /// Refreshes in flight, by a token that changes with every refresh.
     flights: HashMap<Key, u64>,
     failures: HashMap<Key, Failure>,
+    /// Kinds whose rows are all in memory, so a miss is final.
+    warmed: HashSet<&'static str>,
     next_token: u64,
 }
 
@@ -186,6 +188,8 @@ impl Cache {
         };
         let mut state = self.state();
         let count = rows.len();
+        // From here a miss in memory is a miss on disk too.
+        state.warmed.insert(T::TABLE);
         for (owner, value, fetched_at) in rows {
             state.entries.entry((T::TABLE, owner)).or_insert(Entry {
                 value: Arc::new(value),
@@ -197,9 +201,14 @@ impl Cache {
 
     pub fn view<T: Cacheable>(&self, owner: &str) -> View<T> {
         let key = (T::TABLE, owner.to_owned());
-        // Memory first. A miss falls back to the disk once, which matters
-        // only when `warm` has not run yet.
-        if !self.state().entries.contains_key(&key) {
+        // Memory first. Until `warm` has run, a miss falls back to the disk.
+        // After it, a miss is final and never touches the disk, which is what
+        // keeps switching to a never-connected project instant.
+        let known = {
+            let state = self.state();
+            state.entries.contains_key(&key) || state.warmed.contains(T::TABLE)
+        };
+        if !known {
             self.load_from_disk::<T>(owner);
         }
         let now = (self.clock)();
@@ -571,6 +580,29 @@ mod tests {
         let view = restarted.view::<CatalogSnapshot>(&profile.id);
         assert_eq!(view.value.unwrap().tables.len(), 2);
         assert_eq!(view.fetched_at, Some(1_000));
+    }
+
+    #[test]
+    fn after_warming_a_miss_never_touches_the_disk() {
+        let f = fixture();
+        let account = f.store.add_account("Work").unwrap();
+        let cached = f.profile(&account.id, "cached");
+        let never = f.profile(&account.id, "never");
+        fill(&f, &cached.id, catalog(&["users"]));
+        let restarted = Cache::new(f.store.clone());
+        restarted.warm::<CatalogSnapshot>().unwrap();
+
+        // With the database locked, reads of both a hit and a miss return.
+        let guard = f.store.conn();
+        let (done, finished) = std::sync::mpsc::channel();
+        let (c, n) = (cached.id.clone(), never.id.clone());
+        std::thread::spawn(move || {
+            let hit = restarted.view::<CatalogSnapshot>(&c).value.is_some();
+            let miss = restarted.view::<CatalogSnapshot>(&n).value.is_none();
+            let _ = done.send(hit && miss);
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(true));
+        drop(guard);
     }
 
     #[test]
