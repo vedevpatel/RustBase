@@ -14,7 +14,9 @@ cargo run --release --locked
 
 The release binary prints the time to open the window on stderr.
 
-The Tables view shows a synthetic grid generated from a seed, so every run with the same options draws the same data:
+A normal launch opens the project screen: saved projects with their connection state, and **Connect Supabase** and **Connect PostgreSQL**. Nothing connects until you choose a project.
+
+The synthetic grid is for development and benchmarks. It is shown when any of the options below is given, or when a benchmark script that needs it runs (`launch`, `idle`, `diagonal`, `check`). It is generated from a seed, so every run with the same options draws the same data:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -31,9 +33,8 @@ The status bar shows the visible range and how many cells have been drawn, which
 
 | Shortcut | Action |
 | --- | --- |
-| Cmd-B | Toggle sidebar |
-| Ctrl-Tab / Ctrl-Shift-Tab | Next / previous tab |
-| Cmd-W | Close tab |
+| Cmd-B | Toggle sidebar (below 1040 px wide it opens as a drawer; Escape closes it) |
+| Cmd-K | Open the project switcher |
 | Cmd-Shift-P | Next project |
 | Cmd-Q | Quit |
 
@@ -41,7 +42,7 @@ On Linux and Windows, use Ctrl in place of Cmd.
 
 ## Browse PostgreSQL
 
-Open **PostgreSQL** under **Connections**. Enter the host, port, database and
+Choose **Connect PostgreSQL** on the project screen, or **Connect** in the header. Enter the host, port, database and
 PostgreSQL user for a direct or session-pooled connection. Use a role with
 SELECT access to the schemas and tables you want to browse. The connection
 header displays the effective database role.
@@ -105,7 +106,7 @@ Scripts drive a repeatable workload and quit, so two machines can run the same t
 | `--script diagonal:S[:I]` | Send S × 120 wheel events at 120 Hz, three down for each one right (default S = 60), then stay idle I seconds (default 0). Every machine ends on the same row and column |
 | `--script check` | Drive keys, wheel and toolbar clicks at rows 0, 300,000, 524,288, 600,000 and 999,999 in both grids and check selection, scrolling, focus, sub-pixel wheel precision, momentum and click hit testing. With `--grid wide` it first checks that all 500 columns are reachable from launch. Exits 1 on failure |
 
-`--empty` opens the window with no tabs, so the grid is never drawn; use it to measure the shell alone.
+`--empty` opens the project screen even with grid options or a grid script, so the grid is never built; use it to measure the shell alone. `--script shell-fixture` (trace builds) drives the launch screen, both connection entry points, opening a saved project, the sidebar and the drawer in the native window, with nothing connected.
 
 `scripts/bench.py` measures any release binary the same way: launch over fresh processes, idle footprint (from macOS `footprint`, split into GPU, malloc and other) and CPU, and CPU while scrolling. Copy a build aside to compare it with another:
 

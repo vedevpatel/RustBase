@@ -582,6 +582,23 @@ pub(super) struct TablePage {
 }
 
 impl TablePage {
+    /// A small page that never touched a server, for the shell fixture.
+    #[cfg(feature = "trace")]
+    pub(super) fn synthetic() -> Self {
+        Self {
+            columns: vec![PreviewColumn {
+                name: "id".into(),
+                numeric: true,
+            }],
+            rows: (1..=3).map(|n| vec![Cell::Text(n.to_string())]).collect(),
+            offset: 0,
+            limit: 100,
+            has_more: false,
+            ordered: true,
+            preview_limit_reached: false,
+        }
+    }
+
     async fn load(
         client: &Mutex<Client>,
         table: &TableRef,

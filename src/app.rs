@@ -2,39 +2,51 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::sidebar::{
-    Sidebar, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
-};
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::grid::{GridConfig, GridPane};
-use crate::postgres::{Endpoint, PaneEvent, PostgresPane};
+use crate::launch::{Launch, LaunchEvent};
+use crate::layout::{Mode, SidebarState};
+use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane};
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
 use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
 use crate::supabase::management::Discovery;
 use crate::supabase::pane::{SupabaseEvent, SupabasePane};
 use crate::supabase::store::{Profile, Store};
-use crate::supabase::switcher::{entries, link_label};
+use crate::supabase::switcher::entries;
 use crate::supabase::workspace::{OpenProjects, Workspace};
 use crate::switcher::{Switcher, SwitcherEvent};
+use crate::theme::{Tone, size, space, text};
+use crate::ui::{button_text, dot, icon, link_status, meta, tabular_figures, wordmark};
+
+#[cfg(feature = "trace")]
+mod fixture;
+#[cfg(feature = "trace")]
+pub use fixture::run as run_shell_fixture;
 
 const CONTEXT: &str = "RustBase";
+/// The key context of the sidebar drawer, so Escape closes it.
+const DRAWER_CONTEXT: &str = "Drawer";
 
 gpui_kit::actions!(
     rustbase,
     [
         Quit,
         ToggleSidebar,
-        NextTab,
-        PreviousTab,
-        CloseTab,
         NextProject,
         OpenSwitcher,
+        ConnectSupabase,
+        ConnectPostgres,
+        CloseDrawer,
     ]
 );
 
@@ -53,11 +65,9 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(primary!("q"), Quit, None),
         KeyBinding::new(primary!("b"), ToggleSidebar, Some(CONTEXT)),
-        KeyBinding::new("ctrl-tab", NextTab, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(CONTEXT)),
-        KeyBinding::new(primary!("w"), CloseTab, Some(CONTEXT)),
         KeyBinding::new(primary!("shift-p"), NextProject, Some(CONTEXT)),
         KeyBinding::new(primary!("k"), OpenSwitcher, Some(CONTEXT)),
+        KeyBinding::new("escape", CloseDrawer, Some(DRAWER_CONTEXT)),
         // The switcher treats these as its own Up and Down.
         KeyBinding::new(
             "ctrl-n",
@@ -72,133 +82,75 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// The shortcut that opens the project switcher, as shown in the header.
+const SWITCHER_HINT: &str = if cfg!(target_os = "macos") {
+    "⌘ K"
+} else {
+    "Ctrl K"
+};
+
+/// What fills the window below the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
-    Tables,
-    Supabase,
+enum Screen {
+    /// Saved projects and the two ways to connect.
+    Launch,
+    /// A saved project's tables and rows.
+    Project,
+    /// The manual PostgreSQL form, and the browser once it is connected.
     Postgres,
-    Sql,
-    Storage,
-    Auth,
-    Functions,
-    Logs,
-}
-
-impl Section {
-    const PROJECT_SECTIONS: [Section; 6] = [
-        Section::Tables,
-        Section::Sql,
-        Section::Storage,
-        Section::Auth,
-        Section::Functions,
-        Section::Logs,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Section::Tables => "Tables",
-            Section::Supabase => "Supabase",
-            Section::Postgres => "PostgreSQL",
-            Section::Sql => "SQL Editor",
-            Section::Storage => "Storage",
-            Section::Auth => "Auth",
-            Section::Functions => "Functions",
-            Section::Logs => "Logs",
-        }
-    }
-
-    fn icon(self) -> IconName {
-        match self {
-            Section::Tables => IconName::Table,
-            Section::Supabase => IconName::Cloud,
-            Section::Postgres => IconName::Database,
-            Section::Sql => IconName::SquareTerminal,
-            Section::Storage => IconName::HardDrive,
-            Section::Auth => IconName::Users,
-            Section::Functions => IconName::Zap,
-            Section::Logs => IconName::ScrollText,
-        }
-    }
-
-    fn milestone(self) -> &'static str {
-        match self {
-            Section::Tables => "P0.2 synthetic grid, then P1.1 read-only Postgres",
-            Section::Supabase => "P1.2",
-            Section::Postgres => "P1.1",
-            Section::Sql => "P2.2",
-            Section::Storage | Section::Auth | Section::Functions => "P3",
-            Section::Logs => "P4",
-        }
-    }
+    /// Supabase accounts and their projects.
+    Supabase,
+    /// The seeded million-row grid, for development and benchmarks.
+    Synthetic,
 }
 
 /// Window state with no GPUI dependency, so it can be unit tested.
 struct Shell {
-    tabs: Vec<Section>,
-    active_tab: usize,
-    sidebar_collapsed: bool,
-}
-
-impl Default for Shell {
-    fn default() -> Self {
-        Self {
-            tabs: vec![Section::Tables],
-            active_tab: 0,
-            sidebar_collapsed: false,
-        }
-    }
+    screen: Screen,
+    sidebar: SidebarState,
+    mode: Mode,
 }
 
 impl Shell {
-    fn active_section(&self) -> Option<Section> {
-        self.tabs.get(self.active_tab).copied()
-    }
-
-    /// Focuses the section's tab, opening one if needed.
-    fn open(&mut self, section: Section) {
-        self.active_tab = match self.tabs.iter().position(|s| *s == section) {
-            Some(ix) => ix,
-            None => {
-                self.tabs.push(section);
-                self.tabs.len() - 1
-            }
-        };
-    }
-
-    fn select_tab(&mut self, ix: usize) {
-        if ix < self.tabs.len() {
-            self.active_tab = ix;
+    fn new(screen: Screen) -> Self {
+        Self {
+            screen,
+            sidebar: SidebarState::default(),
+            mode: Mode::Docked,
         }
     }
 
-    fn cycle_tab(&mut self, forward: bool) {
-        let len = self.tabs.len();
-        if len > 1 {
-            self.active_tab = if forward {
-                (self.active_tab + 1) % len
-            } else {
-                (self.active_tab + len - 1) % len
-            };
-        }
-    }
-
-    fn close_tab(&mut self) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        self.tabs.remove(self.active_tab);
-        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+    fn show(&mut self, screen: Screen) {
+        self.screen = screen;
     }
 
     fn toggle_sidebar(&mut self) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar.toggle(self.mode);
+    }
+
+    /// Follows the window width; returns whether the layout mode changed.
+    fn resize(&mut self, width: f32) -> bool {
+        let mode = Mode::for_width(width);
+        if mode == self.mode {
+            return false;
+        }
+        self.mode = mode;
+        self.sidebar.mode_changed();
+        true
     }
 }
 
 pub struct RustBase {
     focus: FocusHandle,
+    /// Tracks the catalog sidebar, docked or drawer, so focus inside it can be
+    /// told apart from focus elsewhere.
+    sidebar_focus: FocusHandle,
+    /// Where focus returns when the drawer closes without a table chosen.
+    drawer_restore: Option<FocusHandle>,
     shell: Shell,
-    grid: Entity<GridPane>,
+    /// The seeded grid. Built only when it was asked for.
+    grid: Option<Entity<GridPane>>,
+    launch: Entity<Launch>,
     postgres: Option<Entity<PostgresPane>>,
     workspace: Entity<Workspace>,
     secrets: Rc<AppSecrets>,
@@ -208,6 +160,10 @@ pub struct RustBase {
     /// Shown above the work area when local storage could not be opened.
     notice: Option<String>,
     switcher: Option<OpenSwitcherState>,
+    /// The pane whose table was just chosen in the drawer: its grid takes
+    /// focus when the rows arrive, if the user is still where the pick left
+    /// them. Anything the user does in the meantime drops it.
+    awaiting_grid: Option<EntityId>,
 }
 
 /// The switcher while it is open, and where focus returns when it closes.
@@ -218,46 +174,70 @@ struct OpenSwitcherState {
 }
 
 impl RustBase {
-    /// `empty` opens with no tabs, so the grid is never drawn; it measures
-    /// the shell alone.
+    /// `synthetic` starts on the seeded grid (see `--grid`); otherwise the
+    /// window opens on the project launch screen, and the grid is never built.
     pub fn view(
         config: GridConfig,
-        empty: bool,
+        synthetic: bool,
         isolated: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let opened = std::time::Instant::now();
         let (store, mut notice) = supabase::open_store(isolated);
         let cache = Cache::new(store.clone());
+        let open = opened.elapsed();
         let workspace = Workspace::load(store, cache.clone()).unwrap_or_else(|error| {
             notice = Some(format!("Could not read saved projects: {error}"));
             let store = Arc::new(Store::open_in_memory().expect("in-memory database opens"));
             Workspace::load(store.clone(), Cache::new(store)).expect("an empty database loads")
         });
+        crate::metrics::storage_loaded(open, opened.elapsed() - open);
         // Reading the cache from disk can wait: until it finishes, lookups
         // read SQLite directly and return the same answers.
         let warm = cx.background_executor().spawn(async move {
+            let started = std::time::Instant::now();
             // Failures only mean lookups keep reading from disk.
             let _ = cache.warm::<Discovery>();
             let _ = cache.warm::<CatalogSnapshot>();
+            crate::metrics::cache_warmed(started.elapsed());
         });
         warm.detach();
         let secrets = Rc::new(AppSecrets::Os(GpuiSecrets::new(cx.to_async())));
         let workspace = cx.new(|_| workspace);
-        cx.new(|cx| {
+        cx.new(|cx: &mut Context<Self>| {
             cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-            let grid = cx.new(|cx| GridPane::new(config, window, cx));
-            let mut shell = Shell::default();
-            if empty {
-                shell.close_tab();
-            } else {
-                // Start in the grid so arrow keys work immediately.
-                window.focus(&grid.read(cx).focus_handle(cx), cx);
+            let grid = synthetic.then(|| cx.new(|cx| GridPane::new(config, window, cx)));
+            let launch = cx.new(|cx| Launch::new(workspace.clone(), cx));
+            cx.subscribe_in(
+                &launch,
+                window,
+                |this, _, event: &LaunchEvent, window, cx| match event {
+                    LaunchEvent::Open(id) => this.switch_project(id, window, cx),
+                    LaunchEvent::ConnectSupabase => this.show_supabase(cx),
+                    LaunchEvent::ConnectPostgres => {
+                        this.show_postgres(window, cx);
+                    }
+                },
+            )
+            .detach();
+            let focus = cx.focus_handle();
+            // Start in the grid so arrow keys work immediately.
+            match &grid {
+                Some(grid) => window.focus(&grid.read(cx).focus_handle(cx), cx),
+                None => window.focus(&focus, cx),
             }
             Self {
-                focus: cx.focus_handle(),
-                shell,
+                focus,
+                sidebar_focus: cx.focus_handle(),
+                drawer_restore: None,
+                shell: Shell::new(if grid.is_some() {
+                    Screen::Synthetic
+                } else {
+                    Screen::Launch
+                }),
                 grid,
+                launch,
                 postgres: None,
                 workspace,
                 secrets,
@@ -265,12 +245,13 @@ impl RustBase {
                 projects: OpenProjects::default(),
                 notice,
                 switcher: None,
+                awaiting_grid: None,
             }
         })
     }
 
-    pub fn grid(&self) -> &Entity<GridPane> {
-        &self.grid
+    pub fn grid(&self) -> Option<&Entity<GridPane>> {
+        self.grid.as_ref()
     }
 
     #[cfg(feature = "trace")]
@@ -279,9 +260,31 @@ impl RustBase {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<PostgresPane> {
-        self.apply(cx, |shell| shell.open(Section::Postgres));
         // Fixtures must not touch a developer's keychain.
         self.secrets = Rc::new(AppSecrets::Memory(Default::default()));
+        self.show_postgres(window, cx)
+    }
+
+    fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.awaiting_grid = None;
+        self.shell.show(screen);
+        cx.notify();
+    }
+
+    fn show_launch(&mut self, cx: &mut Context<Self>) {
+        self.show(Screen::Launch, cx);
+    }
+
+    fn show_supabase(&mut self, cx: &mut Context<Self>) {
+        self.show(Screen::Supabase, cx);
+    }
+
+    fn show_postgres(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PostgresPane> {
+        self.show(Screen::Postgres, cx);
         self.ensure_postgres(window, cx)
     }
 
@@ -295,10 +298,23 @@ impl RustBase {
         }
         let secrets = self.secrets.clone();
         let pane = cx.new(|cx| PostgresPane::new(secrets, window, cx));
-        cx.subscribe(&pane, |this, pane, event: &PaneEvent, cx| {
-            if let PaneEvent::Save(endpoint) = event {
-                this.save_manual_connection(endpoint, cx);
-                pane.update(cx, |pane, cx| pane.saved_as_project(cx));
+        cx.subscribe_in(
+            &pane,
+            window,
+            |this, pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::Save(endpoint) => {
+                    this.save_manual_connection(endpoint, cx);
+                    pane.update(cx, |pane, cx| pane.saved_as_project(cx));
+                }
+                PaneEvent::PageSettled(grid) => this.page_settled(pane, grid, window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        // The header and status bar read this pane's state.
+        cx.observe(&pane, |this, _, cx| {
+            if this.shell.screen == Screen::Postgres {
+                cx.notify();
             }
         })
         .detach();
@@ -317,18 +333,6 @@ impl RustBase {
             self.notice = Some(format!("Could not save the connection: {error}"));
             cx.notify();
         }
-    }
-
-    /// Applies a state change and redraws.
-    fn apply(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Shell)) {
-        change(&mut self.shell);
-        if !self.shell.tabs.contains(&Section::Postgres) {
-            self.postgres = None;
-        }
-        if !self.shell.tabs.contains(&Section::Supabase) {
-            self.supabase = None;
-        }
-        cx.notify();
     }
 
     fn ensure_supabase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,7 +354,7 @@ impl RustBase {
             window,
             |this, _, event: &SupabaseEvent, window, cx| match event {
                 SupabaseEvent::OpenPostgres => {
-                    this.apply(cx, |shell| shell.open(Section::Postgres))
+                    this.show_postgres(window, cx);
                 }
                 SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
                 SupabaseEvent::AccountRemoved(profiles) => {
@@ -377,7 +381,7 @@ impl RustBase {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<SupabasePane> {
-        self.apply(cx, |shell| shell.open(Section::Supabase));
+        self.show(Screen::Supabase, cx);
         self.secrets = Rc::new(AppSecrets::Memory(Default::default()));
         self.create_supabase(api_base, window, cx)
     }
@@ -386,6 +390,7 @@ impl RustBase {
     /// state come from memory, so the switch does no I/O; a project that is
     /// not connected starts connecting in the background.
     fn switch_project(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.awaiting_grid = None;
         let previous = self
             .workspace
             .read(cx)
@@ -422,38 +427,54 @@ impl RustBase {
                     )
                 });
                 let id = switched.profile.id.clone();
-                cx.subscribe(&pane, move |this, sender, event: &PaneEvent, cx| {
-                    // Only the pane now registered for this project may speak
-                    // for it: a closed pane says nothing more, and neither does
-                    // an older one for a project that was opened again.
-                    let current = this.project_pane(&id).map(|pane| pane.entity_id());
-                    if current != Some(sender.entity_id()) {
-                        return;
-                    }
-                    match event {
-                        PaneEvent::Link(link) => {
-                            this.workspace.update(cx, |workspace, _| {
-                                if let Some(slot) = workspace.link_mut(&id) {
-                                    *slot = *link;
-                                }
-                            });
-                            cx.notify();
+                cx.subscribe_in(
+                    &pane,
+                    window,
+                    move |this, sender, event: &PaneEvent, window, cx| {
+                        // Only the pane now registered for this project may speak
+                        // for it: a closed pane says nothing more, and neither does
+                        // an older one for a project that was opened again.
+                        let current = this.project_pane(&id).map(|pane| pane.entity_id());
+                        if current != Some(sender.entity_id()) {
+                            return;
                         }
-                        PaneEvent::Catalog(snapshot) => {
-                            // The write goes to SQLite, so it stays off the UI thread.
-                            let cache = this.workspace.read(cx).cache().clone();
-                            let (id, snapshot) = (id.clone(), snapshot.clone());
-                            cx.background_executor()
-                                .spawn(async move {
-                                    if let Some(refresh) =
-                                        cache.begin_refresh::<CatalogSnapshot>(&id, true)
-                                    {
-                                        refresh.finish(Ok(snapshot));
+                        match event {
+                            PaneEvent::Link(link) => {
+                                this.workspace.update(cx, |workspace, _| {
+                                    if let Some(slot) = workspace.link_mut(&id) {
+                                        *slot = *link;
                                     }
-                                })
-                                .detach();
+                                });
+                                cx.notify();
+                            }
+                            PaneEvent::Catalog(snapshot) => {
+                                // The write goes to SQLite, so it stays off the UI thread.
+                                let cache = this.workspace.read(cx).cache().clone();
+                                let (id, snapshot) = (id.clone(), snapshot.clone());
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        if let Some(refresh) =
+                                            cache.begin_refresh::<CatalogSnapshot>(&id, true)
+                                        {
+                                            refresh.finish(Ok(snapshot));
+                                        }
+                                    })
+                                    .detach();
+                            }
+                            PaneEvent::PageSettled(grid) => {
+                                this.page_settled(sender, grid, window, cx)
+                            }
+                            PaneEvent::Save(_) => {}
                         }
-                        PaneEvent::Save(_) => {}
+                    },
+                )
+                .detach();
+                // The status bar and table list read the active pane's state.
+                let observed = switched.profile.id.clone();
+                cx.observe(&pane, move |this, _, cx| {
+                    let active = this.workspace.read(cx).active().map(|p| p.id.clone());
+                    if this.shell.screen == Screen::Project && active.as_ref() == Some(&observed) {
+                        cx.notify();
                     }
                 })
                 .detach();
@@ -465,7 +486,7 @@ impl RustBase {
             }
         };
         pane.update(cx, |pane, cx| pane.set_active(true, window, cx));
-        self.apply(cx, |shell| shell.open(Section::Tables));
+        self.show(Screen::Project, cx);
     }
 
     /// Opens a saved project exactly as choosing it in the switcher does.
@@ -480,6 +501,12 @@ impl RustBase {
         self.project_pane(profile_id)
     }
 
+    /// Whether the table sidebar is showing, docked or as the open drawer.
+    #[cfg(feature = "trace")]
+    pub fn fixture_catalog_open(&self) -> bool {
+        self.shell.sidebar.open(self.shell.mode)
+    }
+
     #[cfg(feature = "trace")]
     pub fn fixture_pane(&self, profile_id: &str) -> Option<Entity<PostgresPane>> {
         self.project_pane(profile_id)
@@ -489,31 +516,31 @@ impl RustBase {
         self.projects.get(profile_id).cloned()
     }
 
+    /// The pane whose tables, toolbar and status bar the window shows, if any.
+    fn browser_pane(&self, cx: &App) -> Option<Entity<PostgresPane>> {
+        match self.shell.screen {
+            Screen::Project => {
+                let id = self.workspace.read(cx).active()?.id.clone();
+                self.project_pane(&id)
+            }
+            Screen::Postgres => self
+                .postgres
+                .clone()
+                .filter(|pane| !pane.read(cx).is_form()),
+            _ => None,
+        }
+    }
+
     /// Closes a project's session to make room for another. Its pending work
     /// stops, and its connection state stops claiming a live session, so
     /// switching back connects again. Its cached tables stay.
     fn close_project(&mut self, id: &str, pane: &Entity<PostgresPane>, cx: &mut Context<Self>) {
+        if self.awaiting_grid == Some(pane.entity_id()) {
+            self.awaiting_grid = None;
+        }
         pane.update(cx, |pane, _| pane.release());
         self.workspace
             .update(cx, |workspace, _| workspace.release(id));
-    }
-
-    fn render_project_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let workspace = self.workspace.read(cx);
-        let label = match workspace.active() {
-            Some(profile) => match link_label(workspace.link(&profile.id)) {
-                Some(state) => format!("{} · {state}", profile.name),
-                None => profile.name.clone(),
-            },
-            None => "No project".to_owned(),
-        };
-        Button::new("project-switcher")
-            .ghost()
-            .w_full()
-            .icon(IconName::Database)
-            .label(label)
-            .tooltip(format!("Switch project ({})", primary!("K")))
-            .on_click(cx.listener(|this, _, window, cx| this.open_switcher(window, cx)))
     }
 
     /// Opens the switcher over the window. The rows come from memory, so it
@@ -522,6 +549,7 @@ impl RustBase {
         if self.switcher.is_some() {
             return;
         }
+        self.awaiting_grid = None;
         let rows = entries(self.workspace.read(cx));
         let restore = window.focused(cx);
         let panel = cx.new(|cx| Switcher::new(rows, window, cx));
@@ -611,148 +639,593 @@ impl RustBase {
         ))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let active = self.shell.active_section();
-        let switcher = self.render_project_switcher(cx);
-        let item = |section: Section| {
-            SidebarMenuItem::new(section.label())
-                .icon(section.icon())
-                .active(active == Some(section))
-                .on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.open(section))))
+    // ---- sidebar and drawer ------------------------------------------------
+
+    /// The toggle button, Cmd-B and the menu all end up here.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.awaiting_grid = None;
+        let mode = self.shell.mode;
+        let was_open = self.shell.sidebar.open(mode);
+        let had_focus = self.sidebar_focus.contains_focused(window, cx);
+        match mode {
+            Mode::Drawer if !was_open => {
+                self.drawer_restore = window.focused(cx);
+                self.shell.toggle_sidebar();
+                window.focus(&self.sidebar_focus, cx);
+            }
+            Mode::Drawer => {
+                self.shell.toggle_sidebar();
+                self.restore_focus_after_drawer(window, cx);
+            }
+            Mode::Docked => {
+                self.shell.toggle_sidebar();
+                if was_open && had_focus {
+                    window.focus(&self.focus, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Escape, the scrim and the toggle close the drawer and give focus back
+    /// to where it was before the drawer opened.
+    fn close_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.sidebar.close_drawer() {
+            self.restore_focus_after_drawer(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn restore_focus_after_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.drawer_restore.take() {
+            Some(handle) => window.focus(&handle, cx),
+            None => window.focus(&self.focus, cx),
+        }
+    }
+
+    /// A table was chosen in the drawer: close it and let the grid take focus
+    /// once its rows arrive, if the user is still here when they do.
+    fn drawer_choice(&mut self, pane: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.sidebar.close_drawer() {
+            self.drawer_restore = None;
+            window.focus(&self.focus, cx);
+            self.awaiting_grid = Some(pane);
+            cx.notify();
+        }
+    }
+
+    /// Rows arrived for a table chosen in the drawer, or its read ended
+    /// without any. The grid takes focus only if this pane is still the one
+    /// on screen and nothing has moved focus off the window since the pick:
+    /// no navigation, no switcher, no other control. Otherwise the user keeps
+    /// what they chose.
+    fn page_settled(
+        &mut self,
+        pane: &Entity<PostgresPane>,
+        grid: &Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.awaiting_grid != Some(pane.entity_id()) {
+            return;
+        }
+        self.awaiting_grid = None;
+        let Some(grid) = grid else {
+            return;
+        };
+        let on_screen = self.browser_pane(cx).as_ref() == Some(pane);
+        let undisturbed = window
+            .focused(cx)
+            .is_none_or(|focused| focused == self.focus);
+        if on_screen && self.switcher.is_none() && undisturbed {
+            window.focus(grid, cx);
+        }
+    }
+
+    /// The window crossed the breakpoint. A drawer that was open is gone, so
+    /// focus must not stay on it.
+    fn layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_focus.contains_focused(window, cx) {
+            self.restore_focus_after_drawer(window, cx);
+        } else {
+            self.drawer_restore = None;
+        }
+    }
+
+    // ---- rendering ---------------------------------------------------------
+
+    /// Connection status for the header, for whichever pane is on screen.
+    fn header_status(&self, cx: &App) -> Option<(Tone, &'static str, bool)> {
+        let link = match self.shell.screen {
+            Screen::Project => {
+                let workspace = self.workspace.read(cx);
+                workspace.link(&workspace.active()?.id)
+            }
+            Screen::Postgres => self.postgres.as_ref()?.read(cx).link(),
+            _ => return None,
+        };
+        let (tone, label) = link_status(link);
+        // Every session is read-only, so say so while one is live.
+        Some((tone, label, link.is_online()))
+    }
+
+    fn selector_label(&self, cx: &App) -> String {
+        match self.shell.screen {
+            Screen::Project => self
+                .workspace
+                .read(cx)
+                .active()
+                .map(|profile| profile.name.clone()),
+            Screen::Postgres if self.header_status(cx).is_some_and(|s| s.2) => {
+                Some("Manual connection".to_owned())
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| "Select a project".to_owned())
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let on_launch = self.shell.screen == Screen::Launch;
+        let divider = || div().w(px(1.)).h(px(20.)).flex_shrink_0().bg(theme.border);
+
+        let home = Button::new("home")
+            .ghost()
+            .px(px(space::S))
+            .accessibility_label("RustBase, open projects")
+            .on_click(cx.listener(|this, _, _, cx| this.show_launch(cx)))
+            .child(wordmark(cx));
+
+        let selector = {
+            let label = self.selector_label(cx);
+            h_flex()
+                .gap(px(space::S))
+                .items_center()
+                .min_w_0()
+                .child(
+                    Button::new("project-switcher")
+                        .ghost()
+                        .px(px(space::S))
+                        .accessibility_label(format!("Switch project. Current: {label}"))
+                        .tooltip(format!("Switch project ({SWITCHER_HINT})"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_switcher(window, cx)))
+                        .child(
+                            h_flex()
+                                .gap(px(space::S))
+                                .items_center()
+                                .child(icon(IconName::Database))
+                                .child(
+                                    div()
+                                        .max_w(px(240.))
+                                        .truncate()
+                                        .text_size(px(text::BODY))
+                                        .child(label),
+                                )
+                                .child(icon(IconName::ChevronDown)),
+                        ),
+                )
+                .child(Kbd::label(SWITCHER_HINT))
         };
 
-        Sidebar::new("sidebar")
-            .collapsed(self.shell.sidebar_collapsed)
-            .header(SidebarHeader::new().child(switcher))
-            .child(SidebarGroup::new("Project").child(
-                SidebarMenu::new().children(Section::PROJECT_SECTIONS.into_iter().map(&item)),
-            ))
+        let status = self.header_status(cx).map(|(tone, label, read_only)| {
+            let color = match tone {
+                Tone::Neutral => theme.muted_foreground,
+                other => other.color(cx),
+            };
+            h_flex()
+                .gap(px(space::S))
+                .items_center()
+                .text_size(px(text::BODY))
+                .child(dot(tone, cx))
+                .child(div().text_color(color).child(label))
+                .when(read_only, |row| {
+                    row.child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("· Read-only"),
+                    )
+                })
+        });
+
+        let accounts = Button::new("accounts")
+            .ghost()
+            .px(px(space::S))
+            .accessibility_label("Accounts")
+            .on_click(cx.listener(|this, _, _, cx| this.show_supabase(cx)))
             .child(
-                SidebarGroup::new("Connections").child(
-                    SidebarMenu::new()
-                        .child(item(Section::Supabase))
-                        .child(item(Section::Postgres)),
-                ),
+                h_flex()
+                    .gap(px(space::S))
+                    .items_center()
+                    .child(icon(IconName::User))
+                    .child(button_text("Accounts")),
+            );
+
+        let connect = Button::new("connect")
+            .px(px(space::M))
+            .accessibility_label("Connect")
+            .child(
+                h_flex()
+                    .gap(px(space::S))
+                    .items_center()
+                    .child(icon(IconName::Plus))
+                    .child(button_text("Connect")),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+                menu.menu("Connect Supabase", Box::new(ConnectSupabase))
+                    .menu("Connect PostgreSQL", Box::new(ConnectPostgres))
+            });
+
+        TitleBar::new()
+            .h(px(size::HEADER))
+            .pl(px(88.))
+            .pr(px(space::L))
+            .bg(theme.sidebar)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(space::L))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(space::M))
+                            .items_center()
+                            .min_w_0()
+                            .child(home)
+                            .when(!on_launch, |row| row.child(divider()).child(selector)),
+                    )
+                    .when(!on_launch, |row| {
+                        row.child(
+                            h_flex()
+                                .gap(px(space::M))
+                                .items_center()
+                                .flex_shrink_0()
+                                .children(status)
+                                .child(divider())
+                                .child(accounts)
+                                .child(connect),
+                        )
+                    }),
             )
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        TabBar::new("tabs")
-            .small()
-            .selected_index(self.shell.active_tab)
-            .children(
-                self.shell
-                    .tabs
-                    .iter()
-                    .map(|section| Tab::new().label(section.label())),
-            )
-            .on_click(cx.listener(|this, ix: &usize, _, cx| this.apply(cx, |s| s.select_tab(*ix))))
+    /// What a table chosen in the drawer tells the window.
+    fn drawer_open_callback(&self, pane: &Entity<PostgresPane>, cx: &mut Context<Self>) -> OnOpen {
+        let weak = cx.entity().downgrade();
+        let pane = pane.entity_id();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.drawer_choice(pane, window, cx));
+        })
     }
 
-    fn render_work_area(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        if self.shell.active_section() == Some(Section::Postgres) {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .size_full()
-                .children(self.postgres.clone())
-                .into_any_element();
-        }
-        if self.shell.active_section() == Some(Section::Supabase) {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .size_full()
-                .children(self.supabase.clone())
-                .into_any_element();
-        }
-        if self.shell.active_section() == Some(Section::Tables)
-            && let Some(profile) = self.workspace.read(cx).active()
-            && let Some(pane) = self.project_pane(&profile.id)
-        {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .size_full()
-                .child(pane)
-                .into_any_element();
-        }
-        if self.shell.active_section() == Some(Section::Tables) {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .size_full()
-                .child(self.grid.clone())
-                .into_any_element();
-        }
-        let context = match self.workspace.read(cx).active() {
-            Some(profile) => format!("{} · {}", profile.name, profile.host),
-            None => "No project selected".to_owned(),
+    /// The catalog sidebar, docked or in the drawer.
+    fn render_sidebar(
+        &self,
+        pane: &Entity<PostgresPane>,
+        drawer: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let on_open = drawer.then(|| self.drawer_open_callback(pane, cx));
+        let tables = pane.read(cx).table_count();
+        let list = pane.update(cx, |pane, pcx| pane.catalog(on_open, pcx));
+        v_flex()
+            .id("catalog-sidebar")
+            .track_focus(&self.sidebar_focus)
+            .when(drawer, |panel| panel.key_context(DRAWER_CONTEXT))
+            .when(drawer, |panel| {
+                panel.on_action(cx.listener(|this, _: &CloseDrawer, window, cx| {
+                    this.close_drawer(window, cx);
+                }))
+            })
+            .w(px(size::SIDEBAR))
+            .h_full()
+            .flex_shrink_0()
+            .min_h_0()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .px(px(space::L))
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(text::META))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child("Tables")
+                    .children(tables.map(|count| {
+                        div()
+                            .font_features(tabular_figures())
+                            .font_weight(FontWeight::NORMAL)
+                            .child(count.to_string())
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(list))
+    }
+
+    /// The compact bar under the header: the sidebar toggle, the open table
+    /// and the actions that apply to it.
+    fn render_toolbar(
+        &self,
+        pane: &Entity<PostgresPane>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let (status, table) = {
+            let pane = pane.read(cx);
+            (
+                pane.status(),
+                pane.open_table()
+                    .map(|(schema, name)| (schema.to_owned(), name.to_owned())),
+            )
         };
-        let body = match self.shell.active_section() {
-            Some(section) => v_flex()
-                .gap_2()
-                .child(div().text_xl().child(section.label()))
-                .child(div().text_color(theme.muted_foreground).child(context))
+        let open = self.shell.sidebar.open(self.shell.mode);
+        let toggle = Button::new("sidebar-toggle")
+            .ghost()
+            .icon(IconName::PanelLeft)
+            .accessibility_label(if open {
+                "Hide table list"
+            } else {
+                "Show table list"
+            })
+            .tooltip(format!(
+                "{} table list ({})",
+                if open { "Hide" } else { "Show" },
+                primary!("B")
+            ))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)));
+
+        let breadcrumb = match &table {
+            Some((schema, name)) => h_flex()
+                .gap(px(space::S))
+                .items_center()
+                .min_w_0()
+                .text_size(px(text::BODY))
                 .child(
                     div()
-                        .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(format!("Offline. Arrives in {}.", section.milestone())),
-                ),
-            None => v_flex().gap_2().child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child("No open tabs. Pick a section from the sidebar."),
-            ),
+                        .truncate()
+                        .child(schema.clone()),
+                )
+                .child(div().text_color(theme.muted_foreground).child("/"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(name.clone()),
+                )
+                .into_any_element(),
+            None => meta(cx).child("No table open").into_any_element(),
         };
 
-        div()
-            .flex_1()
-            .size_full()
-            .flex()
+        let action = |id: &'static str, label: &'static str, enabled: bool| {
+            Button::new(id)
+                .ghost()
+                .disabled(!enabled)
+                .accessibility_label(label)
+                .child(button_text(label))
+        };
+        let refresh = {
+            let pane = pane.clone();
+            Button::new("refresh")
+                .ghost()
+                .disabled(!status.can_refresh)
+                .accessibility_label("Refresh")
+                .on_click(move |_, window, cx| {
+                    pane.update(cx, |pane, cx| pane.refresh(window, cx));
+                })
+                .child(
+                    h_flex()
+                        .gap(px(space::S))
+                        .items_center()
+                        .child(icon(IconName::RefreshCw))
+                        .child(button_text("Refresh")),
+                )
+        };
+
+        h_flex()
+            .h(px(size::TOOLBAR))
+            .flex_shrink_0()
+            .px(px(space::L))
+            .gap(px(space::M))
             .items_center()
-            .justify_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(toggle)
+            .child(breadcrumb)
+            .child(div().flex_1())
+            .when(status.can_save, |bar| {
+                let pane = pane.clone();
+                bar.child(
+                    action("save-postgres-project", "Save as project", true).on_click(
+                        move |_, _, cx| pane.update(cx, |pane, cx| pane.request_save(cx)),
+                    ),
+                )
+            })
+            .when(status.can_disconnect, |bar| {
+                let pane = pane.clone();
+                bar.child(
+                    action(
+                        "disconnect-postgres",
+                        if status.busy { "Cancel" } else { "Disconnect" },
+                        true,
+                    )
+                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.close_session(cx))),
+                )
+            })
+            .child(refresh)
+    }
+
+    /// The bottom bar: how the session is secured, a note on the rows shown,
+    /// and where the page is.
+    fn render_footer(
+        &self,
+        pane: &Entity<PostgresPane>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let status = pane.read(cx).status();
+        let connection = match &status.connection {
+            Some(text) => text.clone(),
+            None => "Not connected".to_owned(),
+        };
+        let pages = status.pages.map(|pages| {
+            let nav = |id: &'static str,
+                       icon_name: IconName,
+                       label: &'static str,
+                       enabled: bool,
+                       forward: bool| {
+                let pane = pane.clone();
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .icon(icon_name)
+                    .disabled(!enabled)
+                    .accessibility_label(label)
+                    .on_click(move |_, window, cx| {
+                        pane.update(cx, |pane, cx| pane.step_page(forward, window, cx))
+                    })
+            };
+            h_flex()
+                .gap(px(space::S))
+                .items_center()
+                .font_features(tabular_figures())
+                .child(div().child(pages.label))
+                .when(pages.limit_reached, |row| {
+                    row.child("· Preview limit reached")
+                })
+                .when(pages.paged, |row| {
+                    row.child(nav(
+                        "postgres-previous",
+                        IconName::ChevronLeft,
+                        "Previous page",
+                        pages.can_go_back,
+                        false,
+                    ))
+                    .child(nav(
+                        "postgres-next",
+                        IconName::ChevronRight,
+                        "Next page",
+                        pages.can_go_forward,
+                        true,
+                    ))
+                })
+        });
+        let theme = cx.theme();
+        StatusBar::new()
+            .h(px(size::FOOTER))
+            .px(px(space::L))
             .bg(theme.background)
-            .child(body)
-            .into_any_element()
+            .text_size(px(text::META))
+            .left(
+                h_flex()
+                    .gap(px(space::S))
+                    .items_center()
+                    .child(icon(IconName::Lock).size(px(14.)))
+                    .child(connection),
+            )
+            .children(status.caption)
+            .when_some(pages, |bar, pages| bar.right(pages))
+    }
+
+    /// What fills the area right of the sidebar.
+    fn render_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fill = || div().flex_1().min_h_0().min_w_0().size_full();
+        match self.shell.screen {
+            Screen::Launch => fill().child(self.launch.clone()).into_any_element(),
+            Screen::Supabase => fill().children(self.supabase.clone()).into_any_element(),
+            Screen::Postgres => fill().children(self.postgres.clone()).into_any_element(),
+            Screen::Project => {
+                let pane = self
+                    .workspace
+                    .read(cx)
+                    .active()
+                    .and_then(|profile| self.project_pane(&profile.id));
+                fill().children(pane).into_any_element()
+            }
+            Screen::Synthetic => fill().children(self.grid.clone()).into_any_element(),
+        }
+    }
+
+    /// The drawer: the sidebar over a dimmed grid, below the header.
+    fn render_drawer(
+        &self,
+        pane: &Entity<PostgresPane>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        deferred(
+            div()
+                .id("drawer-scrim")
+                .absolute()
+                .top(px(size::HEADER))
+                .bottom(px(size::FOOTER))
+                .left_0()
+                .right_0()
+                .occlude()
+                .bg(black().opacity(0.18))
+                .on_click(cx.listener(|this, _, window, cx| this.close_drawer(window, cx)))
+                .child(
+                    div()
+                        .h_full()
+                        // Clicks inside the drawer must not reach the scrim.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.render_sidebar(pane, true, cx)),
+                ),
+        )
     }
 }
 
 impl Render for RustBase {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.shell.active_section() == Some(Section::Supabase) {
+        if self.shell.resize(window.viewport_size().width.as_f32()) {
+            self.layout_changed(window, cx);
+        }
+        if self.shell.screen == Screen::Supabase {
             self.ensure_supabase(window, cx);
         }
-        if self.shell.active_section() == Some(Section::Postgres) {
+        if self.shell.screen == Screen::Postgres {
             self.ensure_postgres(window, cx);
         }
-        // Closing the focused tab drops focus; take it back so shortcuts keep working.
+        // A closed drawer or changed screen can drop focus; take it back so
+        // shortcuts keep working.
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
         let theme = cx.theme().clone();
+        let browser = self.browser_pane(cx);
+        let mode = self.shell.mode;
+        let docked = browser.is_some() && self.shell.sidebar.docked(mode);
+        let drawer = browser.is_some() && self.shell.sidebar.drawer(mode);
 
-        h_flex()
+        let work = match &browser {
+            Some(pane) => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.render_toolbar(pane, cx))
+                .child(self.render_screen(cx))
+                .into_any_element(),
+            None => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.render_screen(cx))
+                .into_any_element(),
+        };
+
+        v_flex()
             .id("rustbase")
             .relative()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|this, _: &ToggleSidebar, _, cx| this.apply(cx, Shell::toggle_sidebar)),
-            )
-            .on_action(
-                cx.listener(|this, _: &NextTab, _, cx| this.apply(cx, |s| s.cycle_tab(true))),
-            )
-            .on_action(
-                cx.listener(|this, _: &PreviousTab, _, cx| this.apply(cx, |s| s.cycle_tab(false))),
-            )
-            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.apply(cx, Shell::close_tab)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                if this.browser_pane(cx).is_some() {
+                    this.toggle_sidebar(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
                 this.open_switcher(window, cx);
             }))
@@ -762,92 +1235,86 @@ impl Render for RustBase {
                     this.switch_project(&id, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ConnectSupabase, _, cx| this.show_supabase(cx)))
+            .on_action(cx.listener(|this, _: &ConnectPostgres, window, cx| {
+                this.show_postgres(window, cx);
+            }))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_sidebar(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    // Without this the column grows to the grid's full content
-                    // width and the table lays out every column.
-                    .min_w_0()
-                    .h_full()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .children(self.notice.clone().map(|notice| {
-                        Alert::warning("storage-notice", notice)
-                            .banner()
-                            .on_close(cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            }))
+            .text_size(px(text::BODY))
+            .child(self.render_header(cx))
+            .children(self.notice.clone().map(|notice| {
+                Alert::warning("storage-notice", notice)
+                    .banner()
+                    .on_close(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
                     }))
-                    .child(self.render_tabs(cx))
-                    .child(self.render_work_area(cx)),
+            }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .when_some(browser.clone().filter(|_| docked), |row, pane| {
+                        row.child(self.render_sidebar(&pane, false, cx))
+                    })
+                    .child(work),
             )
+            .when_some(browser.clone(), |root, pane| {
+                root.child(self.render_footer(&pane, cx))
+            })
+            .when_some(browser.filter(|_| drawer), |root, pane| {
+                root.child(self.render_drawer(&pane, cx))
+            })
             .children(self.render_switcher_overlay(cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Section, Shell};
+    use super::{Mode, Screen, Shell};
 
     #[test]
-    fn starts_on_tables() {
-        let shell = Shell::default();
-        assert_eq!(shell.active_section(), Some(Section::Tables));
-        assert!(!shell.sidebar_collapsed);
+    fn a_normal_launch_starts_on_the_project_screen_not_the_grid() {
+        let shell = Shell::new(Screen::Launch);
+        assert_eq!(shell.screen, Screen::Launch);
+        assert!(shell.sidebar.docked(Mode::Docked));
     }
 
     #[test]
-    fn open_reuses_existing_tab() {
-        let mut shell = Shell::default();
-        shell.open(Section::Sql);
-        shell.open(Section::Logs);
-        shell.open(Section::Sql);
-        assert_eq!(shell.tabs, [Section::Tables, Section::Sql, Section::Logs]);
-        assert_eq!(shell.active_section(), Some(Section::Sql));
+    fn showing_a_screen_replaces_the_last() {
+        let mut shell = Shell::new(Screen::Launch);
+        shell.show(Screen::Supabase);
+        assert_eq!(shell.screen, Screen::Supabase);
+        shell.show(Screen::Project);
+        assert_eq!(shell.screen, Screen::Project);
     }
 
     #[test]
-    fn cycle_wraps_both_ways() {
-        let mut shell = Shell::default();
-        shell.open(Section::Sql);
-        shell.open(Section::Auth);
-        shell.cycle_tab(true);
-        assert_eq!(shell.active_section(), Some(Section::Tables));
-        shell.cycle_tab(false);
-        assert_eq!(shell.active_section(), Some(Section::Auth));
-    }
-
-    #[test]
-    fn close_keeps_a_valid_selection() {
-        let mut shell = Shell::default();
-        shell.open(Section::Sql);
-        shell.close_tab();
-        assert_eq!(shell.active_section(), Some(Section::Tables));
-        shell.close_tab();
-        assert_eq!(shell.active_section(), None);
-        shell.close_tab();
-        shell.cycle_tab(true);
-        assert!(shell.tabs.is_empty());
-    }
-
-    #[test]
-    fn select_tab_ignores_out_of_range() {
-        let mut shell = Shell::default();
-        shell.select_tab(5);
-        assert_eq!(shell.active_tab, 0);
-    }
-
-    #[test]
-    fn toggle_sidebar_flips() {
-        let mut shell = Shell::default();
+    fn toggling_the_sidebar_follows_the_window_width() {
+        let mut shell = Shell::new(Screen::Project);
+        assert!(!shell.resize(1280.), "wide is where it starts");
         shell.toggle_sidebar();
-        assert!(shell.sidebar_collapsed);
+        assert!(!shell.sidebar.open(shell.mode), "collapsed");
+        assert!(shell.resize(900.), "crossed into the drawer layout");
+        assert!(!shell.sidebar.open(shell.mode), "drawer starts closed");
         shell.toggle_sidebar();
-        assert!(!shell.sidebar_collapsed);
+        assert!(shell.sidebar.drawer(shell.mode));
+        assert!(shell.resize(1280.));
+        assert!(
+            !shell.sidebar.open(shell.mode),
+            "widening drops the drawer and restores the collapsed dock"
+        );
+    }
+
+    #[test]
+    fn resizing_within_one_layout_changes_nothing() {
+        let mut shell = Shell::new(Screen::Project);
+        assert!(shell.resize(900.));
+        shell.toggle_sidebar();
+        assert!(!shell.resize(700.));
+        assert!(shell.sidebar.drawer(shell.mode), "still open");
     }
 }

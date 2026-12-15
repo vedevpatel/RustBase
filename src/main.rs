@@ -1,5 +1,7 @@
 mod app;
 mod grid;
+mod launch;
+mod layout;
 mod metrics;
 mod postgres;
 // Parts of the Management API client, store and cache are not used by the
@@ -7,6 +9,8 @@ mod postgres;
 #[allow(dead_code)]
 mod supabase;
 mod switcher;
+mod theme;
+mod ui;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -23,7 +27,7 @@ use metrics::Script;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Cloud, Database, KeyRound, ScrollText, Table, Users, WifiOff, X, Zap
+        Cloud, Database, KeyRound, Layers, Lock, ScrollText, Table, Users, WifiOff, X, Zap
     ]
 );
 
@@ -53,7 +57,7 @@ fn usage() -> ! {
     );
     #[cfg(feature = "trace")]
     eprintln!(
-        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench"
+        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench | shell-fixture"
     );
     std::process::exit(2);
 }
@@ -64,6 +68,8 @@ fn main() {
     let mut config = GridConfig::default();
     let mut metrics = metrics::Options::default();
     let mut empty = false;
+    // Any of --grid, --seed, --rows or --row asks for the seeded grid.
+    let mut grid_requested = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--empty" {
@@ -71,6 +77,7 @@ fn main() {
             continue;
         }
         let value = args.next().unwrap_or_else(|| usage());
+        grid_requested |= matches!(arg.as_str(), "--grid" | "--seed" | "--rows" | "--row");
         match arg.as_str() {
             "--grid" => config.workload = Workload::parse(&value).unwrap_or_else(|| usage()),
             "--seed" => config.seed = value.parse().unwrap_or_else(|_| usage()),
@@ -88,12 +95,17 @@ fn main() {
 
     // Scripted runs measure the app itself; they must not touch saved projects.
     let isolated = metrics.script.is_some();
+    // A normal launch opens the project screen. The seeded grid is for
+    // development and benchmarks: ask for it with a grid option, or run one of
+    // the scripts that measure it. `--empty` keeps the shell alone.
+    let synthetic = Script::opens_synthetic_grid(empty, grid_requested, metrics.script);
 
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx| {
             metrics::start(&metrics, launched, cx);
             gpui_kit::init(cx);
+            theme::Palette::light().apply(cx);
             app::bind_keys(cx);
 
             cx.on_action(|_: &app::Quit, cx| cx.quit());
@@ -104,16 +116,21 @@ fn main() {
             })
             .detach();
 
+            // The header draws the title bar, so the native window buttons sit
+            // in it and the app handles dragging.
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("RustBase".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(15.), px(17.))),
                 }),
+                app_owns_titlebar_drag: true,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(1280.), px(800.)),
                     cx,
                 ))),
+                window_min_size: Some(size(px(720.), px(480.))),
                 app_id: Some("rustbase".into()),
                 ..Default::default()
             };
@@ -125,18 +142,21 @@ fn main() {
             let supabase_pane = Rc::new(RefCell::new(None));
             #[cfg(feature = "trace")]
             let switcher_view = Rc::new(RefCell::new(None));
+            #[cfg(feature = "trace")]
+            let shell_view = Rc::new(RefCell::new(None));
             let task = gpui_kit::open_window(options, cx, {
                 let grid = grid.clone();
                 #[cfg(feature = "trace")]
-                let (postgres_pane, supabase_pane, switcher_view, script) = (
+                let (postgres_pane, supabase_pane, switcher_view, shell_view, script) = (
                     postgres_pane.clone(),
                     supabase_pane.clone(),
                     switcher_view.clone(),
+                    shell_view.clone(),
                     metrics.script,
                 );
                 move |window, cx| {
-                    let view = RustBase::view(config, empty, isolated, window, cx);
-                    *grid.borrow_mut() = Some(view.read(cx).grid().downgrade());
+                    let view = RustBase::view(config, synthetic, isolated, window, cx);
+                    *grid.borrow_mut() = view.read(cx).grid().map(Entity::downgrade);
                     #[cfg(feature = "trace")]
                     if script == Some(Script::SupabaseFixture) {
                         match supabase::pane::start_mock() {
@@ -160,6 +180,10 @@ fn main() {
                     ) {
                         view.update(cx, |view, cx| view.open_switcher_fixture(cx));
                         *switcher_view.borrow_mut() = Some(view.downgrade());
+                    }
+                    #[cfg(feature = "trace")]
+                    if script == Some(Script::ShellFixture) {
+                        *shell_view.borrow_mut() = Some(view.downgrade());
                     }
                     #[cfg(feature = "trace")]
                     if script == Some(Script::PostgresFixture) {
@@ -195,6 +219,10 @@ fn main() {
                             } else {
                                 switcher::run_fixture(view, handle, cx);
                             }
+                        }
+                        #[cfg(feature = "trace")]
+                        if let Some(view) = shell_view.borrow_mut().take() {
+                            app::run_shell_fixture(view, handle, cx);
                         }
                         #[cfg(feature = "trace")]
                         if let Some(pane) = postgres_pane.borrow_mut().take() {

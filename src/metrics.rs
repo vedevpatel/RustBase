@@ -8,6 +8,7 @@
 //! marker functions compile to nothing.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -38,9 +39,27 @@ pub enum Script {
     SwitcherFixture,
     #[cfg(feature = "trace")]
     SwitcherBench,
+    #[cfg(feature = "trace")]
+    ShellFixture,
 }
 
 impl Script {
+    /// Whether the script measures the seeded grid, so a launch with it opens
+    /// the grid instead of the project screen.
+    pub fn uses_synthetic_grid(self) -> bool {
+        matches!(
+            self,
+            Script::Launch | Script::Idle(_) | Script::Diagonal(..) | Script::Check
+        )
+    }
+
+    /// Whether a launch opens the seeded grid instead of the project screen.
+    /// `grid_requested` is any of `--grid`, `--seed`, `--rows` or `--row`;
+    /// `--empty` always keeps the shell alone.
+    pub fn opens_synthetic_grid(empty: bool, grid_requested: bool, script: Option<Self>) -> bool {
+        !empty && (grid_requested || script.is_some_and(Self::uses_synthetic_grid))
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         let mut parts = s.split(':');
         let name = parts.next()?;
@@ -59,6 +78,8 @@ impl Script {
             ("supabase-fixture", []) => Some(Script::SupabaseFixture),
             #[cfg(feature = "trace")]
             ("switcher-fixture", []) => Some(Script::SwitcherFixture),
+            #[cfg(feature = "trace")]
+            ("shell-fixture", []) => Some(Script::ShellFixture),
             #[cfg(feature = "trace")]
             ("switcher-bench", []) => Some(Script::SwitcherBench),
             ("idle", []) => Some(Script::Idle(60)),
@@ -191,15 +212,57 @@ pub fn counter(name: &'static str, value: f64) {
     let _ = (name, value);
 }
 
-/// Reports when the grid first built cells, then quits. Gives up after
-/// `frames` frames, for an empty grid.
+/// How long opening the local database and reading the saved projects took,
+/// both on the thread that creates the window.
+static STORAGE: OnceLock<(Duration, Duration)> = OnceLock::new();
+/// How long reading the cached catalogs into memory took, in the background.
+static WARM: OnceLock<Duration> = OnceLock::new();
+/// When the project list was first drawn.
+static LIST_DRAWN: OnceLock<Instant> = OnceLock::new();
+
+/// Records what `open_store` and `Workspace::load` cost at startup.
+pub fn storage_loaded(open: Duration, load: Duration) {
+    let _ = STORAGE.set((open, load));
+}
+
+/// Records how long the background cache read took.
+pub fn cache_warmed(took: Duration) {
+    let _ = WARM.set(took);
+}
+
+/// Called each time the project list is drawn; only the first counts.
+#[inline]
+pub fn list_drawn() {
+    if LIST_DRAWN.get().is_none() {
+        let _ = LIST_DRAWN.set(Instant::now());
+    }
+}
+
+/// Reports when the grid first built cells or the project list was first
+/// drawn, then quits. Gives up after `frames` frames, for an empty grid.
 fn wait_for_cells(launched: Instant, frames: u32, window: &mut Window, cx: &mut App) {
-    match crate::grid::first_cell_at() {
-        Some(at) => {
-            eprintln!(
-                "launch: first cells in {:?}",
-                at.saturating_duration_since(launched)
-            );
+    let cells = crate::grid::first_cell_at();
+    let list = LIST_DRAWN.get().copied();
+    match cells.or(list) {
+        Some(_) => {
+            if let Some(at) = cells {
+                eprintln!(
+                    "launch: first cells in {:?}",
+                    at.saturating_duration_since(launched)
+                );
+            }
+            if let Some(at) = list {
+                eprintln!(
+                    "launch: project list drawn in {:?}",
+                    at.saturating_duration_since(launched)
+                );
+            }
+            if let Some((open, load)) = STORAGE.get() {
+                eprintln!("launch: storage open {open:?}, workspace load {load:?}");
+            }
+            if let Some(took) = WARM.get() {
+                eprintln!("launch: cache warm {took:?}");
+            }
             cx.quit();
         }
         None if frames == 0 => cx.quit(),
@@ -244,6 +307,8 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         Script::SwitcherFixture => {}
         #[cfg(feature = "trace")]
         Script::SwitcherBench => {}
+        #[cfg(feature = "trace")]
+        Script::ShellFixture => {}
         Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on
@@ -833,5 +898,42 @@ mod tests {
         assert_eq!(Script::parse("launch:3"), None);
         assert_eq!(Script::parse("diagonal:x"), None);
         assert_eq!(Script::parse("spin"), None);
+    }
+
+    #[test]
+    fn a_normal_launch_opens_the_project_screen_not_the_grid() {
+        assert!(!Script::opens_synthetic_grid(false, false, None));
+    }
+
+    #[test]
+    fn grid_options_and_benchmark_scripts_still_open_the_grid() {
+        // `--grid`, `--seed`, `--rows` or `--row` on their own.
+        assert!(Script::opens_synthetic_grid(false, true, None));
+        // The scripts that measure the grid need no option.
+        for script in ["launch", "idle:5", "diagonal:5", "check"] {
+            let script = Script::parse(script);
+            assert!(Script::opens_synthetic_grid(false, false, script));
+        }
+    }
+
+    #[test]
+    fn scripts_for_other_screens_do_not_open_the_grid() {
+        for script in ["postgres-fixture", "supabase-fixture", "switcher-fixture"] {
+            let script = Script::parse(script);
+            assert!(
+                !Script::opens_synthetic_grid(false, false, script),
+                "{script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_keeps_the_shell_alone_whatever_else_is_asked() {
+        assert!(!Script::opens_synthetic_grid(true, true, None));
+        assert!(!Script::opens_synthetic_grid(
+            true,
+            false,
+            Some(Script::Launch)
+        ));
     }
 }
