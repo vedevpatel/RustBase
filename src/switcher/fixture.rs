@@ -289,6 +289,14 @@ impl Fixture {
         check(back == first, "Up did not return to the first row")?;
         let wrapped = self.key("up", cx).await?.selected;
         check(wrapped != first, "Up from the first row did not wrap")?;
+        let again = self.key("down", cx).await?.selected;
+        check(again == first, "Down from the last row did not wrap")?;
+
+        // Ctrl-N and Ctrl-P do the same.
+        let next = self.key("ctrl-n", cx).await?.selected;
+        check(next == second, "Ctrl-N did not move down")?;
+        let previous = self.key("ctrl-p", cx).await?.selected;
+        check(previous == first, "Ctrl-P did not move up")?;
 
         // Escape closes it and leaves the project alone.
         let state = self.key("escape", cx).await?;

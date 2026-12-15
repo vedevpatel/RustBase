@@ -58,6 +58,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("w"), CloseTab, Some(CONTEXT)),
         KeyBinding::new(primary!("shift-p"), NextProject, Some(CONTEXT)),
         KeyBinding::new(primary!("k"), OpenSwitcher, Some(CONTEXT)),
+        // The switcher treats these as its own Up and Down.
+        KeyBinding::new(
+            "ctrl-n",
+            gpui_kit::component::input::MoveDown,
+            Some("Switcher"),
+        ),
+        KeyBinding::new(
+            "ctrl-p",
+            gpui_kit::component::input::MoveUp,
+            Some("Switcher"),
+        ),
     ]);
 }
 
