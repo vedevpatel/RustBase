@@ -70,7 +70,7 @@ pub(super) fn runtime() -> Result<&'static Runtime, String> {
         .map_err(|_| "Could not start PostgreSQL workers.".into())
 }
 
-pub(super) struct Endpoint {
+pub(crate) struct Endpoint {
     pub host: String,
     pub port: u16,
     pub database: String,
