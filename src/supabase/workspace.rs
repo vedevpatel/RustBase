@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::cache::{Cache, CatalogSnapshot, View};
+use super::management::Discovery;
 use super::store::{Account, Profile, Store, StoreError};
 
 const BACKOFF_BASE_SECS: i64 = 2;
@@ -170,10 +171,6 @@ impl Workspace {
         &self.cache
     }
 
-    pub fn store(&self) -> &Arc<Store> {
-        &self.store
-    }
-
     pub fn accounts(&self) -> &[Account] {
         &self.accounts
     }
@@ -237,6 +234,14 @@ impl Workspace {
     pub fn due_reconnects(&self, now: i64) -> Option<&Profile> {
         let profile = self.active()?;
         self.link(&profile.id).due(now).then_some(profile)
+    }
+
+    /// Stores the organizations and projects an account's token can see.
+    /// Applies only to that account, and only while it still exists.
+    pub fn record_discovery(&self, account_id: &str, discovery: Discovery) -> bool {
+        self.cache
+            .begin_refresh::<Discovery>(account_id, true)
+            .is_some_and(|refresh| refresh.finish(Ok(discovery)))
     }
 
     /// Stores the tables seen over a live connection for the next launch and
@@ -345,6 +350,45 @@ mod tests {
             }],
             truncated: false,
         }
+    }
+
+    #[test]
+    fn discovery_is_kept_per_account_and_only_while_the_account_exists() {
+        use crate::supabase::management::{Organization, Project};
+
+        let mut ws = workspace();
+        let first = ws.add_account("First").unwrap();
+        let second = ws.add_account("Second").unwrap();
+        let discovery = |slug: &str| Discovery {
+            organizations: vec![Organization {
+                slug: slug.into(),
+                name: slug.into(),
+            }],
+            projects: vec![Project {
+                project_ref: "aaaaaaaaaaaaaaaaaaaa".into(),
+                name: slug.into(),
+                organization_slug: slug.into(),
+                region: "us-east-1".into(),
+                status: "ACTIVE_HEALTHY".into(),
+                is_branch: false,
+            }],
+            inaccessible: vec![],
+            truncated: false,
+        };
+        assert!(ws.record_discovery(&first.id, discovery("one")));
+        assert!(ws.record_discovery(&second.id, discovery("two")));
+        let seen = |ws: &Workspace, id: &str| {
+            ws.cache()
+                .view::<Discovery>(id)
+                .value
+                .map(|value| value.organizations[0].slug.clone())
+        };
+        assert_eq!(seen(&ws, &first.id).as_deref(), Some("one"));
+        assert_eq!(seen(&ws, &second.id).as_deref(), Some("two"));
+
+        ws.remove_account(&first.id).unwrap();
+        assert_eq!(seen(&ws, &first.id), None);
+        assert_eq!(seen(&ws, &second.id).as_deref(), Some("two"));
     }
 
     #[test]

@@ -1,8 +1,12 @@
+pub mod accounts;
 pub mod cache;
 pub mod credentials;
 pub mod keychain;
 pub mod management;
-#[cfg(test)]
+pub mod pane;
+// Also built for the native fixtures, which serve canned API responses.
+#[cfg(any(test, feature = "trace"))]
+#[allow(dead_code)]
 mod mock;
 pub mod store;
 pub mod token;

@@ -152,12 +152,12 @@ fn structural_kind(err: &tokio_postgres::Error) -> Option<ConnectKind> {
     None
 }
 
-pub(super) fn runtime() -> Result<&'static Runtime, String> {
+pub(crate) fn runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
             Builder::new_multi_thread()
-                .thread_name("rustbase-postgres")
+                .thread_name("rustbase-io")
                 .worker_threads(2)
                 .enable_all()
                 .build()

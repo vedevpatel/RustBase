@@ -1,0 +1,468 @@
+//! Native-window check for the Supabase section, against a local mock of the
+//! Management API and an in-memory keychain. It reaches no hosted project and
+//! writes nothing to the OS keychain.
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+
+use super::{Mode, SupabasePane, TokenState};
+use crate::supabase::cache::Problem;
+use crate::supabase::credentials::TokenVault;
+use crate::supabase::keychain::AppSecrets;
+use crate::supabase::management::Discovery;
+use crate::supabase::mock::{MockApi, Reply};
+
+const AAA: &str = "aaaaaaaaaaaaaaaaaaaa";
+const BBB: &str = "bbbbbbbbbbbbbbbbbbbb";
+const CCC: &str = "cccccccccccccccccccc";
+
+fn organizations() -> Reply {
+    Reply::json(
+        r#"[{"id":"o1","slug":"acme","name":"Acme"},{"id":"o2","slug":"hobby","name":"Hobby"}]"#,
+    )
+}
+
+fn projects(entries: &[(&str, &str)]) -> Reply {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|(reference, name)| {
+            format!(
+                r#"{{"ref":"{reference}","name":"{name}","cloud_provider":"AWS","region":"us-east-1","is_branch":false,"status":"ACTIVE_HEALTHY","inserted_at":"2025-01-01T00:00:00Z","databases":[]}}"#
+            )
+        })
+        .collect();
+    Reply::json(&format!(
+        r#"{{"projects":[{}],"pagination":{{"count":{},"limit":100,"offset":0}}}}"#,
+        items.join(","),
+        entries.len()
+    ))
+}
+
+fn detail(reference: &str, name: &str, org: &str) -> Reply {
+    Reply::json(&format!(
+        r#"{{"ref":"{reference}","name":"{name}","organization_slug":"{org}","status":"ACTIVE_HEALTHY","database":{{"host":"localhost","version":"17.6.1"}}}}"#
+    ))
+}
+
+/// Starts the mock API. Keep the value alive for the length of the run.
+pub fn start_mock() -> Result<MockApi, String> {
+    let runtime = crate::postgres::runtime()?;
+    Ok(runtime.block_on(MockApi::start(vec![
+        ("/v1/organizations", organizations()),
+        (
+            "/v1/organizations/acme/projects",
+            projects(&[(AAA, "Billing"), (BBB, "Analytics")]),
+        ),
+        (
+            "/v1/organizations/hobby/projects",
+            projects(&[(CCC, "Blog")]),
+        ),
+        (
+            &format!("/v1/projects/{AAA}"),
+            detail(AAA, "Billing", "acme"),
+        ),
+        (
+            &format!("/v1/projects/{BBB}"),
+            detail(BBB, "Analytics", "acme"),
+        ),
+        (&format!("/v1/projects/{CCC}"), detail(CCC, "Blog", "hobby")),
+    ])))
+}
+
+pub fn run_fixture(
+    pane: WeakEntity<SupabasePane>,
+    api: MockApi,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let fixture = Fixture { pane, api, window };
+    cx.spawn(async move |cx| {
+        match fixture.run(cx).await {
+            Ok(()) => eprintln!(
+                "supabase fixture: sign-in, discovery, offline, rejected token, add, failed and retried removal, removal during a refresh"
+            ),
+            Err(error) => {
+                eprintln!("supabase fixture failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
+struct Fixture {
+    pane: WeakEntity<SupabasePane>,
+    api: MockApi,
+    window: AnyWindowHandle,
+}
+
+impl Fixture {
+    fn update<T>(
+        &self,
+        cx: &mut AsyncApp,
+        update: impl FnOnce(&mut SupabasePane, &mut Window, &mut Context<SupabasePane>) -> T,
+    ) -> Result<T, String> {
+        cx.update_window(self.window, |_, window, cx| {
+            self.pane.update(cx, |pane, cx| update(pane, window, cx))
+        })
+        .and_then(|result| result)
+        .map_err(|_| "The Supabase fixture window closed.".into())
+    }
+
+    async fn wait_for<T>(
+        &self,
+        cx: &mut AsyncApp,
+        label: &str,
+        ready: impl Fn(&SupabasePane, &App) -> Option<T>,
+    ) -> Result<T, String> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if let Some(value) = self.update(cx, |pane, _, cx| ready(pane, cx))? {
+                return Ok(value);
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(5))
+                .await;
+        }
+        Err(format!("Timed out waiting for {label}."))
+    }
+
+    async fn submit(&self, cx: &mut AsyncApp, token: &str) -> Result<(), String> {
+        self.update(cx, |pane, window, cx| {
+            pane.token_input
+                .update(cx, |input, cx| input.set_value(token, window, cx));
+            pane.submit_token(window, cx);
+        })?;
+        self.wait_for(cx, "the token check to finish", |pane, _| {
+            pane.signing_in.is_none().then_some(())
+        })
+        .await
+    }
+
+    fn error(&self, cx: &mut AsyncApp) -> Result<Option<String>, String> {
+        self.update(cx, |pane, _, _| pane.signin_error.clone())
+    }
+
+    fn accounts(&self, cx: &mut AsyncApp) -> Result<usize, String> {
+        self.update(cx, |pane, _, cx| pane.workspace.read(cx).accounts().len())
+    }
+
+    fn view(&self, cx: &mut AsyncApp) -> Result<Option<(usize, Option<Problem>)>, String> {
+        self.update(cx, |pane, _, cx| {
+            let id = pane.account.clone()?;
+            let view = pane.cache(cx).view::<Discovery>(&id);
+            Some((
+                view.value.map_or(0, |value| value.projects.len()),
+                view.problem,
+            ))
+        })
+    }
+
+    async fn run(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        cx.background_executor()
+            .timer(Duration::from_millis(200))
+            .await;
+        let good = format!("sbp_{}", "c3".repeat(20));
+
+        // A new install starts at sign-in.
+        if !self.update(cx, |pane, _, _| matches!(pane.mode, Mode::SignIn { .. }))? {
+            return Err("A fresh install did not start at sign-in.".into());
+        }
+
+        // A malformed token is refused before any request.
+        self.submit(cx, "has a space").await?;
+        let error = self.error(cx)?.ok_or("A malformed token was accepted.")?;
+        if !error.contains("spaces") || !self.api.requests().is_empty() {
+            return Err(format!("A malformed token reached the network: {error}"));
+        }
+
+        // Rejected and under-scoped tokens leave no account behind.
+        self.api.set("/v1/organizations", Reply::status(401));
+        self.submit(cx, &good).await?;
+        let error = self.error(cx)?.ok_or("A rejected token was accepted.")?;
+        if !error.contains("rejected") || self.accounts(cx)? != 0 {
+            return Err(format!("A rejected token was handled wrongly: {error}"));
+        }
+        self.api.set("/v1/organizations", Reply::status(403));
+        self.submit(cx, &good).await?;
+        let error = self
+            .error(cx)?
+            .ok_or("An under-scoped token was accepted.")?;
+        if !error.contains("read access") || self.accounts(cx)? != 0 {
+            return Err(format!(
+                "An under-scoped token was handled wrongly: {error}"
+            ));
+        }
+        if !self.update(cx, |pane, _, _| memory_keys(pane).is_empty())? {
+            return Err("A failed sign-in stored a token.".into());
+        }
+
+        // A good token creates the account and shows the list.
+        self.api.set("/v1/organizations", organizations());
+        self.submit(cx, &good).await?;
+        if let Some(error) = self.error(cx)? {
+            return Err(format!("A good token failed: {error}"));
+        }
+        self.wait_for(cx, "the project list", |pane, cx| {
+            let id = pane.account.clone()?;
+            let projects = pane.cache(cx).view::<Discovery>(&id).value?.projects.len();
+            (projects == 3 && matches!(pane.mode, Mode::Browse)).then_some(())
+        })
+        .await?;
+        let sent = self
+            .api
+            .requests()
+            .iter()
+            .any(|request| request.header("authorization") == Some(&format!("Bearer {good}")));
+        if !sent || self.accounts(cx)? != 1 {
+            return Err(
+                "The token was not sent as a bearer token, or no account was saved.".into(),
+            );
+        }
+        let stored = self.update(cx, |pane, _, _| memory_keys(pane).len())?;
+        if stored != 1 {
+            return Err(format!("Expected one stored token, found {stored}."));
+        }
+        let label = self.update(cx, |pane, _, cx| pane.account(cx).map(|a| a.label))?;
+        if label.as_deref() != Some("Acme +1") {
+            return Err(format!("Unexpected account label {label:?}."));
+        }
+
+        // Search narrows by name and organization.
+        let shown = self.update(cx, |pane, window, cx| {
+            pane.search
+                .update(cx, |input, cx| input.set_value("blog", window, cx));
+            let id = pane.account.clone().unwrap();
+            let discovery = pane.cache(cx).view::<Discovery>(&id).value.unwrap();
+            crate::supabase::accounts::groups(&discovery, "blog", &Default::default())
+                .iter()
+                .map(|group| group.rows.len())
+                .sum::<usize>()
+        })?;
+        if shown != 1 {
+            return Err(format!("Search for \"blog\" matched {shown} projects."));
+        }
+
+        // Adding a project looks up its address and saves a profile.
+        let target = self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone().unwrap();
+            let discovery = pane.cache(cx).view::<Discovery>(&id).value.unwrap();
+            let project = discovery
+                .projects
+                .iter()
+                .find(|project| project.project_ref == CCC)
+                .cloned()
+                .unwrap();
+            pane.open_add(project, window, cx);
+        });
+        target?;
+        self.wait_for(cx, "the database address", |pane, cx| {
+            let add = pane.add.as_ref()?;
+            (add.loading.is_none() && add.host.read(cx).value() == "localhost").then_some(())
+        })
+        .await?;
+        // For taking screenshots: keep the window as it is for a while.
+        if let Some(seconds) = std::env::var("RUSTBASE_FIXTURE_HOLD")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            self.update(cx, |pane, window, cx| {
+                pane.search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                cx.notify();
+            })?;
+            cx.background_executor()
+                .timer(Duration::from_secs(seconds))
+                .await;
+        }
+        self.update(cx, |pane, window, cx| {
+            let add = pane.add.as_ref().unwrap();
+            add.password
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            pane.save_add(window, cx);
+        })?;
+        self.wait_for(cx, "the saved connection", |pane, cx| {
+            let workspace = pane.workspace.read(cx);
+            let profile = workspace.profiles().first()?;
+            (workspace.profiles().len() == 1
+                && profile.project_ref.as_deref() == Some(CCC)
+                && profile.account_id == pane.account
+                && profile.host == "localhost"
+                && pane.add.is_none())
+            .then_some(())
+        })
+        .await?;
+
+        // Offline: the list stays, with the reason. Back online: it clears.
+        self.update(cx, |pane, _, cx| {
+            pane.api_base = "http://127.0.0.1:9".into();
+            pane.refresh(true, cx);
+        })?;
+        self.wait_for(cx, "the offline state", |pane, cx| {
+            let id = pane.account.clone()?;
+            let view = pane.cache(cx).view::<Discovery>(&id);
+            (view.problem == Some(Problem::Offline) && view.value.is_some()).then_some(())
+        })
+        .await?;
+        let base = self.api.base();
+        self.update(cx, |pane, _, cx| {
+            pane.api_base = base;
+            pane.refresh(true, cx);
+        })?;
+        self.wait_for(cx, "reconnecting", |pane, cx| {
+            let id = pane.account.clone()?;
+            (pane.cache(cx).view::<Discovery>(&id).problem.is_none()).then_some(())
+        })
+        .await?;
+        if self.view(cx)?.map(|(count, _)| count) != Some(3) {
+            return Err("The list changed across an offline period.".into());
+        }
+
+        // A revoked token keeps the list and asks for a new one.
+        self.api.set("/v1/organizations", Reply::status(401));
+        self.update(cx, |pane, _, cx| pane.refresh(true, cx))?;
+        self.wait_for(cx, "the rejected-token state", |pane, cx| {
+            let id = pane.account.clone()?;
+            let view = pane.cache(cx).view::<Discovery>(&id);
+            (view.problem == Some(Problem::NeedsToken) && view.value.is_some()).then_some(())
+        })
+        .await?;
+        self.api.set("/v1/organizations", organizations());
+        let renewed = format!("sbp_{}", "d4".repeat(20));
+        self.submit(cx, &renewed).await?;
+        self.wait_for(cx, "the renewed token", |pane, cx| {
+            let id = pane.account.clone()?;
+            (pane.cache(cx).view::<Discovery>(&id).problem.is_none()
+                && pane.token_state() == TokenState::Ready)
+                .then_some(())
+        })
+        .await?;
+        if self.accounts(cx)? != 1 {
+            return Err("Replacing a token created another account.".into());
+        }
+        let saved = self.update(cx, |pane, _, _| {
+            let id = pane.account.clone().unwrap();
+            let secrets = pane.secrets.clone();
+            (id, secrets)
+        })?;
+        let (id, secrets) = saved;
+        let token = TokenVault::new(secrets)
+            .load(&id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("The renewed token was not stored.")?;
+        if token.expose() != renewed {
+            return Err("The stored token is not the renewed one.".into());
+        }
+
+        // A keychain that refuses to delete the token keeps the account, says
+        // why, and removing again retries.
+        set_fail_delete(self, cx, true)?;
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
+        }
+        let notice = self
+            .wait_for(cx, "the keychain failure notice", |pane, _| {
+                pane.removing
+                    .is_none()
+                    .then(|| pane.notice.clone())
+                    .flatten()
+            })
+            .await?;
+        let kept = self.update(cx, |pane, _, cx| {
+            (
+                pane.workspace.read(cx).accounts().len(),
+                memory_keys(pane).len(),
+                pane.account.is_some(),
+                matches!(pane.mode, Mode::Browse),
+            )
+        })?;
+        if !notice.contains("not removed") || kept != (1, 1, true, true) {
+            return Err(format!(
+                "A failed token deletion was handled wrongly: {notice:?} {kept:?}"
+            ));
+        }
+        set_fail_delete(self, cx, false)?;
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
+        }
+        self.wait_for(cx, "the account to be removed", |pane, cx| {
+            let workspace = pane.workspace.read(cx);
+            (workspace.accounts().is_empty()
+                && workspace.profiles().is_empty()
+                && memory_keys(pane).is_empty()
+                && pane.notice.is_none()
+                && matches!(pane.mode, Mode::SignIn { .. }))
+            .then_some(())
+        })
+        .await?;
+
+        // Removing an account while its request is still pending leaves
+        // nothing behind once the answer would have arrived.
+        self.submit(cx, &good).await?;
+        self.wait_for(cx, "the second account's list", |pane, cx| {
+            let id = pane.account.clone()?;
+            (pane.cache(cx).view::<Discovery>(&id).value.is_some()).then_some(())
+        })
+        .await?;
+        let id = self.update(cx, |pane, _, _| pane.account.clone().unwrap())?;
+        self.api.set(
+            "/v1/organizations",
+            organizations().delayed(Duration::from_millis(800)),
+        );
+        self.update(cx, |pane, _, cx| pane.refresh(true, cx))?;
+        self.wait_for(cx, "the pending refresh", |pane, _| {
+            pane.refreshing.is_some().then_some(())
+        })
+        .await?;
+        for _ in 0..2 {
+            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
+        }
+        self.wait_for(cx, "the removal during a refresh", |pane, cx| {
+            let workspace = pane.workspace.read(cx);
+            (workspace.accounts().is_empty()
+                && memory_keys(pane).is_empty()
+                && matches!(pane.mode, Mode::SignIn { .. }))
+            .then_some(())
+        })
+        .await?;
+        // Well past the delayed reply.
+        cx.background_executor()
+            .timer(Duration::from_millis(1200))
+            .await;
+        let left = self.update(cx, |pane, _, cx| {
+            (
+                pane.workspace.read(cx).accounts().len(),
+                pane.workspace.read(cx).profiles().len(),
+                memory_keys(pane).len(),
+                pane.tokens.len(),
+                pane.refreshing.is_some(),
+                pane.cache(cx).view::<Discovery>(&id).value.is_some(),
+            )
+        })?;
+        if left != (0, 0, 0, 0, false, false) {
+            return Err(format!(
+                "A pending refresh left state behind after removal: {left:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn set_fail_delete(fixture: &Fixture, cx: &mut AsyncApp, fail: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .fail_delete
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+}
+
+fn memory_keys(pane: &SupabasePane) -> Vec<String> {
+    match &*pane.secrets {
+        AppSecrets::Memory(memory) => memory.keys(),
+        AppSecrets::Os(_) => vec!["os keychain".into()],
+    }
+}

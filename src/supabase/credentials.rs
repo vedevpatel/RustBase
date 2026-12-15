@@ -42,6 +42,18 @@ pub trait SecretStore {
     async fn delete(&self, key: &str) -> Result<(), SecretError>;
 }
 
+impl<S: SecretStore> SecretStore for std::rc::Rc<S> {
+    async fn read(&self, key: &str) -> Result<Option<(String, Secret)>, SecretError> {
+        (**self).read(key).await
+    }
+    async fn write(&self, key: &str, owner: &str, secret: &[u8]) -> Result<(), SecretError> {
+        (**self).write(key, owner, secret).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), SecretError> {
+        (**self).delete(key).await
+    }
+}
+
 fn token_key(account_id: &str) -> String {
     // Length-prefixed like the PostgreSQL password keys, so no account id
     // can be crafted to collide with another entry.
@@ -87,7 +99,8 @@ impl<S: SecretStore> TokenVault<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "trace"))]
+#[allow(dead_code)]
 pub mod memory {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -99,6 +112,8 @@ pub mod memory {
     pub struct MemorySecrets {
         entries: Mutex<HashMap<String, (String, Vec<u8>)>>,
         pub unavailable: std::sync::atomic::AtomicBool,
+        /// Only deletion fails, as when the keychain refuses to remove an item.
+        pub fail_delete: std::sync::atomic::AtomicBool,
     }
 
     impl MemorySecrets {
@@ -137,6 +152,9 @@ pub mod memory {
 
         async fn delete(&self, key: &str) -> Result<(), SecretError> {
             self.check()?;
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(SecretError::Unavailable);
+            }
             self.entries.lock().unwrap().remove(key);
             Ok(())
         }
@@ -235,5 +253,30 @@ mod tests {
             vault.load("a1").await.unwrap().unwrap().expose(),
             "sbp_first"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_deletion_keeps_the_token_and_can_be_retried() {
+        let secrets = MemorySecrets::default();
+        let vault = TokenVault::new(&secrets);
+        vault.save("a1", &token("sbp_first")).await.unwrap();
+
+        secrets.fail_delete.store(true, Ordering::SeqCst);
+        assert_eq!(
+            vault.forget("a1").await.unwrap_err(),
+            SecretError::Unavailable
+        );
+        // Nothing was lost by the failure: the token is still there to use.
+        assert_eq!(
+            vault.load("a1").await.unwrap().unwrap().expose(),
+            "sbp_first"
+        );
+
+        secrets.fail_delete.store(false, Ordering::SeqCst);
+        vault.forget("a1").await.unwrap();
+        assert!(vault.load("a1").await.unwrap().is_none());
+        // Forgetting what is already gone is not an error, so a retry after a
+        // partly finished attempt succeeds.
+        vault.forget("a1").await.unwrap();
     }
 }

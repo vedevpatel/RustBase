@@ -28,7 +28,7 @@ dirs = "6"
 [features]
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
 # also run without instrumentation.
-trace = ["dep:gpui-pre"]
+trace = ["dep:gpui-pre", "tokio/net", "tokio/io-util"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
