@@ -1003,6 +1003,17 @@ impl PostgresPane {
 
 impl Render for PostgresPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(id) = &self.profile_id {
+            // Names this project and the tables on screen, so a benchmark can
+            // tell the right content from any other frame.
+            crate::metrics::drawn(|| {
+                let tables = match &self.session {
+                    Some(session) => session.tables.len(),
+                    None => self.saved.as_ref().map_or(0, |s| s.snapshot.tables.len()),
+                };
+                format!("project|{id}|{tables}")
+            });
+        }
         let content = match &self.session {
             Some(session) => self.render_session(session, cx).into_any_element(),
             None if self.profile_id.is_some() && !self.editing => {

@@ -36,6 +36,8 @@ pub enum Script {
     SupabaseFixture,
     #[cfg(feature = "trace")]
     SwitcherFixture,
+    #[cfg(feature = "trace")]
+    SwitcherBench,
 }
 
 impl Script {
@@ -57,6 +59,8 @@ impl Script {
             ("supabase-fixture", []) => Some(Script::SupabaseFixture),
             #[cfg(feature = "trace")]
             ("switcher-fixture", []) => Some(Script::SwitcherFixture),
+            #[cfg(feature = "trace")]
+            ("switcher-bench", []) => Some(Script::SwitcherBench),
             ("idle", []) => Some(Script::Idle(60)),
             ("idle", [secs]) => Some(Script::Idle(*secs)),
             ("diagonal", []) => Some(Script::Diagonal(60, 0)),
@@ -107,6 +111,76 @@ pub fn mark(name: &str) {
 #[cfg(feature = "trace")]
 pub fn mark_at(name: &str, at: Instant) {
     recorder::mark_at(name, at);
+}
+
+/// Asks for a marker named `name` the next time a view reports a drawn key
+/// that starts with `prefix`. Lets a benchmark time an input until the frame
+/// that shows the right content, not just any frame.
+#[cfg(feature = "trace")]
+pub fn arm_drawn(name: &str, prefix: String) {
+    expect::arm(name, prefix);
+}
+
+/// Whether an armed marker is still waiting for its frame.
+#[cfg(feature = "trace")]
+pub fn drawn_pending() -> bool {
+    expect::pending()
+}
+
+/// Drops an armed marker that no frame answered, so it cannot fire late and
+/// be paired with a later input.
+#[cfg(feature = "trace")]
+pub fn disarm_drawn() {
+    expect::disarm();
+}
+
+/// Called from `render` with a key naming what the view is about to draw.
+/// Does nothing unless a benchmark armed a matching marker.
+#[inline(always)]
+pub fn drawn(key: impl FnOnce() -> String) {
+    #[cfg(feature = "trace")]
+    expect::drawn(key);
+    #[cfg(not(feature = "trace"))]
+    let _ = key;
+}
+
+#[cfg(feature = "trace")]
+mod expect {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static WANTED: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+    pub fn arm(name: &str, prefix: String) {
+        *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name.to_owned(), prefix));
+        ARMED.store(true, Ordering::Release);
+    }
+
+    pub fn pending() -> bool {
+        ARMED.load(Ordering::Acquire)
+    }
+
+    pub fn disarm() {
+        *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ARMED.store(false, Ordering::Release);
+    }
+
+    pub fn drawn(key: impl FnOnce() -> String) {
+        if !ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let key = key();
+        let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        if wanted
+            .as_ref()
+            .is_some_and(|(_, prefix)| key.starts_with(prefix.as_str()))
+            && let Some((name, _)) = wanted.take()
+        {
+            ARMED.store(false, Ordering::Release);
+            super::mark(&name);
+        }
+    }
 }
 
 /// A sample of a named value over time, such as the first visible row.
@@ -168,6 +242,8 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         Script::SupabaseFixture => {}
         #[cfg(feature = "trace")]
         Script::SwitcherFixture => {}
+        #[cfg(feature = "trace")]
+        Script::SwitcherBench => {}
         Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on
