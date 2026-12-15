@@ -1,5 +1,7 @@
 mod browser;
 mod connection;
+#[cfg(test)]
+mod workloads;
 
 #[cfg(feature = "trace")]
 pub use browser::run_fixture;

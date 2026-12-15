@@ -8,11 +8,14 @@ use super::management::{ApiError, Discovery, Organization, Project, ProjectDetai
 use super::store::{Account, Profile};
 use crate::postgres::Endpoint;
 
-/// The API address. `RUSTBASE_SUPABASE_API` points it at a local mock; the
-/// client still refuses anything but HTTPS or loopback.
+/// The API address for the running app: always the official one.
+///
+/// There is deliberately no environment or setting that changes it. A mock
+/// endpoint is passed in by the native fixtures (`open_supabase_fixture`), which
+/// run against an in-memory keychain and fake tokens, so a real personal access
+/// token is never sent anywhere else.
 pub fn api_base() -> String {
-    std::env::var("RUSTBASE_SUPABASE_API")
-        .unwrap_or_else(|_| super::management::DEFAULT_BASE.into())
+    super::management::DEFAULT_BASE.into()
 }
 
 /// One line saying what happened and one saying what to do about it.
@@ -148,6 +151,17 @@ pub fn status_note(project: &Project) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_running_app_ignores_an_environment_override() {
+        // Nothing else reads this variable, so setting it cannot race another test.
+        // SAFETY: single-threaded access to a variable no other code uses.
+        unsafe { std::env::set_var("RUSTBASE_SUPABASE_API", "http://127.0.0.1:1") };
+        let base = api_base();
+        unsafe { std::env::remove_var("RUSTBASE_SUPABASE_API") };
+        assert_eq!(base, "https://api.supabase.com");
+        assert_eq!(base, crate::supabase::management::DEFAULT_BASE);
+    }
 
     fn project(name: &str, reference: &str, org: &str, branch: bool) -> Project {
         Project {
