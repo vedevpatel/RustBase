@@ -107,6 +107,19 @@ fn sqlstate_kind(code: &str) -> ConnectKind {
     }
 }
 
+/// The error came from the socket, before any server answered.
+fn is_unreachable(err: &tokio_postgres::Error) -> bool {
+    err.code().is_none() && {
+        let mut source = std::error::Error::source(err);
+        let mut io = false;
+        while let Some(cause) = source {
+            io |= cause.is::<std::io::Error>();
+            source = cause.source();
+        }
+        io
+    }
+}
+
 /// What the error's structure says, or `None` when it says nothing useful.
 fn structural_kind(err: &tokio_postgres::Error) -> Option<ConnectKind> {
     if let Some(code) = err.code() {
@@ -243,8 +256,7 @@ impl Session {
             config.password(password);
         }
 
-        let (mut client, connection) = config
-            .connect(tls)
+        let (mut client, connection) = connect_each_address(&config, endpoint, tls)
             .await
             .map_err(|err| connect_error(err, password.is_empty()))?;
         #[cfg(feature = "trace")]
@@ -432,6 +444,52 @@ fn tls_connector(ca_file: Option<&Path>) -> Result<MakeTlsConnector, String> {
         .build()
         .map(MakeTlsConnector::new)
         .map_err(|_| "Could not initialize verified TLS.".into())
+}
+
+/// Tries each address the host resolves to, one at a time, and stops at the
+/// first one that answers. tokio-postgres would try them all and report the
+/// last failure, so a server that rejected the login on `127.0.0.1` would be
+/// reported as "connection refused" from `::1`.
+async fn connect_each_address(
+    config: &Config,
+    endpoint: &Endpoint,
+    tls: MakeTlsConnector,
+) -> Result<
+    (
+        Client,
+        tokio_postgres::Connection<
+            tokio_postgres::Socket,
+            postgres_native_tls::TlsStream<tokio_postgres::Socket>,
+        >,
+    ),
+    tokio_postgres::Error,
+> {
+    let addresses: Vec<IpAddr> = match endpoint.host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map(|found| found.map(|address| address.ip()).collect())
+            .unwrap_or_default(),
+    };
+    if addresses.is_empty() {
+        // Let tokio-postgres produce its own resolution error.
+        return config.connect(tls).await;
+    }
+    let mut first_error = None;
+    for ip in addresses {
+        let mut config = config.clone();
+        config.hostaddr(ip);
+        match config.connect(tls.clone()).await {
+            Ok(connected) => return Ok(connected),
+            // Only a failed socket is worth another address. Anything else
+            // means the server answered or the request itself was wrong.
+            Err(err) if is_unreachable(&err) => {
+                first_error.get_or_insert(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(first_error.expect("at least one address was tried"))
 }
 
 fn connect_error(err: tokio_postgres::Error, password_empty: bool) -> ConnectError {
@@ -768,7 +826,11 @@ mod tests {
                 Session::connect(&endpoint, &password)
                     .await
                     .err()
-                    .map(|error| error.kind)
+                    .map(|error| {
+                        // Shown only when the test fails, so a wrong class says why.
+                        eprintln!("connect failed as {:?}: {}", error.kind, error.message);
+                        error.kind
+                    })
             };
 
             // Rejected password, unknown role: the server's SQLSTATE says Auth.
