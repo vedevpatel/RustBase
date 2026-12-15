@@ -20,7 +20,7 @@ use super::{GridPane, thousands};
 use crate::grid::Workload;
 
 /// The grid's row height in pixels.
-const ROW_HEIGHT: f64 = 32.;
+const ROW_HEIGHT: f64 = 30.;
 
 /// Toolbar children, in render order.
 const NARROW: usize = 0;
@@ -266,8 +266,11 @@ impl Driver {
         let down = self.wheel(0., -1., 64, cx).await;
         let moved = Self::rows_moved(&start, &down);
         self.check(
-            &format!("64 one-pixel steps at row {} move 2 rows", thousands(row)),
-            (moved - 2.).abs() < 0.1,
+            &format!(
+                "64 one-pixel steps at row {} move 64 pixels",
+                thousands(row)
+            ),
+            (moved - 64. / ROW_HEIGHT).abs() < 0.1,
             &down,
         );
         let up = self.wheel(0., 1., 64, cx).await;
@@ -282,8 +285,8 @@ impl Driver {
         let end = self.scroll_to_row(999_999, cx).await;
         let up = self.wheel(0., 1., 64, cx).await;
         self.check(
-            "64 one-pixel steps up from row 999,999 move 2 rows",
-            (Self::rows_moved(&up, &end) - 2.).abs() < 0.1,
+            "64 one-pixel steps up from row 999,999 move 64 pixels",
+            (Self::rows_moved(&up, &end) - 64. / ROW_HEIGHT).abs() < 0.1,
             &up,
         );
         let down = self.wheel(0., -1., 80, cx).await;
@@ -299,10 +302,10 @@ impl Driver {
         let end = self.wheel(0., -0.25, 256, cx).await;
         self.check(
             &format!(
-                "256 quarter-pixel steps at row {} move 2 rows",
+                "256 quarter-pixel steps at row {} move 64 pixels",
                 thousands(row)
             ),
-            (Self::rows_moved(&start, &end) - 2.).abs() < 0.1,
+            (Self::rows_moved(&start, &end) - 64. / ROW_HEIGHT).abs() < 0.1,
             &end,
         );
     }
@@ -339,7 +342,7 @@ impl Driver {
         let end = self.wheel(0., -1., 64, cx).await;
         self.check(
             "Wheel steps after Page Up continue from there",
-            (Self::rows_moved(&s, &end) - 2.).abs() < 0.1,
+            (Self::rows_moved(&s, &end) - 64. / ROW_HEIGHT).abs() < 0.1,
             &end,
         );
     }
@@ -508,10 +511,10 @@ impl Driver {
             &s,
         );
         let s = self.wheel(0., 24., 40, cx).await;
-        // 40 × 24 px = 960 px = 30 rows of 32 px.
+        // 40 × 24 px = 960 px.
         let moved = before.rows.start.abs_diff(s.rows.start);
         self.check(
-            "Wheel up 960 px moves 30 rows",
+            "Wheel up 960 px moves 32 rows",
             (28..=32).contains(&moved),
             &s,
         );

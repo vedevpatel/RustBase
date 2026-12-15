@@ -15,7 +15,7 @@ use tokio_postgres::{Client, Config, config::SslMode};
 use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
-use crate::grid::{Cell, GridSource};
+use crate::grid::{Cell, CellKind, GridSource, initial_width};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 // Leave the server's 10s statement timeout active as a backstop. The client
@@ -45,11 +45,27 @@ const COLUMNS_SQL: &str = "
         WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid
           AND k.position <= i.indnkeyatts
     )
-    SELECT a.attname::text, t.typcategory = 'N',
+    SELECT a.attname::text, coalesce(base.typcategory, t.typcategory) = 'N',
            array_position(primary_key.columns, a.attnum),
-           coalesce(cardinality(primary_key.columns), 0)
+           coalesce(cardinality(primary_key.columns), 0),
+           CASE WHEN t.typnamespace = 'pg_catalog'::regnamespace
+                          AND t.typcategory <> 'A' AND a.atttypmod = -1
+                THEN t.typname::text
+                ELSE format_type(a.atttypid, a.atttypmod)
+           END,
+           CASE WHEN coalesce(base.typnamespace, t.typnamespace) = 'pg_catalog'::regnamespace
+                THEN coalesce(base.typname, t.typname)::text
+           END
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
+    LEFT JOIN LATERAL (
+        WITH RECURSIVE bases AS (
+            SELECT p.* FROM pg_type p WHERE p.oid = t.typbasetype
+            UNION ALL
+            SELECT p.* FROM pg_type p JOIN bases b ON p.oid = b.typbasetype
+        )
+        SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
+    ) base ON t.typtype = 'd'
     CROSS JOIN primary_key
     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
       AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
@@ -387,6 +403,7 @@ async fn discover_catalog(
         .batch_execute(
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
              SET search_path TO pg_catalog;
+             SET DateStyle TO ISO, YMD;
              SET statement_timeout TO '10s';",
         )
         .await
@@ -569,7 +586,9 @@ fn query_error(action: &str, err: tokio_postgres::Error) -> String {
 
 struct PreviewColumn {
     name: String,
-    numeric: bool,
+    type_name: String,
+    kind: CellKind,
+    primary_key: bool,
 }
 
 pub(super) struct TablePage {
@@ -589,7 +608,9 @@ impl TablePage {
         Self {
             columns: vec![PreviewColumn {
                 name: "id".into(),
-                numeric: true,
+                type_name: "int8".into(),
+                kind: CellKind::Numeric,
+                primary_key: true,
             }],
             rows: (1..=3).map(|n| vec![Cell::Text(n.to_string())]).collect(),
             offset: 0,
@@ -617,16 +638,21 @@ impl TablePage {
             .await
             .map_err(|err| ReadError::postgres("Could not list columns", err))?;
         let mut key = Vec::new();
+        let mut blank_padded = Vec::new();
         let columns: Vec<_> = metadata
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                if let Some(position) = row.get::<_, Option<i32>>(2) {
+                let position = row.get::<_, Option<i32>>(2);
+                if let Some(position) = position {
                     key.push((position, index));
                 }
+                blank_padded.push(row.get::<_, Option<&str>>(5) == Some("bpchar"));
                 PreviewColumn {
                     name: row.get(0),
-                    numeric: row.get(1),
+                    type_name: row.get(4),
+                    kind: CellKind::postgres(row.get(5), row.get(1)),
+                    primary_key: position.is_some(),
                 }
             })
             .collect();
@@ -648,7 +674,8 @@ impl TablePage {
             .collect();
         let previews = names
             .iter()
-            .map(|name| format!("left(source.{name}::text, {})", MAX_CELL_CHARS + 1))
+            .zip(&blank_padded)
+            .map(|(name, &padded)| preview_expression(name, padded))
             .collect::<Vec<_>>()
             .join(", ");
         let schema = identifier(&table.schema);
@@ -694,7 +721,7 @@ impl TablePage {
             .map(|row| {
                 (0..columns.len())
                     .map(|index| match row.get::<_, Option<&str>>(index) {
-                        Some(text) => Cell::Text(preview(text)),
+                        Some(text) => preview(text),
                         None => Cell::Null,
                     })
                     .collect()
@@ -725,12 +752,39 @@ impl GridSource for TablePage {
         &self.columns[col].name
     }
 
-    fn numeric(&self, col: usize) -> bool {
-        self.columns[col].numeric
+    fn column_type(&self, col: usize) -> &str {
+        &self.columns[col].type_name
+    }
+
+    fn column_kind(&self, col: usize) -> CellKind {
+        self.columns[col].kind
+    }
+
+    fn primary_key(&self, col: usize) -> bool {
+        self.columns[col].primary_key
+    }
+
+    fn row_offset(&self) -> usize {
+        self.offset
+    }
+
+    fn column_width(&self, col: usize) -> f32 {
+        let column = &self.columns[col];
+        initial_width(
+            column.kind,
+            &column.name,
+            &column.type_name,
+            column.primary_key,
+            self.rows.iter().map(|row| &row[col]),
+        )
     }
 
     fn cell(&self, row: usize, col: usize) -> Cell {
         self.rows[row][col].clone()
+    }
+
+    fn cell_view(&self, row: usize, col: usize) -> std::borrow::Cow<'_, Cell> {
+        std::borrow::Cow::Borrowed(&self.rows[row][col])
     }
 }
 
@@ -738,10 +792,42 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn preview(text: &str) -> String {
+/// The bounded text of one column: at most `MAX_CELL_CHARS` plus one look-ahead
+/// character, cut on the server so a large value never crosses the wire.
+///
+/// Casting `character(n)` to `text` removes its trailing padding, which would
+/// make the clipboard differ from what the server stores and psql prints.
+/// A column whose base type is `bpchar`, including through domains, is read
+/// through the type's output function instead (`format('%s')`), which keeps the
+/// padding: `char(8)` `'ab'` copies as `ab` followed by six spaces. Every
+/// other type keeps the `::text` cast, because `format` changes some of
+/// their text (`boolean` would read `t`). The NULL test keeps SQL NULL apart
+/// from `format`'s empty string for NULL.
+fn preview_expression(name: &str, blank_padded: bool) -> String {
+    let limit = MAX_CELL_CHARS + 1;
+    if blank_padded {
+        format!(
+            "left(CASE WHEN source.{name} IS NULL THEN NULL ELSE format('%s', source.{name}) END, {limit})"
+        )
+    } else {
+        format!("left(source.{name}::text, {limit})")
+    }
+}
+
+fn preview(text: &str) -> Cell {
     match text.char_indices().nth(MAX_CELL_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
+        Some((end, _)) => {
+            // The server gives us one extra scalar for detecting truncation.
+            // Drop the last cluster if it straddles this preview boundary.
+            let mut cursor = unicode_segmentation::GraphemeCursor::new(end, text.len(), true);
+            let end = if cursor.is_boundary(text, 0).unwrap_or(true) {
+                end
+            } else {
+                cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0)
+            };
+            Cell::Preview(text[..end].to_owned())
+        }
+        None => Cell::Text(text.to_owned()),
     }
 }
 
@@ -755,8 +841,21 @@ mod tests {
     fn quotes_catalog_identifiers_and_bounds_unicode_previews() {
         assert_eq!(identifier("demo.\"table\""), "\"demo.\"\"table\"\"\"");
         let text = "🦀".repeat(MAX_CELL_CHARS);
-        assert_eq!(preview(&text), text);
-        assert_eq!(preview(&format!("{text}🦀")), format!("{text}…"));
+        assert_eq!(preview(&text), Cell::Text(text.clone()));
+        assert_eq!(preview(&format!("{text}🦀")), Cell::Preview(text));
+        let prefix = "x".repeat(MAX_CELL_CHARS - 1);
+        assert_eq!(preview(&format!("{prefix}e\u{301}")), Cell::Preview(prefix));
+        // Only blank-padded columns leave the plain cast.
+        assert_eq!(
+            preview_expression("\"a\"\"b\"", false),
+            "left(source.\"a\"\"b\"::text, 513)"
+        );
+        assert!(preview_expression("\"a\"", true).contains("format('%s', source.\"a\")"));
+        let literal = format!("{}…", "x".repeat(MAX_CELL_CHARS - 1));
+        assert_eq!(
+            preview(&literal).clipboard_text().as_deref(),
+            Some(literal.as_str())
+        );
     }
 
     fn fixture_endpoint() -> Endpoint {
@@ -1091,11 +1190,11 @@ mod tests {
             assert_eq!(page.row_count(), 100);
             assert_eq!(page.column_count(), 3);
             assert_eq!(page.column_name(0), "id");
-            assert!(page.numeric(0) && page.has_more && page.ordered);
+            assert!(page.column_kind(0) == CellKind::Numeric && page.has_more && page.ordered);
             assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
             assert_eq!(page.cell(0, 1), Cell::Null);
             assert_eq!(page.cell(1, 1), Cell::Text(String::new()));
-            assert_eq!(page.cell(2, 1).text().chars().count(), MAX_CELL_CHARS + 1);
+            assert_eq!(page.cell(2, 1).raw().chars().count(), MAX_CELL_CHARS);
             let end = session.reader.load_page(table, 200).await.unwrap();
             assert_eq!(end.cell(0, 0), Cell::Text("201".into()));
             assert_eq!(end.row_count(), 4); // Row 205 is hidden by the role's policy.
@@ -1126,6 +1225,8 @@ mod tests {
                 .unwrap();
             assert_eq!(empty.row_count(), 0);
             assert_eq!(empty.column_count(), 2);
+            assert_eq!(empty.column_type(1), r#""Demo Space".nested_amount"#);
+            assert_eq!(empty.column_kind(1), CellKind::Numeric);
             assert!(empty.ordered && !empty.has_more);
 
             let payloads = session
@@ -1134,12 +1235,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(payloads.row_count(), 100);
-            let json = payloads.cell(0, 1).text();
-            assert!(json.starts_with("{\"large\": \"🦀") && json.ends_with('…'));
-            assert_eq!(json.chars().count(), MAX_CELL_CHARS + 1);
-            let bytes = payloads.cell(0, 2).text();
-            assert!(bytes.starts_with("\\x00ab") && bytes.ends_with('…'));
-            assert_eq!(bytes.chars().count(), MAX_CELL_CHARS + 1);
+            assert_eq!(payloads.column_type(1), "jsonb");
+            assert_eq!(payloads.column_kind(1), CellKind::Json);
+            assert_eq!(payloads.column_type(2), "bytea");
+            assert_eq!(payloads.column_kind(2), CellKind::Binary);
+            assert!(payloads.primary_key(0) && !payloads.primary_key(1));
+            let json = payloads.cell(0, 1);
+            assert!(json.raw().starts_with("{\"large\": \"🦀") && json.is_preview());
+            assert_eq!(json.raw().chars().count(), MAX_CELL_CHARS);
+            let bytes = payloads.cell(0, 2);
+            assert!(bytes.raw().starts_with("\\x00ab") && bytes.is_preview());
+            assert_eq!(bytes.raw().chars().count(), MAX_CELL_CHARS);
+            assert_eq!(json.clipboard_text(), None);
+            assert_eq!(bytes.clipboard_text(), None);
 
             let table = table_named(&session, "Wide");
             let page = session.reader.load_page(table, 0).await.unwrap();
@@ -1171,6 +1279,130 @@ mod tests {
             assert!(Session::connect(&endpoint, &password).await.is_err());
         });
     }
+    /// Whitespace as the user would paste it, read through the real query,
+    /// type metadata and `Cell` conversion, then resolved by the same
+    /// `clipboard_text` the grid's copy shortcut uses. The values live in
+    /// "Fidelity"."Whitespace" (scripts/check-postgres.sh), one row per id.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn preserves_whitespace_through_the_read_path() {
+        let endpoint = fixture_endpoint();
+        let password = fixture_password();
+        runtime().unwrap().block_on(async {
+            let (session, _ended) = Session::connect(&endpoint, &password).await.unwrap();
+            let table = table_named(&session, "Whitespace");
+            let page = session.reader.load_page(table, 0).await.unwrap();
+            let [id, fixed, varying, body, coded, edge, over] = std::array::from_fn(|n| n);
+            assert_eq!(
+                (0..7).map(|col| page.column_type(col)).collect::<Vec<_>>(),
+                [
+                    "int4",
+                    "character(8)",
+                    "character varying(40)",
+                    "text",
+                    "\"Fidelity\".code",
+                    "character(512)",
+                    "character(513)"
+                ]
+            );
+            assert_eq!(page.row_count(), 13);
+            let row = |wanted: usize| {
+                (0..page.row_count())
+                    .find(|&row| page.cell(row, id).raw() == wanted.to_string())
+                    .unwrap()
+            };
+            let copy = |wanted: usize, col: usize| page.cell(row(wanted), col).clipboard_text();
+            let complete = |wanted: usize, col: usize, expected: &str| {
+                let cell = page.cell(row(wanted), col);
+                assert!(
+                    !cell.is_preview() && matches!(cell, Cell::Text(_)),
+                    "id {wanted} column {col}: {cell:?}"
+                );
+                assert_eq!(
+                    copy(wanted, col).as_deref(),
+                    Some(expected),
+                    "id {wanted} column {col}"
+                );
+            };
+            let incomplete = |wanted: usize, col: usize, prefix: &str| {
+                let cell = page.cell(row(wanted), col);
+                assert!(cell.is_preview(), "id {wanted} column {col}: not a preview");
+                assert_eq!(cell.raw(), prefix, "id {wanted} column {col}");
+                assert_eq!(
+                    cell.clipboard_text(),
+                    None,
+                    "an incomplete value is never copied"
+                );
+            };
+
+            // character(n) is stored and printed padded to n. The preview
+            // keeps that padding rather than the cast's stripped text.
+            complete(1, fixed, "ab      ");
+            complete(1, coded, "ab  ");
+            // varchar and text keep every space, tab and newline as stored.
+            complete(1, varying, "ab  ");
+            complete(1, body, "  ab  ");
+            complete(2, fixed, "        ");
+            complete(2, coded, "    ");
+            complete(2, varying, "   ");
+            complete(2, body, " \t\n ");
+            complete(3, body, "\u{a0}\u{3000}");
+            complete(6, body, "\n lead\ttrail \n");
+            // An empty character(n) is a full run of spaces; elsewhere it is
+            // empty, and it is never SQL NULL.
+            complete(4, fixed, "        ");
+            complete(4, coded, "    ");
+            complete(4, varying, "");
+            complete(4, body, "");
+            assert_eq!(page.cell(row(4), body), Cell::Text(String::new()));
+            for col in [fixed, varying, body, coded, edge, over] {
+                assert_eq!(page.cell(row(5), col), Cell::Null);
+                assert_eq!(copy(5, col), None, "SQL NULL leaves the clipboard alone");
+            }
+
+            // 512 characters is complete, 513 is not, whatever the edges are.
+            let bounded =
+                |fill: char, length: usize| format!(" {} ", fill.to_string().repeat(length - 2));
+            complete(7, body, &bounded('b', 511));
+            complete(8, body, &bounded('c', 512));
+            let thirteen = bounded('d', 513);
+            incomplete(9, body, &thirteen[..512]);
+            let fourteen = bounded('e', 514);
+            incomplete(10, body, &fourteen[..512]);
+            complete(11, body, &"🦀".repeat(512));
+            incomplete(12, body, &"🦀".repeat(512));
+            for length in [511, 512, 513, 514] {
+                assert_eq!(
+                    page.cell(row(length - 504), body).raw().chars().count(),
+                    length.min(512)
+                );
+            }
+
+            // Fixed-width columns around the same boundary: char(512) fits,
+            // and char(513) holds 513 characters, so it is a preview.
+            complete(13, edge, &"z".repeat(512));
+            incomplete(13, over, &"y".repeat(512));
+            complete(1, edge, &format!("edge{}", " ".repeat(508)));
+            incomplete(1, over, &format!("over{}", " ".repeat(508)));
+
+            // Negative control: the cast the preview used to apply to every
+            // column strips char(n) padding, so the fixture would catch it.
+            let client = session.reader.client.lock().await;
+            let stripped = client
+                .query_one(
+                    "SELECT fixed::text, coded::text, varying::text, body::text
+                     FROM \"Fidelity\".\"Whitespace\" WHERE id = 1",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(stripped.get::<_, &str>(0), "ab");
+            assert_eq!(stripped.get::<_, &str>(1), "ab");
+            assert_eq!(stripped.get::<_, &str>(2), "ab  ");
+            assert_eq!(stripped.get::<_, &str>(3), "  ab  ");
+        });
+    }
+
     fn table_named<'a>(session: &'a Session, name: &str) -> &'a TableRef {
         session
             .tables
@@ -1180,7 +1412,10 @@ mod tests {
     }
 
     fn key_at(page: &TablePage, row: usize) -> (String, String) {
-        (page.cell(row, 1).text(), page.cell(row, 0).text())
+        (
+            page.cell(row, 1).raw().into_owned(),
+            page.cell(row, 0).raw().into_owned(),
+        )
     }
 
     // Relay a real TLS handshake, then keep the sockets open while dropping

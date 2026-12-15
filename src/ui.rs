@@ -1,7 +1,7 @@
 //! Small shared pieces of the visual language. Anything used by more than one
 //! screen lives here; one-off layout stays with its screen.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
@@ -18,7 +18,9 @@ pub fn icon(name: IconName) -> Icon {
 /// Digits of equal width (OpenType `tnum`), for any number that changes or
 /// lines up with others.
 pub fn tabular_figures() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+    static FIGURES: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    FIGURES.clone()
 }
 
 /// A filled status dot. Callers always pair it with a text label.

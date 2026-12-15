@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::grid::{GridPane, GridSource};
+use crate::grid::{GridPane, GridSource, GridStatus};
 use crate::theme::{size, space, text};
 use crate::ui::icon;
 
@@ -607,14 +607,28 @@ impl PostgresPane {
         match result {
             Ok(page) => {
                 crate::metrics::mark("postgres page ready");
+                let offset = page.offset;
+                let rows = page.row_count();
+                let limit = page.limit;
+                let has_more = page.has_more;
+                let ordered = page.ordered;
+                let preview_limit_reached = page.preview_limit_reached;
+                let grid = if let Some(previous) = &self.page {
+                    previous
+                        .grid
+                        .update(cx, |grid, cx| grid.replace_page(page, cx));
+                    previous.grid.clone()
+                } else {
+                    cx.new(|cx| GridPane::from_source(page, window, cx))
+                };
                 self.page = Some(PageView {
-                    offset: page.offset,
-                    rows: page.row_count(),
-                    limit: page.limit,
-                    has_more: page.has_more,
-                    ordered: page.ordered,
-                    preview_limit_reached: page.preview_limit_reached,
-                    grid: cx.new(|cx| GridPane::from_source(page, window, cx)),
+                    offset,
+                    rows,
+                    limit,
+                    has_more,
+                    ordered,
+                    preview_limit_reached,
+                    grid,
                 });
                 let grid = self
                     .page
@@ -969,7 +983,7 @@ impl PostgresPane {
         let pages = self.page.as_ref().map(|page| {
             let label = match (page.rows, page.ordered) {
                 (0, _) => "No visible rows".into(),
-                (rows, false) => format!("{rows} rows · preview without a readable primary key"),
+                (rows, false) => format!("Rows 1–{rows} · unordered preview"),
                 (rows, true) => format!("Rows {}–{}", page.offset + 1, page.offset + rows),
             };
             Pages {
@@ -984,7 +998,6 @@ impl PostgresPane {
             caption: match (&self.session, busy, &self.page) {
                 (None, ..) => None,
                 (_, true, _) => Some("Loading rows…"),
-                (_, _, Some(_)) => Some("Cells preview up to 512 characters"),
                 _ => None,
             },
             connection,
@@ -1006,6 +1019,10 @@ impl PostgresPane {
         Some((table.schema(), table.name()))
     }
 
+    pub fn selected_value(&self, cx: &App) -> Option<Entity<GridStatus>> {
+        self.page.as_ref()?.grid.read(cx).selected_value()
+    }
+
     /// Reloads the open table where the reader is.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(index), Some(page)) = (self.selected_table, &self.page) {
@@ -1016,6 +1033,7 @@ impl PostgresPane {
 
     pub fn step_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(index), Some(page)) = (self.selected_table, &self.page) {
+            window.focus(&page.grid.read(cx).focus_handle(cx), cx);
             let offset = if forward {
                 page.offset + page.limit
             } else {

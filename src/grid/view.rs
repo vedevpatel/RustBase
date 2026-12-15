@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -6,12 +7,18 @@ use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use unicode_segmentation::GraphemeCursor;
 
+use crate::theme::{space, text};
+use crate::ui::tabular_figures;
+
+use super::presentation::shorten_uuid;
 use super::scroll::Accumulator;
-use super::{Cell, GridConfig, GridSource, Synthetic, Workload};
+use super::{Cell, CellKind, GridConfig, GridSource, Synthetic, Workload};
 
 mod check;
 pub use check::run as run_check;
@@ -40,11 +47,11 @@ pub struct GridDelegate {
     columns_shown: usize,
     /// Current column widths in pixels, to bound the text handed to GPUI.
     widths: Vec<f32>,
-    pane: WeakEntity<GridPane>,
+    diagnostics: Option<WeakEntity<GridPane>>,
 }
 
 impl GridDelegate {
-    fn new(source: Box<dyn GridSource>, pane: WeakEntity<GridPane>) -> Self {
+    fn new(source: Box<dyn GridSource>, diagnostics: Option<WeakEntity<GridPane>>) -> Self {
         let columns_shown = source.column_count();
         let widths = (0..source.column_count())
             .map(|col| source.column_width(col))
@@ -59,21 +66,36 @@ impl GridDelegate {
             visible_rows: 0..0,
             visible_cols: 0..0,
             columns_shown,
-            pane,
+            diagnostics,
         }
     }
 
-    fn cell(&self, row: usize, col: usize, counter: &std::cell::Cell<u64>) -> Cell {
+    fn cell(&self, row: usize, col: usize, counter: &std::cell::Cell<u64>) -> Cow<'_, Cell> {
         counter.set(counter.get() + 1);
-        self.source.cell(row, col)
+        self.source.cell_view(row, col)
+    }
+
+    fn header_label(&self, col: usize) -> SharedString {
+        let key = if self.source.primary_key(col) {
+            ", primary key"
+        } else {
+            ""
+        };
+        format!(
+            "{}, {}{key}",
+            self.source.column_name(col),
+            self.source.column_type(col)
+        )
+        .into()
     }
 
     /// Redraws the status bar after the table settles.
     fn notify_pane(&self, cx: &mut App) {
-        let pane = self.pane.clone();
-        cx.defer(move |cx| {
-            let _ = pane.update(cx, |_, cx| cx.notify());
-        });
+        if let Some(pane) = self.diagnostics.clone() {
+            cx.defer(move |cx| {
+                let _ = pane.update(cx, |_, cx| cx.notify());
+            });
+        }
     }
 }
 
@@ -86,23 +108,88 @@ impl TableDelegate for GridDelegate {
         self.source.row_count()
     }
 
-    fn column(&self, col_ix: usize, _: &App) -> Column {
-        let column = Column::new(
-            SharedString::from(format!("c{col_ix}")),
-            self.source.column_name(col_ix).to_string(),
+    fn column(&self, col: usize, _: &App) -> Column {
+        Column::new(
+            SharedString::from(format!("c{col}")),
+            self.header_label(col),
         )
-        .width(px(self.source.column_width(col_ix)));
-        if self.source.numeric(col_ix) {
-            column.text_right()
-        } else {
-            column
-        }
+        .width(px(self.widths[col]))
+        .paddings(Edges::all(px(0.)))
+    }
+
+    fn render_header(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        div().id("header").child(gutter(
+            "#",
+            self.source.row_offset() + self.source.row_count(),
+            cx,
+        ))
+    }
+
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        div().id(("row", row)).child(gutter(
+            (self.source.row_offset() + row + 1).to_string(),
+            self.source.row_offset() + self.source.row_count(),
+            cx,
+        ))
+    }
+
+    fn render_th(
+        &mut self,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let name = self.source.column_name(col).to_owned();
+        let type_name = self.source.column_type(col).to_owned();
+        let label = self.header_label(col);
+        h_flex()
+            .id(("column-title", col))
+            .size_full()
+            .min_w_0()
+            .items_center()
+            .gap(px(space::XS))
+            .px(px(space::S))
+            .text_size(px(text::BODY))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .max_w(relative(0.7))
+                    .truncate()
+                    .text_size(px(text::META))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(type_name),
+            )
+            .when(self.source.primary_key(col), |header| {
+                header.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("PK"),
+                )
+            })
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
     }
 
     fn render_td(
         &mut self,
-        row_ix: usize,
-        col_ix: usize,
+        row: usize,
+        col: usize,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
@@ -111,56 +198,48 @@ impl TableDelegate for GridDelegate {
         if std::mem::take(&mut self.trace_first_cell) {
             crate::metrics::mark("postgres page first cell drawn");
         }
-        let muted = cx.theme().muted_foreground;
-        let width = self.widths.get(col_ix).copied().unwrap_or(f32::MAX);
-        match self.cell(row_ix, col_ix, &self.drawn) {
-            Cell::Null => div().italic().text_color(muted).child("NULL"),
-            Cell::Text(s) if s.is_empty() => div().italic().text_color(muted).child("EMPTY"),
-            Cell::Json { preview, bytes } => h_flex()
-                .gap_2()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(display_text(preview, width)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(muted)
-                        .child(format_bytes(bytes)),
-                ),
-            cell => div().truncate().child(display_text(cell.text(), width)),
+        let kind = self.source.column_kind(col);
+        let width = (self.widths[col] - 2. * space::S - 1.).max(1.);
+        let cell = self.cell(row, col, &self.drawn);
+        let (mut shown, muted) = cell_display(&cell, kind, width);
+        if cell.is_preview() && !shown.ends_with('…') {
+            shown.push('…');
         }
+        div()
+            .size_full()
+            .px(px(space::S))
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .line_height(px(29.))
+            .text_size(px(text::BODY))
+            .truncate()
+            .when(muted, |el| {
+                el.italic().text_color(cx.theme().muted_foreground)
+            })
+            .when(kind == CellKind::Numeric, |el| {
+                el.text_right().font_features(tabular_figures())
+            })
+            .when(kind == CellKind::Uuid && !muted, |el| {
+                el.font_family(cx.theme().mono_font_family.clone())
+            })
+            .child(shown)
     }
 
-    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        Some(self.cell(row_ix, col_ix, &self.labelled).text().into())
+    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+        let cell = self.cell(row, col, &self.labelled);
+        Some(format!("{}, {}", self.header_label(col), cell.label()).into())
     }
 
-    /// The default joins every column's label, so with assistive technology
-    /// connected each visible row of the wide grid built 500 labels a frame.
-    /// Name the row by the columns on screen instead, as a sighted reader
-    /// sees it; the focused cell is still announced on its own.
-    fn row_label(&self, row_ix: usize, _: &App) -> Option<SharedString> {
-        let mut label = format!("Row {}", thousands(row_ix + 1));
-        for col in self.visible_cols.clone() {
-            let text = self.cell(row_ix, col, &self.labelled).text();
-            if !text.is_empty() {
-                label.push_str(", ");
-                label.push_str(&text);
-            }
-        }
-        Some(label.into())
+    fn row_label(&self, row: usize, _: &App) -> Option<SharedString> {
+        // Each virtualized cell supplies its own name when the tree is active.
+        Some(format!("Row {}", thousands(self.source.row_offset() + row + 1)).into())
     }
 
-    fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
-        match self.cell(row_ix, col_ix, &self.labelled) {
-            Cell::Null => String::new(),
-            cell => cell.text(),
-        }
+    fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
+        self.source
+            .cell_view(row, col)
+            .clipboard_text()
+            .unwrap_or_default()
     }
 
     fn visible_rows_changed(
@@ -198,6 +277,7 @@ pub struct GridPane {
     /// The exact vertical scroll position (see `grid::scroll`).
     scroll: Rc<RefCell<Accumulator>>,
     _events: Subscription,
+    status: Option<Entity<GridStatus>>,
 }
 
 impl GridPane {
@@ -220,7 +300,7 @@ impl GridPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut delegate = GridDelegate::new(source, cx.entity().downgrade());
+        let mut delegate = GridDelegate::new(source, config.map(|_| cx.entity().downgrade()));
         #[cfg(feature = "trace")]
         {
             delegate.trace_first_cell = config.is_none();
@@ -237,16 +317,24 @@ impl GridPane {
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .cell_selectable(true)
+                .row_header(false)
+                .select_on_modifier_click(true)
+                .col_selectable(false)
                 .loop_selection(false)
                 .sortable(false)
                 .col_movable(false)
         });
-        let _events = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
+        let _events = cx.subscribe(&table, move |_, table, event: &TableEvent, cx| {
             if let TableEvent::ColumnWidthsChanged(widths) = event {
-                let widths = widths.iter().map(|w| w.as_f32()).collect();
-                table.update(cx, |table, _| table.delegate_mut().widths = widths);
+                table.update(cx, |table, _| {
+                    for (width, current) in table.delegate_mut().widths.iter_mut().zip(widths) {
+                        *width = current.as_f32();
+                    }
+                });
             }
-            cx.notify();
+            if config.is_some() {
+                cx.notify();
+            }
         });
         // Start with an active cell, so arrow keys move between cells from
         // the first key press.
@@ -259,8 +347,12 @@ impl GridPane {
                 table.scroll_to_row(row, cx);
             }
         });
+        let status = config
+            .is_none()
+            .then(|| cx.new(|cx| GridStatus::new(table.clone(), cx)));
         Self {
             table,
+            status,
             config,
             toolbar: Default::default(),
             restore_columns,
@@ -289,6 +381,110 @@ impl GridPane {
         self.table.focus_handle(cx)
     }
 
+    pub fn selected_value(&self) -> Option<Entity<GridStatus>> {
+        self.status.clone()
+    }
+
+    /// Reuse the table entity for pagination so its focus and horizontal
+    /// position survive. A changed projection gets fresh column metadata.
+    pub fn replace_page(&mut self, source: impl GridSource, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let selected = table.selected_cell();
+            let delegate = table.delegate_mut();
+            let same_columns = delegate.source.column_count() == source.column_count()
+                && (0..source.column_count()).all(|col| {
+                    delegate.source.column_name(col) == source.column_name(col)
+                        && delegate.source.column_type(col) == source.column_type(col)
+                        && delegate.source.column_kind(col) == source.column_kind(col)
+                        && delegate.source.primary_key(col) == source.primary_key(col)
+                });
+            if same_columns {
+                delegate.source = Box::new(source);
+                delegate.drawn.set(0);
+            } else {
+                *delegate = GridDelegate::new(Box::new(source), None);
+                table.refresh(cx);
+                table.scroll_to_col(0, cx);
+            }
+            #[cfg(feature = "trace")]
+            {
+                table.delegate_mut().trace_first_cell = true;
+            }
+            let source = &table.delegate().source;
+            if source.row_count() == 0 {
+                table.clear_selection(cx);
+            } else {
+                let (row, col) = selected.filter(|_| same_columns).unwrap_or((0, 0));
+                let row = row.min(source.row_count() - 1);
+                table.set_selected_cell(row, col, cx);
+                table.scroll_to_row(row, cx);
+            }
+        });
+    }
+
+    fn copy_cell(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keys = &event.keystroke;
+        let modifiers = keys.modifiers;
+        if keys.key != "c"
+            || modifiers != Modifiers::secondary_key(cx)
+            || !self.focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        if let Some(copy) = self.selected_copy(cx) {
+            if let Some(text) = copy {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    /// What the copy shortcut would put on the clipboard: `None` without a
+    /// selected cell, `Some(None)` when the cell has nothing to copy.
+    fn selected_copy(&self, cx: &App) -> Option<Option<String>> {
+        let table = self.table.read(cx);
+        let (row, col) = table.selected_cell()?;
+        let source = &table.delegate().source;
+        (row < source.row_count() && col < source.column_count())
+            .then(|| source.cell_view(row, col).clipboard_text())
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_cell(&self, cx: &App) -> Option<(usize, usize)> {
+        self.table.read(cx).selected_cell()
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_copy(&self, cx: &App) -> Option<Option<String>> {
+        self.selected_copy(cx)
+    }
+
+    /// Selects a cell the way a click does, without touching column widths.
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_pick(&self, row: usize, col: usize, cx: &mut App) {
+        self.table.update(cx, |table, cx| {
+            table.set_selected_cell(row, col, cx);
+            table.scroll_to_row(row, cx);
+        });
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_select(&self, row: usize, col: usize, width: f32, cx: &mut App) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().widths[col] = width;
+            table.refresh(cx);
+            table.set_selected_cell(row, col, cx);
+            table.scroll_to_col(col, cx);
+        });
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_selection(&self, cx: &App) -> Option<(usize, usize, f32)> {
+        let table = self.table.read(cx);
+        let (row, col) = table.selected_cell()?;
+        Some((row, col, table.col_width(col)?.as_f32()))
+    }
+
     #[cfg(feature = "trace")]
     pub(crate) fn first_rendered_cell(&self, column: usize, cx: &App) -> Option<Cell> {
         let delegate = self.table.read(cx).delegate();
@@ -310,8 +506,8 @@ impl GridPane {
         crate::metrics::mark(workload.label());
         let source = Box::new(Synthetic::with_rows(workload, config.rows, config.seed));
         self.table.update(cx, |table, cx| {
-            let pane = table.delegate().pane.clone();
-            *table.delegate_mut() = GridDelegate::new(source, pane);
+            let diagnostics = table.delegate().diagnostics.clone();
+            *table.delegate_mut() = GridDelegate::new(source, diagnostics);
             table.refresh(cx);
             // `clear_selection` would drop the table into row selection, so
             // arrow keys would select whole rows; restart on the first cell.
@@ -408,6 +604,10 @@ impl Render for GridPane {
             .children(self.config.map(|config| self.render_workloads(config, cx)))
             .child(
                 div()
+                    .id("grid-body")
+                    .on_key_down(
+                        cx.listener(|this, event, window, cx| this.copy_cell(event, window, cx)),
+                    )
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -415,9 +615,14 @@ impl Render for GridPane {
                     // Before the table: capture-phase listeners run in paint
                     // order, and the table's scroll mask stops propagation.
                     .child(scroll_observer(self.table.clone(), self.scroll.clone()))
-                    .child(DataTable::new(&self.table).stripe(true)),
+                    .child(
+                        DataTable::new(&self.table)
+                            .small()
+                            .bordered(false)
+                            .header_row_height(px(36.)),
+                    ),
             )
-            .child(
+            .children(self.config.map(|_| {
                 div()
                     .px_3()
                     .py_1()
@@ -425,9 +630,182 @@ impl Render for GridPane {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
-                    .child(self.status(cx)),
-            )
+                    .truncate()
+                    .child(self.status(cx))
+            }))
     }
+}
+
+pub struct GridStatus {
+    table: Table,
+    /// How many times the footer was drawn, and what it said the last time.
+    #[cfg(feature = "trace")]
+    draws: u64,
+    #[cfg(feature = "trace")]
+    drawn: Option<(String, String)>,
+    _events: Subscription,
+}
+
+impl GridStatus {
+    fn new(table: Table, cx: &mut Context<Self>) -> Self {
+        let _events = cx.subscribe(&table, |_, _, event, cx| {
+            if matches!(
+                event,
+                TableEvent::SelectCell(..)
+                    | TableEvent::SelectRow(_)
+                    | TableEvent::SelectColumn(_)
+                    | TableEvent::ClearSelection
+            ) {
+                cx.notify();
+            }
+        });
+        Self {
+            table,
+            #[cfg(feature = "trace")]
+            draws: 0,
+            #[cfg(feature = "trace")]
+            drawn: None,
+            _events,
+        }
+    }
+
+    /// The footer's draw count and its last (shown value, tooltip); `None`
+    /// text means the footer was drawn empty.
+    #[cfg(feature = "trace")]
+    pub(crate) fn fixture_drawn(&self) -> (u64, Option<(String, String)>) {
+        (self.draws, self.drawn.clone())
+    }
+}
+
+/// The shown value and the tooltip for the selected cell of `source`.
+fn footer_text(source: &dyn GridSource, row: usize, col: usize) -> (String, String) {
+    let cell = source.cell_view(row, col);
+    let label = cell.label();
+    let value = if cell.is_preview() {
+        format!("{}…", single_line(&label))
+    } else {
+        single_line(&label).into_owned()
+    };
+    let tooltip = if cell.is_preview() {
+        format!(
+            "{} · Row {}
+Preview only · full value unavailable for copy
+{}",
+            source.column_name(col),
+            thousands(source.row_offset() + row + 1),
+            cell.raw()
+        )
+    } else {
+        format!(
+            "{} · Row {}
+{label}",
+            source.column_name(col),
+            thousands(source.row_offset() + row + 1)
+        )
+    };
+    (value, tooltip)
+}
+
+impl Render for GridStatus {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let table = self.table.read(cx);
+        let source = &table.delegate().source;
+        let Some((row, col)) = table
+            .selected_cell()
+            .filter(|&(row, col)| row < source.row_count() && col < source.column_count())
+        else {
+            #[cfg(feature = "trace")]
+            {
+                self.draws += 1;
+                self.drawn = None;
+            }
+            return div().id("selected-cell");
+        };
+        let (value, tooltip) = footer_text(source.as_ref(), row, col);
+        let uuid = source.column_kind(col) == CellKind::Uuid;
+        #[cfg(feature = "trace")]
+        {
+            self.draws += 1;
+            self.drawn = Some((value.clone(), tooltip.clone()));
+        }
+        div()
+            .id("selected-cell")
+            .role(Role::Status)
+            .aria_label(tooltip.clone())
+            .min_w_0()
+            .max_w_full()
+            .truncate()
+            .when(uuid, |el| {
+                el.font_family(cx.theme().mono_font_family.clone())
+            })
+            .child(value)
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+    }
+}
+
+fn gutter(label: impl Into<SharedString>, last_row: usize, cx: &App) -> Div {
+    let width = if last_row >= 100_000 {
+        68.
+    } else if last_row >= 10_000 {
+        54.
+    } else {
+        48.
+    };
+    h_flex()
+        .w(px(width))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_end()
+        .px(px(space::S))
+        .border_r_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .text_color(cx.theme().muted_foreground)
+        .text_size(px(text::META))
+        .font_features(tabular_figures())
+        .child(label.into())
+}
+
+fn single_line(text: &str) -> Cow<'_, str> {
+    if text.contains(['\n', '\r', '\t', '\u{2028}', '\u{2029}']) {
+        text.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")
+            .into()
+    } else {
+        text.into()
+    }
+}
+
+fn cell_display(cell: &Cell, kind: CellKind, width: f32) -> (String, bool) {
+    match cell {
+        Cell::Null => return ("NULL".into(), true),
+        Cell::Text(value) if value.is_empty() => return ("EMPTY".into(), true),
+        Cell::Text(value) if value == "NULL" => return ("“NULL”".into(), false),
+        _ => {}
+    }
+    let raw = cell.raw();
+    let text: Cow<'_, str> = match kind {
+        CellKind::Uuid => shorten_uuid(&raw, (width / 8.).floor() as usize),
+        CellKind::Binary => {
+            let end = raw.floor_char_boundary(raw.len().min(14));
+            format!(
+                "Binary {}{}",
+                &raw[..end],
+                if raw.len() > end && !cell.is_preview() {
+                    "…"
+                } else {
+                    ""
+                }
+            )
+            .into()
+        }
+        _ => display_text(&raw, width),
+    };
+    let shown = match single_line(&text) {
+        Cow::Owned(line) => line,
+        Cow::Borrowed(_) => text.into_owned(),
+    };
+    (shown, false)
 }
 
 /// How many leading columns it takes to fill `width` pixels, plus one.
@@ -524,17 +902,14 @@ const MIN_CHAR_WIDTH: f32 = 2.;
 /// The cut never splits a grapheme cluster (an emoji sequence, a flag, a
 /// letter and its combining marks): it moves back to the start of the
 /// cluster it falls in. Work stays proportional to `width`, not to the text.
-fn display_text(text: String, width: f32) -> String {
+fn display_text(text: &str, width: f32) -> Cow<'_, str> {
     let max_chars = (width / MIN_CHAR_WIDTH).ceil().max(1.) as usize + 1;
     // Bounded scan: at most `max_chars` characters, however long the text.
     let Some((cut, _)) = text.char_indices().nth(max_chars) else {
-        return text;
+        return text.into();
     };
-    let cut = cluster_start(&text, cut);
-    let mut text = text;
-    text.truncate(cut);
-    text.push('…');
-    text
+    let cut = cluster_start(text, cut);
+    format!("{}…", &text[..cut]).into()
 }
 
 /// A first grapheme cluster longer than this is degenerate input (thousands
@@ -579,18 +954,10 @@ fn thousands(n: usize) -> String {
     out
 }
 
-fn format_bytes(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{columns_filling, display_text, format_bytes, thousands};
-    use crate::grid::{GridSource, Synthetic, Workload};
+    use super::{cell_display, columns_filling, display_text, thousands};
+    use crate::grid::{Cell, CellKind, GridSource, Synthetic, Workload};
     use unicode_segmentation::UnicodeSegmentation as _;
 
     #[test]
@@ -609,18 +976,18 @@ mod tests {
     #[test]
     fn display_text_is_bounded_by_width() {
         // 100 px holds at most 51 characters at 2 px each.
-        assert_eq!(display_text("short".into(), 100.), "short");
+        assert_eq!(display_text("short", 100.), "short");
         let long = "x".repeat(500);
-        let shown = display_text(long, 100.);
+        let shown = display_text(&long, 100.);
         assert_eq!(shown.chars().count(), 52);
         assert!(shown.ends_with('…'));
         // Cuts on a character boundary in multibyte text.
         let arabic = "مرحبا ".repeat(100);
-        let shown = display_text(arabic.clone(), 40.);
+        let shown = display_text(&arabic, 40.);
         assert!(arabic.starts_with(shown.trim_end_matches('…')));
         // Exactly at the limit stays whole.
         let edge = "y".repeat(51);
-        assert_eq!(display_text(edge.clone(), 100.), edge);
+        assert_eq!(display_text(&edge, 100.), edge);
     }
 
     /// Every cut lands on a grapheme cluster boundary, for every width.
@@ -647,7 +1014,7 @@ mod tests {
                 .chain([text.len()])
                 .collect();
             for width in 1..160 {
-                let shown = display_text(text.clone(), width as f32);
+                let shown = display_text(text, width as f32);
                 let kept = shown.strip_suffix('…').unwrap_or(&shown);
                 assert!(text.starts_with(kept));
                 assert!(
@@ -664,7 +1031,7 @@ mod tests {
     #[test]
     fn display_text_stays_bounded_on_one_huge_cluster() {
         let zalgo = format!("a{}", "\u{301}".repeat(100_000));
-        let shown = display_text(zalgo, 100.);
+        let shown = display_text(&zalgo, 100.);
         assert!(
             shown.chars().count() <= 53,
             "{} chars",
@@ -672,11 +1039,29 @@ mod tests {
         );
         // A normal first cluster wider than a tiny budget is kept whole.
         let family = "👨‍👩‍👧‍👦";
-        assert_eq!(display_text(family.repeat(3), 1.), format!("{family}…"));
+        assert_eq!(display_text(&family.repeat(3), 1.), format!("{family}…"));
         // A megabyte of emoji sequences is cut to the same budget.
         let families = "👨‍👩‍👧‍👦".repeat(40_000);
-        let shown = display_text(families, 100.);
+        let shown = display_text(&families, 100.);
         assert!(shown.chars().count() <= 53);
+    }
+
+    #[test]
+    fn visible_text_keeps_values_distinct_and_single_line() {
+        let show = |cell, kind| cell_display(&cell, kind, 240.).0;
+        assert_eq!(show(Cell::Null, CellKind::Text), "NULL");
+        assert_eq!(show(Cell::Text("NULL".into()), CellKind::Text), "“NULL”");
+        assert_eq!(show(Cell::Text(String::new()), CellKind::Text), "EMPTY");
+        assert_eq!(show(Cell::Bool(false), CellKind::Boolean), "false");
+        assert_eq!(show(Cell::Int(0), CellKind::Numeric), "0");
+        assert_eq!(show(Cell::Text("[]".into()), CellKind::Json), "[]");
+        assert_eq!(show(Cell::Text("{}".into()), CellKind::Text), "{}");
+        assert_eq!(
+            show(Cell::Text("שלום\n👩🏽‍💻\r\ne\u{301}".into()), CellKind::Text),
+            "שלום 👩🏽‍💻  e\u{301}"
+        );
+        let binary = Cell::Preview(format!("\\x{}", "ab".repeat(255)));
+        assert_eq!(show(binary, CellKind::Binary), "Binary \\xabababababab");
     }
 
     #[test]
@@ -684,7 +1069,5 @@ mod tests {
         assert_eq!(thousands(0), "0");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000_000), "1,000,000");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(8_400), "8.2 KB");
     }
 }

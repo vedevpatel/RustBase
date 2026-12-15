@@ -2,7 +2,7 @@
 //! (seed, row, column), so the source stores nothing per row and the same seed
 //! always reproduces the same grid.
 
-use super::{Cell, GridSource};
+use super::{Cell, CellKind, GridSource};
 
 pub const ROWS: usize = 1_000_000;
 
@@ -168,8 +168,23 @@ impl GridSource for Synthetic {
         &self.columns[col].name
     }
 
-    fn numeric(&self, col: usize) -> bool {
-        matches!(self.columns[col].kind, Kind::Id | Kind::Int | Kind::Float)
+    fn column_type(&self, col: usize) -> &str {
+        match self.columns[col].kind {
+            Kind::Id | Kind::Int => "int8",
+            Kind::Float => "float8",
+            Kind::Uuid => "uuid",
+            Kind::Timestamp => "timestamp",
+            Kind::Bool => "bool",
+            Kind::Json => "jsonb",
+            _ => "text",
+        }
+    }
+
+    fn column_kind(&self, col: usize) -> CellKind {
+        CellKind::postgres(
+            Some(self.column_type(col)),
+            matches!(self.columns[col].kind, Kind::Id | Kind::Int | Kind::Float),
+        )
     }
 
     fn column_width(&self, col: usize) -> f32 {
@@ -357,7 +372,7 @@ mod tests {
         for frame in 0..frames {
             for row in frame..frame + 22 {
                 for col in 0..8 {
-                    bytes += source.cell(row * 997, col).text().len();
+                    bytes += source.cell(row * 997, col).raw().len();
                 }
             }
         }
@@ -422,8 +437,8 @@ mod tests {
 
     #[test]
     fn null_and_empty_read_differently() {
-        assert_eq!(Cell::Null.text(), "NULL");
-        assert_eq!(Cell::Text(String::new()).text(), "EMPTY");
+        assert_eq!(Cell::Null.label(), "SQL NULL");
+        assert_eq!(Cell::Text(String::new()).label(), "Empty string");
     }
 
     #[test]
