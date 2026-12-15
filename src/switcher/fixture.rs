@@ -3,6 +3,7 @@
 //! seeded in memory; no connection is made and nothing is read from the
 //! network or the OS keychain.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -133,6 +134,21 @@ pub fn run_fixture(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut
     .detach();
 }
 
+/// Raised only while the driver itself dispatches a key.
+static DRIVER_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Drops every key the driver did not send, so a person typing while a
+/// benchmark runs cannot change what the window shows. Runs before bindings
+/// and text input, and stays installed for the life of the app.
+pub(super) fn isolate_keyboard(cx: &mut App) {
+    cx.intercept_keystrokes(|_, _, cx| {
+        if !DRIVER_KEY.load(Ordering::Acquire) {
+            cx.stop_propagation();
+        }
+    })
+    .detach();
+}
+
 pub(super) struct Fixture {
     pub(super) view: WeakEntity<RustBase>,
     pub(super) window: AnyWindowHandle,
@@ -199,6 +215,18 @@ impl Fixture {
 
     /// Sends a key as though typed: bindings first, then the focused field.
     pub(super) fn dispatch(&self, keystroke: Keystroke, cx: &mut AsyncApp) {
+        // Dispatch is synchronous on the main thread, so no real key event can
+        // arrive while the flag is up.
+        DRIVER_KEY.store(true, Ordering::Release);
+        let _ = cx.update_window(self.window, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        });
+        DRIVER_KEY.store(false, Ordering::Release);
+    }
+
+    /// Sends a key down the same path without the driver's flag, which is how
+    /// a person's key press reaches the window. Used to check the guard.
+    pub(super) fn dispatch_foreign(&self, keystroke: Keystroke, cx: &mut AsyncApp) {
         let _ = cx.update_window(self.window, |_, window, cx| {
             window.dispatch_keystroke(keystroke, cx);
         });

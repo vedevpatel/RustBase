@@ -7,6 +7,19 @@ produce (the right query and selected row, or the right project and its cached
 tables). The latency is measured to the end of the first `present` after that
 draw, as in bench-postgres.py. The draw-only column stops when the frame is
 drawn, which leaves out the wait for the display to take the frame.
+
+The driver marks every attempt at a round as clean or disturbed (something
+other than the driver changed the window, or a frame needed for a sample never
+came). Inputs in disturbed attempts are left out of the samples, and every one
+is listed with its reason. The script exits non-zero if any attempt was
+disturbed, after printing everything, so a result with exclusions is never
+mistaken for a clean one.
+
+Several binaries can be given to compare builds. Their runs alternate, so slow
+drift on the machine falls on each build alike.
+
+The benchmark brings its window to the front each round and drops keys it did
+not send. Leave the keyboard alone while it runs.
 """
 
 import argparse
@@ -14,9 +27,11 @@ import json
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 TARGET_MS = 16.0
+ATTEMPT = "bench attempt "
 
 KINDS = [
     ("Open (Cmd-K to palette)", "switcher input: open", "switcher drawn: open"),
@@ -26,27 +41,53 @@ KINDS = [
 ]
 
 
+def attempts(events):
+    """Returns (clean windows, disturbed windows with their reasons)."""
+    marks = sorted(
+        (event["ts"], event["name"]) for event in events if event["name"].startswith(ATTEMPT)
+    )
+    clean, disturbed = [], []
+    begun = None
+    for ts, name in marks:
+        what = name[len(ATTEMPT):]
+        if what.startswith("begin"):
+            begun = ts
+        elif begun is None:
+            raise ValueError(f"attempt ended without beginning: {name}")
+        elif what.startswith("clean"):
+            clean.append((begun, ts))
+            begun = None
+        elif what.startswith("disturbed"):
+            disturbed.append(((begun, ts), what.split(": ", 1)[1]))
+            begun = None
+    if begun is not None:
+        raise ValueError("the last attempt never finished")
+    return clean, disturbed
+
+
 def samples(trace):
     events = trace["traceEvents"]
-
-    def times(name):
-        return sorted(event["ts"] for event in events if event["name"] == name)
-
     draws = [event for event in events if event["name"] == "draw"]
     presents = [event for event in events if event["name"] == "present"]
 
     def containing_draw(at):
         return next(
-            event["ts"] + event["dur"]
+            event
             for event in draws
             if event["ts"] <= at <= event["ts"] + event["dur"]
         )
+
+    clean, disturbed = attempts(events)
+
+    def kept(ts):
+        return any(begin <= ts <= end for begin, end in clean)
 
     # An input is answered by the first matching frame before the next input.
     marks = sorted(
         (event["ts"], event["name"])
         for event in events
         if event["name"].startswith(("switcher input", "switcher drawn", "project input", "project drawn"))
+        and kept(event["ts"])
     )
     inputs = [(ts, name) for ts, name in marks if " input: " in name]
     result = {}
@@ -64,18 +105,21 @@ def samples(trace):
             if at is None:
                 missed += 1
                 continue
-            draw_end = containing_draw(at)
+            draw = containing_draw(at)
+            draw_end = draw["ts"] + draw["dur"]
             present_end = min(
                 event["ts"] + event["dur"] for event in presents if event["ts"] >= draw_end
             )
-            pairs.append(((draw_end - start) / 1000, (present_end - start) / 1000))
+            pairs.append(
+                ((draw_end - start) / 1000, (present_end - start) / 1000, draw["dur"] / 1000)
+            )
         result[label] = pairs
         unanswered[label] = missed
         if not pairs:
             raise ValueError(f"{label}: no input was answered by a presented frame")
     if trace["otherData"]["journal entries lost"] != "0":
         raise ValueError("GPUI lost trace events during the benchmark")
-    return result, unanswered
+    return result, unanswered, len(clean), [reason for _, reason in disturbed]
 
 
 def percentile(values, q):
@@ -84,53 +128,91 @@ def percentile(values, q):
     return statistics.quantiles(values, n=100, method="inclusive")[q - 1]
 
 
+def run_binary(binary, index, directory):
+    path = Path(directory) / f"{binary.stem}-{index}.json"
+    process = subprocess.run(
+        [str(binary.resolve()), "--script", "switcher-bench", "--trace", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if process.returncode:
+        raise SystemExit(f"{binary}: {process.stderr}")
+    return json.loads(path.read_text())
+
+
+def report(label, results, runs):
+    print(f"### {label}")
+    print()
+    print("| Step | Samples | Unanswered | Draw call median | Drawn p50 | Presented p50 | Presented p95 | Max | Missed (>= 16 ms) |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for step, pairs in results["pooled"].items():
+        drawn = [d for d, _, _ in pairs]
+        presented = [p for _, p, _ in pairs]
+        draw_call = [c for _, _, c in pairs]
+        over = sum(1 for value in presented if value >= TARGET_MS)
+        print(
+            f"| {step} | {len(pairs)} | {results['unanswered'][step]} | "
+            f"{statistics.median(draw_call):.2f} | {statistics.median(drawn):.2f} | "
+            f"{statistics.median(presented):.2f} | {percentile(presented, 95):.2f} | "
+            f"{max(presented):.2f} | {over} |"
+        )
+    print()
+    print(
+        f"Clean rounds: {results['clean']} over {runs} runs. "
+        f"Disturbed attempts left out and repeated: {len(results['disturbed'])}."
+    )
+    for reason in results["disturbed"]:
+        print(f"- {reason}")
+    print()
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="macOS release binary built with trace")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binaries", type=Path, nargs="+", help="macOS release binaries built with trace")
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
 
-    pooled = {label: [] for label, _, _ in KINDS}
-    unanswered = {label: 0 for label, _, _ in KINDS}
+    results = {
+        binary: {
+            "pooled": {label: [] for label, _, _ in KINDS},
+            "unanswered": {label: 0 for label, _, _ in KINDS},
+            "clean": 0,
+            "disturbed": [],
+        }
+        for binary in args.binaries
+    }
+    print("Benchmark running: keep the keyboard and mouse still.", file=sys.stderr)
     with TemporaryDirectory(prefix="rustbase-switcher-bench-") as directory:
         for index in range(args.runs):
-            path = Path(directory) / f"{index}.json"
-            process = subprocess.run(
-                [str(args.binary.resolve()), "--script", "switcher-bench", "--trace", str(path)],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            if process.returncode:
-                raise SystemExit(process.stderr)
-            trace = json.loads(path.read_text())
-            result, missed = samples(trace)
-            for label, pairs in result.items():
-                pooled[label].extend(pairs)
-                unanswered[label] += missed[label]
+            for binary in args.binaries:
+                trace = run_binary(binary, index, directory)
+                pairs, missed, clean, disturbed = samples(trace)
+                entry = results[binary]
+                for label, found in pairs.items():
+                    entry["pooled"][label].extend(found)
+                    entry["unanswered"][label] += missed[label]
+                entry["clean"] += clean
+                entry["disturbed"].extend(f"run {index + 1}: {reason}" for reason in disturbed)
 
     machine = trace["otherData"]
-    print(f'{args.runs} fresh {machine["profile"]} processes on {machine["cpu"]}, '
+    print(f'{args.runs} fresh {machine["profile"]} processes per build on {machine["cpu"]}, '
           f'{machine["ram GB"]} GiB, {machine["os"]}, viewport {machine["viewport"]}, '
           f'low power mode {machine["low power mode"]}')
     print()
     print(f"Target: under {TARGET_MS:.0f} ms from input to the first correctly presented frame.")
     print()
-    print("Times in ms. Drawn stops when the frame is drawn; Presented adds the wait for the display.")
+    print("Times in ms. Draw call is the duration of the draw that showed the content. "
+          "Drawn stops when that frame is drawn; Presented adds the wait for the display. "
+          "Unanswered counts inputs no frame answered in a kept round.")
     print()
-    print("| Step | Samples | Unanswered | Drawn median | Presented median | p95 | Max | Over target |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    for label, pairs in pooled.items():
-        drawn = [d for d, _ in pairs]
-        presented = [p for _, p in pairs]
-        over = sum(1 for value in presented if value >= TARGET_MS)
-        print(
-            f"| {label} | {len(pairs)} | {unanswered[label]} | {statistics.median(drawn):.2f} | "
-            f"{statistics.median(presented):.2f} | {percentile(presented, 95):.2f} | "
-            f"{max(presented):.2f} | {over} |"
-        )
+    for binary, entry in results.items():
+        report(str(binary), entry, args.runs)
+    if any(entry["disturbed"] for entry in results.values()):
+        print("Some attempts were disturbed. They are excluded above and were repeated.", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

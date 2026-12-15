@@ -121,6 +121,19 @@ pub fn arm_drawn(name: &str, prefix: String) {
     expect::arm(name, prefix);
 }
 
+/// Whether an armed marker is still waiting for its frame.
+#[cfg(feature = "trace")]
+pub fn drawn_pending() -> bool {
+    expect::pending()
+}
+
+/// Drops an armed marker that no frame answered, so it cannot fire late and
+/// be paired with a later input.
+#[cfg(feature = "trace")]
+pub fn disarm_drawn() {
+    expect::disarm();
+}
+
 /// Called from `render` with a key naming what the view is about to draw.
 /// Does nothing unless a benchmark armed a matching marker.
 #[inline(always)]
@@ -142,6 +155,15 @@ mod expect {
     pub fn arm(name: &str, prefix: String) {
         *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name.to_owned(), prefix));
         ARMED.store(true, Ordering::Release);
+    }
+
+    pub fn pending() -> bool {
+        ARMED.load(Ordering::Acquire)
+    }
+
+    pub fn disarm() {
+        *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ARMED.store(false, Ordering::Release);
     }
 
     pub fn drawn(key: impl FnOnce() -> String) {
