@@ -673,8 +673,9 @@ impl Render for RemoveDialog {
                 .to_owned(),
             names => format!(
                 "This deletes the saved token from your OS keychain, closes {}, and clears \
-                 their saved connection settings and cached table lists.",
-                names.join(", ")
+                 saved connection settings and cached table lists for {}.",
+                names.join(", "),
+                if names.len() == 1 { "it" } else { "them" }
             ),
         };
         let body = v_flex()

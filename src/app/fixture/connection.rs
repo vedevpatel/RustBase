@@ -160,6 +160,9 @@ impl Fixture {
     }
 
     async fn connection(&self, cx: &mut AsyncApp) -> Result<usize, String> {
+        if std::env::var_os("RUSTBASE_SMOKE").is_some() {
+            return self.smoke(cx).await.map(|()| 0);
+        }
         let server = Server::from_env()?;
         let dir = std::env::var("RUSTBASE_GALLERY_DIR")
             .ok()
@@ -562,6 +565,80 @@ impl Fixture {
             check(
                 !state.busy && !state.connected,
                 "a read timeout must wait for the user, not retry",
+            )?;
+
+            // --- A saved project with no saved password ----------------------
+            // It asks in the same dialog, with focus on the password.
+            let ca = std::path::PathBuf::from(&server.ca);
+            let endpoint = crate::postgres::Endpoint {
+                host: "localhost".into(),
+                port: server.port,
+                database: "postgres".into(),
+                user: "rustbase_reader".into(),
+                ca_file: Some(ca),
+            };
+            let id = self.update(cx, |view, _, cx| {
+                view.workspace.update(cx, |workspace, _| {
+                    let profile = crate::supabase::store::Profile::new(
+                        None,
+                        None,
+                        &format!("Saved {tag}"),
+                        &endpoint,
+                    );
+                    workspace
+                        .save_profile(&profile)
+                        .expect("in-memory store")
+                        .id
+                })
+            })?;
+            self.update(cx, |view, window, cx| {
+                view.fixture_open_project(&id, window, cx)
+            })?;
+            let saved = self.pane_entity(&id, cx)?;
+            let mut asks = false;
+            let mut seen = String::new();
+            for _ in 0..100 {
+                self.frame(cx).await;
+                let link = self.read(cx, |_, _, cx| saved.read(cx).fixture_state(cx).link)?;
+                seen = format!("{link:?}");
+                asks = matches!(link, Link::NeedsPassword);
+                if asks {
+                    break;
+                }
+            }
+            check(
+                asks,
+                &format!("a saved project with no saved password must ask for one: {seen}"),
+            )?;
+            shots += self
+                .shot_if(&dir, &name("16-saved-project-password-needed"), cx)
+                .await?;
+            cx.update_window(self.window, |_, window, cx| {
+                saved.update(cx, |pane, cx| pane.open_connect_dialog(window, cx))
+            })
+            .map_err(|_| "closed")?;
+            self.frames(3, cx).await;
+            check(
+                self.dialog_open(cx)?,
+                "Enter password must open the connection dialog",
+            )?;
+            let focus = cx
+                .update_window(self.window, |_, window, cx| {
+                    saved.read(cx).fixture_focused_field(window, cx)
+                })
+                .map_err(|_| "closed")?;
+            check(
+                focus == Some(Field::Password),
+                &format!("a saved project's dialog must start on the password, not {focus:?}"),
+            )?;
+            shots += self
+                .shot_if(&dir, &name("17-saved-project-dialog"), cx)
+                .await?;
+            self.key("escape", cx)?;
+            self.frames(2, cx).await;
+            check(
+                !self.dialog_open(cx)?,
+                "Escape must close a saved project's dialog",
             )?;
         }
         Ok(shots)

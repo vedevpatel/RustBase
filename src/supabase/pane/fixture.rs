@@ -217,6 +217,9 @@ impl Fixture {
     /// server: what each says, that asking never deletes, and that backing
     /// out leaves everything as it was.
     async fn dialogs_while_expired(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        // The screenshot is of the project list, whatever was showing before.
+        self.update(cx, |_, _, cx| cx.emit(super::SupabaseEvent::ShowProjects))?;
+        self.settle(cx).await;
         self.snap(cx, "09-expired-token").await?;
         // The account list says what is wrong, with no request of its own.
         let requests = self.api.requests().len();

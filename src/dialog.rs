@@ -23,12 +23,15 @@ pub const WIDTH: f32 = 510.;
 /// of this, so the footer stays on screen at 900×600.
 const VERTICAL_ROOM: f32 = 96.;
 
+/// A key's action. Returns whether the dialog should close.
+pub type KeyAction = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
 /// What a dialog does for the two keys every dialog answers to.
 pub struct Keys {
     /// Enter, outside a multi-line field. Returns whether to close.
-    pub confirm: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
+    pub confirm: KeyAction,
     /// Escape. Returns whether to close.
-    pub cancel: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
+    pub cancel: KeyAction,
 }
 
 /// Opens `view` as a dialog, unless one is already open. Returns whether it

@@ -14,6 +14,7 @@ mod bench;
 mod catalog;
 mod connection;
 mod gallery;
+mod smoke;
 use crate::launch::{self, LaunchEvent};
 use crate::supabase::workspace::Link;
 pub use bench::run_bench;

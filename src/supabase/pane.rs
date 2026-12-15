@@ -1102,7 +1102,12 @@ impl SupabasePane {
         let needs_token =
             view.problem == Some(Problem::NeedsToken) || self.token_state() == TokenState::Missing;
         let header = self.render_header(&view, cx);
-        let banner = self.render_banner(&view, cx);
+        // The card below says the same thing, so a rejected token has no banner.
+        let banner = if needs_token {
+            None
+        } else {
+            self.render_banner(&view, cx)
+        };
         let rows = self.render_rows(&view, &saved, cx);
 
         v_flex()
