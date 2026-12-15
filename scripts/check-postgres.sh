@@ -124,6 +124,19 @@ GRANT SELECT (public_value) ON "Demo Space"."Restricted" TO rustbase_reader;
 GRANT SELECT ON "Demo Space"."Other session" TO rustbase_other;
 SQL
 
+# Optional representative workloads, kept out of the default fixture so the
+# stress fixtures and their recorded baselines stay comparable.
+workloads=false
+case "${RUSTBASE_FIXTURE_WORKLOADS:-}" in
+    "") ;;
+    realistic)
+        workloads=true
+        "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <scripts/fixtures/workloads.sql
+        export RUSTBASE_TEST_PG_WORKLOADS=realistic
+        ;;
+    *) echo "RUSTBASE_FIXTURE_WORKLOADS must be empty or 'realistic'." >&2; exit 1 ;;
+esac
+
 export RUSTBASE_TEST_PG_PORT="$port" RUSTBASE_TEST_PG_CA="$fixture/ca.pem"
 if [[ $# -gt 0 ]]; then
     "$@"
@@ -135,4 +148,11 @@ else
             exit 1
         fi
     done
+    if [[ $workloads == true ]]; then
+        cargo test --locked --color never postgres::workloads:: -- --ignored --nocapture | tee "$fixture/workload-results"
+        if ! grep -Fqx "test postgres::workloads::browses_representative_workloads ... ok" "$fixture/workload-results"; then
+            echo "The representative workload test did not pass." >&2
+            exit 1
+        fi
+    fi
 fi
