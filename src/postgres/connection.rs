@@ -436,6 +436,8 @@ fn tls_connector(ca_file: Option<&Path>) -> Result<MakeTlsConnector, String> {
 
 fn connect_error(err: tokio_postgres::Error, password_empty: bool) -> ConnectError {
     use tokio_postgres::error::SqlState;
+    #[cfg(test)]
+    eprintln!("connect_error debug: {err:?} closed={}", err.is_closed());
     // Without a SQLSTATE, an I/O source or a closed socket, the failure is in
     // TLS or the protocol. With no password given, the likeliest cause is that
     // the server wants one. Everything else needs the user to look.
