@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod credentials;
 pub mod management;
 #[cfg(test)]

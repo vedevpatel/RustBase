@@ -18,7 +18,8 @@ use crate::postgres::Endpoint;
 
 /// Each entry upgrades the schema by one version. Never edit an entry that has
 /// shipped; append a new one.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE accounts (
         id TEXT PRIMARY KEY,
         label TEXT NOT NULL,
@@ -38,7 +39,25 @@ const MIGRATIONS: &[&str] = &["
         created_at INTEGER NOT NULL
     );
     CREATE INDEX profiles_by_account ON profiles(account_id);
-"];
+",
+    // The metadata cache. Every row belongs to exactly one account or profile and
+    // is deleted with it, so one project's metadata can never outlive or leak into
+    // another's.
+    "
+    CREATE TABLE cached_discovery (
+        owner_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        payload TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        fetched_at INTEGER NOT NULL
+    );
+    CREATE TABLE cached_catalog (
+        owner_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+        payload TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        fetched_at INTEGER NOT NULL
+    );
+",
+];
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -562,7 +581,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let conn = store.conn();
         let mut columns = Vec::new();
-        for table in ["accounts", "profiles"] {
+        for table in ["accounts", "profiles", "cached_discovery", "cached_catalog"] {
             let mut statement = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
                 .unwrap();

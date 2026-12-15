@@ -123,7 +123,7 @@ pub struct ProjectDetail {
     pub database_version: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovery {
     pub organizations: Vec<Organization>,
     pub projects: Vec<Project>,
