@@ -125,20 +125,42 @@ impl Fixture {
             cpu() - cpu0
         );
 
-        // Idle with a dialog on screen, against idle without one: the app
-        // draws only when something changes.
-        let ten = Duration::from_secs(10);
-        let cpu0 = cpu();
-        cx.background_executor().timer(ten).await;
-        let with = cpu() - cpu0;
+        // Idle CPU over ten seconds in three states, twice each, in an order
+        // that alternates so drift does not favour one: no dialog; a dialog
+        // with an input focused (its caret blinks); a dialog with nothing
+        // focused.
         self.key("escape", cx)?;
         self.frames(2, cx).await;
-        let cpu0 = cpu();
-        cx.background_executor().timer(ten).await;
-        let without = cpu() - cpu0;
-        eprintln!(
-            "smoke idle over 10 s: dialog visible {with:.2} s CPU, no dialog {without:.2} s CPU"
-        );
+        let ten = Duration::from_secs(10);
+        for round in 0..2 {
+            for state in ["closed", "open, input focused", "open, nothing focused"] {
+                if state != "closed" {
+                    self.action(Box::new(ConnectPostgres), cx)?;
+                    self.frames(3, cx).await;
+                    if state == "open, nothing focused" {
+                        cx.update_window(self.window, |_, window, cx| window.blur(cx))
+                            .map_err(|_| "The window closed.".to_string())?;
+                        self.frames(2, cx).await;
+                    }
+                }
+                let cpu0 = cpu();
+                cx.background_executor().timer(ten).await;
+                let used = cpu() - cpu0;
+                eprintln!(
+                    "smoke idle round {}: {state}: {used:.2} s CPU over 10 s",
+                    round + 1
+                );
+                if state != "closed" {
+                    self.key("escape", cx)?;
+                    self.frames(2, cx).await;
+                    if self.dialog_open(cx)? {
+                        // Nothing was focused, so Escape needs a click-free path.
+                        self.update(cx, |_, window, cx| crate::dialog::close(window, cx))?;
+                        self.frames(2, cx).await;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

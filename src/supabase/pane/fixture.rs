@@ -262,6 +262,7 @@ impl Fixture {
         })
         .await?;
         self.refuse_dismissal(cx).await?;
+        self.snap(cx, "14-token-saving").await?;
         set_hold(self, cx, false)?;
         self.wait_for(cx, "the account to finish", |pane, _| {
             pane.persisting.is_none().then_some(())

@@ -1160,17 +1160,6 @@ pub fn stop_label(connecting: bool) -> &'static str {
     if connecting { "Cancel" } else { "Disconnect" }
 }
 
-#[cfg(test)]
-mod stop_label_tests {
-    use super::stop_label;
-
-    #[test]
-    fn only_a_connection_attempt_is_cancelled() {
-        assert_eq!(stop_label(true), "Cancel");
-        assert_eq!(stop_label(false), "Disconnect");
-    }
-}
-
 /// What the window around a project needs from its pane: the table list,
 /// the open table and the figures for the status bar.
 pub struct Status {
@@ -1331,5 +1320,16 @@ impl Render for PostgresPane {
                     .child(error.clone())
             }))
             .child(div().flex_1().min_h_0().min_w_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod stop_label_tests {
+    use super::stop_label;
+
+    #[test]
+    fn only_a_connection_attempt_is_cancelled() {
+        assert_eq!(stop_label(true), "Cancel");
+        assert_eq!(stop_label(false), "Disconnect");
     }
 }
