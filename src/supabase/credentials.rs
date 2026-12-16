@@ -100,7 +100,10 @@ impl<S: SecretStore> TokenVault<S> {
 }
 
 #[cfg(any(test, feature = "trace"))]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared by unit tests and the native fixtures; each uses a different part"
+)]
 pub mod memory {
     use std::collections::HashMap;
     use std::sync::Mutex;

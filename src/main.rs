@@ -6,9 +6,6 @@ mod launch;
 mod layout;
 mod metrics;
 mod postgres;
-// Parts of the Management API client, store and cache are not used by the
-// app yet: background revalidation of discovery and projects comes later.
-#[allow(dead_code)]
 mod supabase;
 mod switcher;
 mod theme;

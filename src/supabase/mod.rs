@@ -6,7 +6,10 @@ pub mod management;
 pub mod pane;
 // Also built for the native fixtures, which serve canned API responses.
 #[cfg(any(test, feature = "trace"))]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared by unit tests and the native fixtures; each uses a different part"
+)]
 mod mock;
 pub mod store;
 pub mod switcher;
