@@ -302,3 +302,170 @@ pub(super) fn outcome(delivered: bool, settled: bool, recovered: bool) -> StopOu
         (true, true) => StopOutcome::Recovered,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::future::{pending, ready};
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn run<F: Future>(future: F) -> F::Output {
+        super::super::connection::runtime()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_read_that_ends_first_sends_nothing() {
+        let halt = AtomicBool::new(false);
+        let sent = Cell::new(0);
+        let (request, stop) = oneshot::channel();
+        // A stop that arrives together with the result loses the tie.
+        request.send(()).unwrap();
+        let supervised = run(supervise(
+            ready(Ok::<_, ()>(7)),
+            &halt,
+            Some(stop),
+            LONG,
+            LONG,
+            || {
+                sent.set(sent.get() + 1);
+                ready(true)
+            },
+        ));
+        assert!(matches!(supervised, Supervised::Ran(Ok(7))));
+        assert_eq!(sent.get(), 0, "a finished read was cancelled");
+        assert!(!halt.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_stop_halts_then_cancels_once_then_waits_for_the_read() {
+        let halt = AtomicBool::new(false);
+        let sent = Cell::new(0);
+        let (request, stop) = oneshot::channel();
+        let (finish, finished) = oneshot::channel::<()>();
+        request.send(()).unwrap();
+        let read = async {
+            // Answers only after the cancel was delivered.
+            finished.await.unwrap();
+            Ok::<u8, ()>(1)
+        };
+        let supervised = run(supervise(read, &halt, Some(stop), LONG, LONG, || {
+            sent.set(sent.get() + 1);
+            assert!(halt.load(Ordering::Acquire), "cancelled before halting");
+            finish.send(()).unwrap();
+            ready(true)
+        }));
+        assert!(matches!(
+            supervised,
+            Supervised::Stopped {
+                cause: StopCause::User,
+                delivered: true,
+                settled: true
+            }
+        ));
+        assert_eq!(sent.get(), 1);
+    }
+
+    #[test]
+    fn an_undelivered_cancel_does_not_wait_for_the_read() {
+        let halt = AtomicBool::new(false);
+        let (request, stop) = oneshot::channel();
+        request.send(()).unwrap();
+        let supervised = run(supervise(
+            pending::<Result<(), ()>>(),
+            &halt,
+            Some(stop),
+            LONG,
+            LONG,
+            || ready(false),
+        ));
+        assert!(matches!(
+            supervised,
+            Supervised::Stopped {
+                delivered: false,
+                settled: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_read_that_never_answers_is_not_settled() {
+        let halt = AtomicBool::new(false);
+        let (request, stop) = oneshot::channel();
+        request.send(()).unwrap();
+        let supervised = run(supervise(
+            pending::<Result<(), ()>>(),
+            &halt,
+            Some(stop),
+            LONG,
+            Duration::from_millis(20),
+            || ready(true),
+        ));
+        assert!(matches!(
+            supervised,
+            Supervised::Stopped {
+                delivered: true,
+                settled: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_deadline_stops_a_read() {
+        let halt = AtomicBool::new(false);
+        let supervised = run(supervise(
+            pending::<Result<(), ()>>(),
+            &halt,
+            None,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            || ready(true),
+        ));
+        assert!(matches!(
+            supervised,
+            Supervised::Stopped {
+                cause: StopCause::Deadline,
+                ..
+            }
+        ));
+        assert!(halt.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_dropped_stop_request_is_not_a_stop() {
+        let halt = AtomicBool::new(false);
+        let (request, stop) = oneshot::channel::<()>();
+        drop(request);
+        let (finish, finished) = oneshot::channel::<()>();
+        let read = async {
+            finished.await.unwrap();
+            Ok::<u8, ()>(3)
+        };
+        let supervised = run(async {
+            let supervised = supervise(read, &halt, Some(stop), LONG, LONG, || ready(true));
+            let mut supervised = pin!(supervised);
+            // The dropped request is seen, and ignored, before the read ends.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), supervised.as_mut())
+                    .await
+                    .is_err()
+            );
+            finish.send(()).unwrap();
+            supervised.await
+        });
+        assert!(matches!(supervised, Supervised::Ran(Ok(3))));
+    }
+
+    #[test]
+    fn only_a_confirmed_settled_recovered_stop_keeps_the_session() {
+        assert_eq!(outcome(true, true, true), StopOutcome::Recovered);
+        assert_eq!(outcome(false, false, false), StopOutcome::Undelivered);
+        assert_eq!(outcome(true, false, false), StopOutcome::Unconfirmed);
+        assert_eq!(outcome(true, true, false), StopOutcome::Unconfirmed);
+    }
+}

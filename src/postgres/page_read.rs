@@ -183,6 +183,16 @@ mod tests {
         reads.active().expect("a read was started")
     }
 
+    /// Starts a read and keeps the worker's end of its stop request.
+    fn start_listening(reads: &mut PageReads) -> (ReadId, StopRequest) {
+        let mut request = None;
+        reads.start(|_, stop| {
+            request = Some(stop);
+            Task::ready(())
+        });
+        (reads.active().unwrap(), request.unwrap())
+    }
+
     #[test]
     fn only_the_read_in_flight_finishes() {
         let mut reads = PageReads::default();
@@ -223,5 +233,48 @@ mod tests {
             Task::ready(())
         });
         assert_eq!(seen, reads.active());
+    }
+
+    #[test]
+    fn a_stop_is_sent_once_and_only_to_the_read_in_flight() {
+        let mut reads = PageReads::default();
+        let (id, mut request) = start_listening(&mut reads);
+        assert!(
+            !reads.request_stop(ReadId(id.0 + 1)),
+            "an unknown read stopped"
+        );
+        assert!(!reads.is_stopping());
+        assert!(request.try_recv().is_err(), "the worker heard a stray stop");
+        assert!(reads.request_stop(id));
+        assert!(reads.is_stopping() && reads.is_pending());
+        assert!(!reads.request_stop(id), "a second stop was sent");
+        assert!(
+            request.try_recv().is_ok(),
+            "the worker did not hear the stop"
+        );
+        // Its result is not shown, and the slot is idle again.
+        assert_eq!(reads.finish(id), Finish::AfterStop);
+        assert!(!reads.is_pending() && !reads.is_stopping());
+    }
+
+    #[test]
+    fn a_stale_id_cannot_stop_a_newer_read() {
+        let mut reads = PageReads::default();
+        let first = start(&mut reads);
+        assert_eq!(reads.finish(first), Finish::Apply);
+        let (second, mut request) = start_listening(&mut reads);
+        assert!(!reads.request_stop(first));
+        assert!(!reads.is_stopping());
+        assert!(request.try_recv().is_err());
+        assert_eq!(reads.finish(second), Finish::Apply);
+    }
+
+    #[test]
+    fn a_stop_after_the_worker_finished_still_hides_the_result() {
+        let mut reads = PageReads::default();
+        let (id, request) = start_listening(&mut reads);
+        drop(request); // The worker is done; its result is on its way.
+        assert!(reads.request_stop(id));
+        assert_eq!(reads.finish(id), Finish::AfterStop);
     }
 }
