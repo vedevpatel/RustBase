@@ -56,7 +56,7 @@ fn usage() -> ! {
     );
     #[cfg(feature = "trace")]
     eprintln!(
-        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench | shell-fixture | catalog-fixture | catalog-gallery | catalog-bench | connection-fixture"
+        "fixture validation: --script postgres-fixture | keychain-fixture | supabase-fixture | switcher-fixture | switcher-bench | shell-fixture | catalog-fixture | catalog-gallery | catalog-bench | connection-fixture | launch-fixture"
     );
     std::process::exit(2);
 }
@@ -189,6 +189,7 @@ fn main() {
                                 | Script::CatalogGallery
                                 | Script::ConnectionFixture
                                 | Script::CatalogBench
+                                | Script::LaunchFixture
                         )
                     ) {
                         *shell_view.borrow_mut() = Some(view.downgrade());
@@ -238,6 +239,8 @@ fn main() {
                                 app::run_catalog_gallery(view, handle, cx);
                             } else if metrics.script == Some(Script::CatalogBench) {
                                 app::run_catalog_bench(view, handle, cx);
+                            } else if metrics.script == Some(Script::LaunchFixture) {
+                                app::run_launch_fixture(view, handle, cx);
                             } else {
                                 app::run_shell_fixture(view, handle, cx);
                             }

@@ -14,6 +14,7 @@ mod bench;
 mod catalog;
 mod connection;
 mod gallery;
+mod launch_list;
 mod smoke;
 use crate::launch::{self, LaunchEvent};
 use crate::supabase::workspace::Link;
@@ -22,6 +23,7 @@ pub use catalog::run_catalog;
 pub use connection::run_connection;
 pub(crate) use gallery::capture_window;
 pub use gallery::run_gallery;
+pub use launch_list::run_launch;
 
 pub fn run(view: WeakEntity<RustBase>, window: AnyWindowHandle, cx: &mut App) {
     let fixture = Fixture {

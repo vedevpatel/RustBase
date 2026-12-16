@@ -73,7 +73,25 @@ pub enum LaunchEvent {
 pub struct Launch {
     workspace: Entity<Workspace>,
     scroll: UniformListScrollHandle,
+    #[cfg(feature = "trace")]
+    probe: Probe,
     _observe: Subscription,
+}
+
+/// What the list built, for the launch fixture.
+#[cfg(feature = "trace")]
+#[derive(Default)]
+pub struct Probe {
+    /// Rows built since the fixture last reset this, counting the one GPUI
+    /// lays out to learn the row height.
+    pub built: usize,
+    /// The rows the last call built, in order: the ones on screen.
+    pub shown: Range<usize>,
+    /// Their ids and connection states.
+    pub rows: Vec<(String, Link)>,
+    /// Where the heading, the saved list (or the empty state) and the
+    /// actions were laid out in the last frame, in that order.
+    pub column: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
 }
 
 impl EventEmitter<LaunchEvent> for Launch {}
@@ -84,16 +102,36 @@ impl Launch {
         Self {
             workspace,
             scroll: UniformListScrollHandle::new(),
+            #[cfg(feature = "trace")]
+            probe: Probe::default(),
             _observe: observe,
         }
     }
 
+    #[cfg(feature = "trace")]
+    pub fn probe(&mut self) -> &mut Probe {
+        &mut self.probe
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.scroll
+    }
+
     /// Builds the rows in `range`, and nothing for the others.
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Div> {
+        #[cfg(feature = "trace")]
+        let shown = range.clone();
         let rows: Vec<Row> = {
             let workspace = self.workspace.read(cx);
             range.filter_map(|index| row(workspace, index)).collect()
         };
+        #[cfg(feature = "trace")]
+        {
+            self.probe.built += rows.len();
+            self.probe.shown = shown;
+            self.probe.rows = rows.iter().map(|row| (row.id.clone(), row.link)).collect();
+        }
         let border = cx.theme().border;
         rows.iter()
             .map(|row| {
@@ -302,6 +340,11 @@ impl Render for Launch {
             .when_some(saved, |column, saved| column.child(saved))
             .when(count == 0, |column| column.child(self.render_empty(cx)))
             .child(actions);
+        #[cfg(feature = "trace")]
+        let column = {
+            let laid_out = self.probe.column.clone();
+            column.on_children_prepainted(move |bounds, _, _| *laid_out.borrow_mut() = bounds)
+        };
 
         div()
             .id("launch")

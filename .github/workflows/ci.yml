@@ -98,6 +98,8 @@ jobs:
         run: target/release/rustbase --script switcher-fixture
       - name: Application shell, launch screen and responsive drawer
         run: target/release/rustbase --script shell-fixture
+      - name: Launch screen list from 0 to 10,000 saved projects
+        run: target/release/rustbase --script launch-fixture
       - name: Searchable catalog, schema groups, keyboard and project isolation
         run: target/release/rustbase --script catalog-fixture
       - uses: actions/upload-artifact@v4
