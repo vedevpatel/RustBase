@@ -228,6 +228,10 @@ async fn check_isolation(fixture: &Fixture, cx: &mut AsyncApp) -> Result<(), Str
     Ok(())
 }
 
+fn round_attempts(delays: &[Duration]) -> impl Iterator<Item = (usize, &[Duration])> {
+    (1..=ATTEMPTS).zip(std::iter::repeat(delays))
+}
+
 /// Runs one round until it produces clean samples. Disturbed attempts are
 /// recorded in the trace and the tally, then repeated from a known state.
 async fn measure(
@@ -238,7 +242,7 @@ async fn measure(
     tally: &mut Tally,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    for attempt in 1..=ATTEMPTS {
+    for (attempt, delays) in round_attempts(delays) {
         resync(fixture, cx).await?;
         metrics::mark(&format!("bench attempt begin: {kind} {}", target.name));
         match round(fixture, target, kind, delays, tally, cx).await? {
@@ -509,10 +513,15 @@ mod tests {
         let a = build_a.round("blo");
         let b = build_b.round("blo");
         assert_eq!(a.len(), 5);
-        // Build B was disturbed after open and one character. Each attempt
-        // starts reading the same reserved array from the beginning.
-        assert_eq!(b[..2], a[..2]);
-        assert_eq!(b, a);
+        let mut attempts = round_attempts(&b);
+        // Build B was disturbed after open and one character.
+        let (first, delays) = attempts.next().unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(delays[..2], a[..2]);
+        let (retry, delays) = attempts.next().unwrap();
+        assert_eq!(retry, 2);
+        assert_eq!(delays, a);
+        assert_eq!(attempts.count(), ATTEMPTS - 2);
         assert_eq!(build_b.round("39"), build_a.round("39"));
     }
 
