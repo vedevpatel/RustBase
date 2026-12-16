@@ -21,7 +21,7 @@ use super::connection::{
     self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, ReadError, ReadKind,
     Session, TablePage,
 };
-use super::page_read::{PageReads, PageRequest, ReadId};
+use super::page_read::{Finish, PageReads, PageRequest, ReadId};
 use super::problem::{self, Field, Problem};
 use crate::supabase::cache::{CachedTable, CatalogSnapshot};
 use crate::supabase::credentials::SecretStore as _;
@@ -153,9 +153,14 @@ pub struct PostgresPane {
     /// on so that a result already on its way is ignored.
     connecting: Option<Task<()>>,
     /// The page read of the live session. Starts in `load_page` while
-    /// nothing is in flight; ends in `complete_read`, or is dropped by
-    /// `disconnect` and `release`. See `page_read::PageReads`.
+    /// nothing is in flight; `stop_read` asks it to stop on the server; ends
+    /// in `complete_read`, or is abandoned by `disconnect` and `release`. See
+    /// `page_read::PageReads`.
     reads: PageReads,
+    /// How the last read ended when it was stopped (by the user or the
+    /// deadline) or cancelled by the server, with the session kept. The work
+    /// area says so until the next read.
+    outcome: Option<ReadKind>,
     connection_watch: Option<Task<()>>,
     generation: u64,
     selected_table: Option<usize>,
@@ -198,6 +203,7 @@ impl PostgresPane {
             session: None,
             connecting: None,
             reads: PageReads::default(),
+            outcome: None,
             connection_watch: None,
             generation: 0,
             selected_table: None,
@@ -525,7 +531,7 @@ impl PostgresPane {
         self.generation = self.generation.wrapping_add(1);
         self.active = false;
         self.connecting = None;
-        self.reads.stop();
+        self.reads.abandon();
         self.connection_watch = None;
         self.session = None;
         self.ticker = None;
@@ -535,12 +541,13 @@ impl PostgresPane {
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         self.connecting = None;
-        self.reads.stop();
+        self.reads.abandon();
         self.connection_watch = None;
         self.session = None;
         self.selected_table = None;
         self.page = None;
         self.error = None;
+        self.outcome = None;
         self.failure = None;
         self.stopped = None;
         self.link.reset();
@@ -557,14 +564,14 @@ impl PostgresPane {
     /// was open so the work area can say what happened and offer a way back.
     ///
     /// A lost connection retries with backoff, like any network failure. A
-    /// read that ran out of time does not: the server answered, so waiting
-    /// and trying the same read again is the user's call.
+    /// stop that could not be confirmed does not: the server was reachable,
+    /// so reconnecting is the user's call.
     fn stop(&mut self, kind: ReadKind, window: &mut Window, cx: &mut Context<Self>) {
         let table = self
             .open_table()
             .map(|(schema, name)| format!("{schema}.{name}"));
         self.disconnect(cx);
-        if problem::read_ends_session(kind) && !matches!(kind, ReadKind::TimedOut { .. }) {
+        if matches!(kind, ReadKind::Lost) {
             self.link.lost(now());
         }
         self.link_changed(window, cx);
@@ -668,13 +675,14 @@ impl PostgresPane {
         };
         crate::metrics::mark("postgres page requested");
         self.error = None;
+        self.outcome = None;
         if self.selected_table != Some(index) {
             self.page = None;
         }
         self.selected_table = Some(index);
-        self.reads.start(|id| {
+        self.reads.start(|id, stop| {
             cx.spawn_in(window, async move |this, cx| {
-                let result = request.execute(runtime).await;
+                let result = request.execute(runtime, stop).await;
                 let _ = cx.update(|window, cx| {
                     let _ = this.update(cx, |pane, cx| {
                         pane.complete_read(id, result, window, cx);
@@ -729,8 +737,9 @@ impl PostgresPane {
     }
 
     /// The result of read `id` arrived. Only the read in flight is applied:
-    /// one that was stopped, by a disconnect, an eviction or the end of its
-    /// session, is late and changes nothing.
+    /// one that was abandoned, by a disconnect, an eviction or the end of its
+    /// session, is late and changes nothing. After a Stop, rows that arrived
+    /// anyway are not shown: the user asked for them not to be.
     fn complete_read(
         &mut self,
         id: ReadId,
@@ -738,8 +747,46 @@ impl PostgresPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reads.finish(id) {
-            self.apply_page(result, window, cx);
+        match self.reads.finish(id) {
+            Finish::Late => {}
+            Finish::Apply => self.apply_page(result, window, cx),
+            Finish::AfterStop => match result {
+                Ok(_) => self.read_stopped(ReadKind::Stopped, cx),
+                Err(error) => self.apply_page(Err(error), window, cx),
+            },
+        }
+    }
+
+    /// Asks the read in flight to stop on the server. Repeated requests, and
+    /// requests with nothing to stop, do nothing. The session stays open if
+    /// the server confirms; see `cancel`.
+    pub fn stop_read(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.reads.active()
+            && self.reads.request_stop(id)
+        {
+            crate::metrics::mark("postgres stop requested");
+            cx.notify();
+        }
+    }
+
+    /// A read ended without rows, and the session recovered: say why, keep
+    /// the rows already on screen, and let the window give the grid its
+    /// focus back.
+    fn read_stopped(&mut self, kind: ReadKind, cx: &mut Context<Self>) {
+        self.outcome = Some(kind);
+        let grid = self
+            .page
+            .as_ref()
+            .map(|page| page.grid.read(cx).focus_handle(cx));
+        cx.emit(PaneEvent::PageSettled(grid));
+        cx.notify();
+    }
+
+    /// Reads the open table again after a read that did not finish.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_table {
+            let offset = self.page.as_ref().map_or(0, |page| page.offset);
+            self.load_page(index, offset, window, cx);
         }
     }
 
@@ -783,14 +830,16 @@ impl PostgresPane {
                     .map(|page| page.grid.read(cx).focus_handle(cx));
                 cx.emit(PaneEvent::PageSettled(grid));
             }
-            Err(error) => {
+            Err(error) if problem::read_ends_session(error.kind) => {
                 cx.emit(PaneEvent::PageSettled(None));
-                if problem::read_ends_session(error.kind) {
-                    self.stop(error.kind, window, cx);
-                } else {
-                    self.error = Some(error.message);
-                }
+                self.stop(error.kind, window, cx);
             }
+            Err(error) if error.kind == ReadKind::Rejected => {
+                cx.emit(PaneEvent::PageSettled(None));
+                self.error = Some(error.message);
+            }
+            // Stopped, timed out or cancelled by the server, and recovered.
+            Err(error) => self.read_stopped(error.kind, cx),
         }
         cx.notify();
     }
@@ -1016,6 +1065,33 @@ impl PostgresPane {
                 .min_w_0()
                 .child(page.grid.clone())
                 .into_any_element(),
+            None if self.reads.is_stopping() => notice(
+                Spinner::new(),
+                "Stopping the read…",
+                "Waiting for PostgreSQL to confirm. The connection stays open.",
+                None,
+                div(),
+                cx,
+            )
+            .flex_1()
+            .into_any_element(),
+            None if !self.busy()
+                && let Some(kind) = self.outcome =>
+            {
+                let read = problem::read_problem(kind);
+                notice(
+                    quiet(IconName::Table),
+                    read.title,
+                    read.detail.text(),
+                    None,
+                    Button::new("read-retry")
+                        .label(read.action)
+                        .on_click(cx.listener(|pane, _, window, cx| pane.retry(window, cx))),
+                    cx,
+                )
+                .flex_1()
+                .into_any_element()
+            }
             None if self.busy() => notice(
                 Spinner::new(),
                 "Loading rows…",
@@ -1048,12 +1124,24 @@ impl PostgresPane {
             .flex_1()
             .into_any_element(),
         };
+        let kept_rows = self
+            .outcome
+            .filter(|_| self.page.is_some())
+            .map(problem::kept_rows_note);
         v_flex()
             .size_full()
             .children(
                 self.keychain_status
                     .map(|status| div().px_3().py_1().text_sm().child(status)),
             )
+            .children(kept_rows.map(|note| {
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(note)
+            }))
             .child(body)
     }
 }
@@ -1073,6 +1161,9 @@ pub struct FixtureState {
     pub field_errors: Vec<Field>,
     pub busy: bool,
     pub connecting: bool,
+    pub stopping: bool,
+    /// How the last read ended, when it was stopped and the session kept.
+    pub outcome: Option<ReadKind>,
     pub link: Link,
     pub dialog: bool,
     pub connected: bool,
@@ -1099,6 +1190,8 @@ impl PostgresPane {
             field_errors: self.field_errors.iter().map(|(field, _)| *field).collect(),
             busy: self.busy(),
             connecting: self.status().connecting,
+            stopping: self.reads.is_stopping(),
+            outcome: self.outcome,
             link: self.link,
             dialog: self.dialog_open(),
             connected: self.session.is_some(),
@@ -1173,9 +1266,8 @@ impl PostgresPane {
 /// What the shell runs after a table is chosen from the drawer.
 pub type OnOpen = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The toolbar's button for ending what the pane is doing. Only a connection
-/// attempt can be cancelled; a read cannot yet, so stopping one ends the
-/// session, and the button says so.
+/// The toolbar's button for ending the session, or cancelling one being
+/// opened. A read in flight has its own Stop button (`Status::reading`).
 pub fn stop_label(connecting: bool) -> &'static str {
     if connecting { "Cancel" } else { "Disconnect" }
 }
@@ -1186,10 +1278,13 @@ pub struct Status {
     /// "Verified TLS · role" while a session is live.
     pub connection: Option<String>,
     pub busy: bool,
-    /// A connection attempt is in flight and there is no session yet. Only
-    /// then does stopping it cancel anything: during a read it ends the
-    /// session, because a query in flight cannot be cancelled.
+    /// A connection attempt is in flight and there is no session yet:
+    /// Cancel ends it.
     pub connecting: bool,
+    /// A page read is in flight and can be stopped on the server.
+    pub reading: bool,
+    /// A stop was requested and the server has not confirmed it yet.
+    pub stopping: bool,
     /// A note about the rows on screen.
     pub caption: Option<&'static str>,
     pub pages: Option<Pages>,
@@ -1231,15 +1326,19 @@ impl PostgresPane {
                 limit_reached: page.preview_limit_reached,
             }
         });
+        let stopping = self.reads.is_stopping();
         Status {
             caption: match (&self.session, busy, &self.page) {
                 (None, ..) => None,
+                (_, true, _) if stopping => Some("Stopping…"),
                 (_, true, _) => Some("Loading rows…"),
                 _ => None,
             },
             connection,
             busy,
             connecting: self.connecting.is_some(),
+            reading: self.reads.is_pending() && !stopping,
+            stopping,
             pages,
             can_refresh: self.session.is_some() && !busy && self.selected_table.is_some(),
             can_save: self.session.is_some() && self.profile_id.is_none(),

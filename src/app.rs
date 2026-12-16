@@ -1221,6 +1221,24 @@ impl RustBase {
                     ),
                 )
             })
+            .when(status.reading || status.stopping, |bar| {
+                let pane = pane.clone();
+                let label = if status.stopping {
+                    "Stopping…"
+                } else {
+                    "Stop"
+                };
+                bar.child(
+                    action("stop-read", label, status.reading).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            // Once stopped, the grid takes focus back unless the
+                            // user has moved on (see `page_settled`).
+                            this.awaiting_grid = Some(pane.entity_id());
+                            pane.update(cx, |pane, cx| pane.stop_read(cx));
+                        },
+                    )),
+                )
+            })
             .when(status.can_disconnect, |bar| {
                 let pane = pane.clone();
                 bar.child(

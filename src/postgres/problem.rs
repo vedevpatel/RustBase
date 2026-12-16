@@ -173,6 +173,9 @@ pub struct ReadProblem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadDetail {
     TimedOut { seconds: u64 },
+    Stopped,
+    ServerCancelled,
+    CancelFailed,
     Lost,
     Rejected,
 }
@@ -181,8 +184,22 @@ impl ReadDetail {
     pub fn text(self) -> String {
         match self {
             Self::TimedOut { seconds } => format!(
-                "The read exceeded {seconds} seconds. Reconnect and retry when the database is ready."
+                "The read took longer than {seconds} seconds, so it was stopped on the server. \
+                 The connection is still open: try again, or pick another table."
             ),
+            Self::Stopped => {
+                "The read was stopped on the server. The connection is still open.".into()
+            }
+            Self::ServerCancelled => {
+                "PostgreSQL cancelled the read: its statement timeout, or an administrator. \
+                 The connection is still open."
+                    .into()
+            }
+            Self::CancelFailed => {
+                "PostgreSQL did not confirm the read had stopped, so the connection was closed. \
+                 Reconnect to keep reading."
+                    .into()
+            }
             Self::Lost => "Showing saved table names. Reconnect to read current rows.".into(),
             Self::Rejected => {
                 "The server refused this read. The connection is still open, so you can pick \
@@ -198,6 +215,21 @@ pub fn read_problem(kind: ReadKind) -> ReadProblem {
         ReadKind::TimedOut { seconds } => ReadProblem {
             title: "Read timed out",
             detail: ReadDetail::TimedOut { seconds },
+            action: "Try again",
+        },
+        ReadKind::Stopped => ReadProblem {
+            title: "Read stopped",
+            detail: ReadDetail::Stopped,
+            action: "Try again",
+        },
+        ReadKind::ServerCancelled => ReadProblem {
+            title: "Read cancelled by the server",
+            detail: ReadDetail::ServerCancelled,
+            action: "Try again",
+        },
+        ReadKind::CancelFailed { .. } => ReadProblem {
+            title: "Could not stop the read",
+            detail: ReadDetail::CancelFailed,
             action: "Reconnect",
         },
         ReadKind::Lost => ReadProblem {
@@ -213,10 +245,23 @@ pub fn read_problem(kind: ReadKind) -> ReadProblem {
     }
 }
 
-/// Whether a failure ends the session by itself: only a rejected read leaves
-/// the connection open.
+/// Whether a failure ends the session by itself: a lost connection, or a
+/// stop whose recovery could not be confirmed. A stopped, timed-out or
+/// server-cancelled read has recovered, and keeps the session.
 pub fn read_ends_session(kind: ReadKind) -> bool {
-    !matches!(kind, ReadKind::Rejected)
+    matches!(kind, ReadKind::Lost | ReadKind::CancelFailed { .. })
+}
+
+/// The one line shown above rows that a stopped read left on screen.
+pub fn kept_rows_note(kind: ReadKind) -> String {
+    let what = match kind {
+        ReadKind::TimedOut { seconds } => {
+            format!("The read took longer than {seconds} seconds and was stopped.")
+        }
+        ReadKind::ServerCancelled => "PostgreSQL cancelled the read.".into(),
+        _ => "Stopped.".into(),
+    };
+    format!("{what} The rows shown are from before.")
 }
 
 #[cfg(test)]
@@ -293,9 +338,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_rejected_read_keeps_the_session() {
-        assert!(read_ends_session(ReadKind::TimedOut { seconds: 8 }));
-        assert!(read_ends_session(ReadKind::Lost));
-        assert!(!read_ends_session(ReadKind::Rejected));
+    fn a_recovered_stop_keeps_the_session_and_says_so() {
+        use super::super::cancel::StopCause;
+        for kind in [
+            ReadKind::Stopped,
+            ReadKind::TimedOut { seconds: 8 },
+            ReadKind::ServerCancelled,
+            ReadKind::Rejected,
+        ] {
+            assert!(!read_ends_session(kind), "{kind:?}");
+            let text = read_problem(kind).detail.text();
+            assert!(text.contains("still open"), "{kind:?}: {text}");
+            assert!(!text.to_lowercase().contains("reach"), "{kind:?}");
+        }
+        for kind in [
+            ReadKind::Lost,
+            ReadKind::CancelFailed {
+                cause: StopCause::User,
+            },
+        ] {
+            assert!(read_ends_session(kind), "{kind:?}");
+        }
+        // 57014 alone does not say who cancelled: neither cause is claimed.
+        let server = read_problem(ReadKind::ServerCancelled).detail.text();
+        assert!(server.contains("statement timeout, or an administrator"));
     }
 }

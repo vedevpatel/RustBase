@@ -1,3 +1,4 @@
+use super::cancel::{self, CancelTarget, StopCause, StopOutcome, StopRequest, Supervised};
 use super::problem::Field;
 use std::fs::File;
 use std::io::Read as _;
@@ -359,9 +360,22 @@ impl Session {
             })?;
         let config = client_config(endpoint, password);
 
-        let (mut client, connection) = connect_each_address(&config, endpoint, tls)
-            .await
-            .map_err(|(err, unresolved)| connect_error(err, password.is_empty(), unresolved))?;
+        let (mut client, connection, address) =
+            connect_each_address(&config, endpoint, tls.clone())
+                .await
+                .map_err(|(err, unresolved)| connect_error(err, password.is_empty(), unresolved))?;
+        // Cancelling goes to the address this session is connected to, with
+        // the same verified TLS. Without a known address there is no target,
+        // and stopping a read closes the connection instead.
+        let cancel = address.map(|ip| {
+            Arc::new(CancelTarget::new(
+                client.cancel_token(),
+                ip,
+                endpoint.port,
+                endpoint.host.clone(),
+                tls,
+            ))
+        });
         #[cfg(feature = "trace")]
         let connected_at = std::time::Instant::now();
         let (ended, connection_ended) = oneshot::channel();
@@ -385,6 +399,7 @@ impl Session {
                 client: Mutex::new(client),
                 driver: driver.abort_handle(),
                 retired: AtomicBool::new(false),
+                cancel,
             }),
             role,
             tables,
@@ -403,15 +418,27 @@ pub(super) struct ReadConnection {
     client: Mutex<Client>,
     driver: AbortHandle,
     retired: AtomicBool,
+    /// How to cancel this session's running statement on the server.
+    cancel: Option<Arc<CancelTarget>>,
 }
 
 /// What a failed read means, apart from its message. A timeout is not a lost
 /// connection: the server was reachable and the read ran out of time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadKind {
-    /// The read exceeded a deadline: this app's, or the server's statement
-    /// timeout (SQLSTATE 57014). `seconds` is the limit that applied.
+    /// The user stopped the read; the server cancelled it and the session
+    /// recovered.
+    Stopped,
+    /// The read exceeded this app's deadline of `seconds`; the server
+    /// cancelled it and the session recovered.
     TimedOut { seconds: u64 },
+    /// The server cancelled the statement without being asked by this read
+    /// (SQLSTATE 57014): its statement timeout, or someone else's cancel.
+    /// Which one cannot be told apart, so neither is claimed.
+    ServerCancelled,
+    /// A stop could not be confirmed: the cancel request did not reach the
+    /// server, or the session did not recover. The connection was closed.
+    CancelFailed { cause: StopCause },
     /// The connection is gone or unusable.
     Lost,
     /// The server answered with an error for this read, and the connection is fine.
@@ -434,32 +461,58 @@ impl ReadError {
         }
     }
 
-    fn timed_out(deadline: Duration) -> Self {
+    /// What a stop came to. Only a recovered session stays open.
+    fn stopped(cause: StopCause, outcome: StopOutcome, deadline: Duration) -> Self {
+        let seconds = deadline.as_secs();
+        let (message, kind) = match (outcome, cause) {
+            (StopOutcome::Recovered, StopCause::User) => ("Stopped.".into(), ReadKind::Stopped),
+            (StopOutcome::Recovered, StopCause::Deadline) => (
+                format!("The read took longer than {seconds} seconds and was stopped."),
+                ReadKind::TimedOut { seconds },
+            ),
+            (StopOutcome::Undelivered, _) => (
+                "The request to stop the read did not reach PostgreSQL, so the connection was \
+                 closed."
+                    .into(),
+                ReadKind::CancelFailed { cause },
+            ),
+            (StopOutcome::Unconfirmed, _) => (
+                "PostgreSQL did not confirm the read had stopped, so the connection was closed."
+                    .into(),
+                ReadKind::CancelFailed { cause },
+            ),
+        };
         Self {
-            message: "The PostgreSQL read timed out.".into(),
-            reconnect: true,
-            kind: ReadKind::TimedOut {
-                seconds: deadline.as_secs(),
-            },
+            message,
+            reconnect: outcome != StopOutcome::Recovered,
+            kind,
+        }
+    }
+
+    /// The read was told to stop before its next statement.
+    fn halted() -> Self {
+        Self {
+            message: "Stopped before the next statement.".into(),
+            reconnect: false,
+            kind: ReadKind::Stopped,
         }
     }
 
     fn postgres(action: &str, err: tokio_postgres::Error) -> Self {
-        let statement_timeout =
-            err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
+        // A cancelled statement (57014) ends with an ordinary error response:
+        // the connection stays in step, and the dropped transaction rolls
+        // back. Only a failed connection or a server shutting down retires it.
+        let cancelled = err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
         let reconnect = err.code().is_none_or(|code| {
-            code.code().starts_with("08")
-                || matches!(code.code(), "57014" | "57P01" | "57P02" | "57P03")
+            code.code().starts_with("08") || matches!(code.code(), "57P01" | "57P02" | "57P03")
         });
         Self {
             message: query_error(action, err),
             reconnect,
-            kind: if statement_timeout {
-                ReadKind::TimedOut {
-                    seconds: STATEMENT_TIMEOUT.as_secs(),
-                }
-            } else if reconnect {
+            kind: if reconnect {
                 ReadKind::Lost
+            } else if cancelled {
+                ReadKind::ServerCancelled
             } else {
                 ReadKind::Rejected
             },
@@ -468,41 +521,121 @@ impl ReadError {
 }
 
 impl ReadConnection {
+    /// Reads a page that nothing but the client deadline stops.
+    #[cfg(any(test, feature = "trace"))]
     pub async fn load_page(&self, table: &TableRef, offset: usize) -> Result<TablePage, ReadError> {
-        self.run(QUERY_TIMEOUT, TablePage::load(&self.client, table, offset))
-            .await
+        self.read_page(table, offset, None).await
     }
 
-    async fn run<T>(
+    /// Reads a page. `stop` stops it on the server, as the client deadline
+    /// does; see the `cancel` module.
+    pub async fn read_page(
+        &self,
+        table: &TableRef,
+        offset: usize,
+        stop: Option<StopRequest>,
+    ) -> Result<TablePage, ReadError> {
+        self.read_within(QUERY_TIMEOUT, table, offset, stop).await
+    }
+
+    async fn read_within(
         &self,
         deadline: Duration,
-        read: impl Future<Output = Result<T, ReadError>>,
-    ) -> Result<T, ReadError> {
+        table: &TableRef,
+        offset: usize,
+        stop: Option<StopRequest>,
+    ) -> Result<TablePage, ReadError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(ReadError::disconnected(
                 "The PostgreSQL connection has closed.",
             ));
         }
-        let mut guard = RetireOnDrop(Some(self));
-        let result = tokio::time::timeout(deadline, read)
-            .await
-            .unwrap_or_else(|_| Err(ReadError::timed_out(deadline)));
-        if !result.as_ref().is_err_and(|error| error.reconnect) {
-            guard.0 = None;
+        let mut guard = RetireOnDrop {
+            connection: self,
+            keep: false,
+            cancel_on_drop: true,
+        };
+        let mut client = self.client.lock().await;
+        let halt = AtomicBool::new(false);
+        let supervised = cancel::supervise(
+            TablePage::load(&mut client, table, offset, &halt),
+            &halt,
+            stop,
+            deadline,
+            cancel::SETTLE_DEADLINE,
+            || {
+                // At most one cancel per read: none again if this is dropped.
+                guard.cancel_on_drop = false;
+                self.deliver_cancel()
+            },
+        )
+        .await;
+        match supervised {
+            Supervised::Ran(result) => {
+                guard.cancel_on_drop = false;
+                guard.keep = !result.as_ref().is_err_and(|error| error.reconnect);
+                result
+            }
+            Supervised::Stopped {
+                cause,
+                delivered,
+                settled,
+            } => {
+                let recovered = delivered && settled && cancel::recover(&client).await;
+                let outcome = cancel::outcome(delivered, settled, recovered);
+                guard.keep = outcome == StopOutcome::Recovered;
+                Err(ReadError::stopped(cause, outcome, deadline))
+            }
         }
-        result
+    }
+
+    /// Sends this read's one cancel request on its own task, so that it
+    /// completes (within its deadline) even if the read is dropped while it
+    /// is on its way: a disconnect right after Stop must not cut it off.
+    fn deliver_cancel(&self) -> impl Future<Output = bool> + use<> {
+        let task = match (&self.cancel, runtime()) {
+            (Some(target), Ok(runtime)) => {
+                let target = target.clone();
+                Some(runtime.spawn(async move { target.deliver().await }))
+            }
+            _ => None,
+        };
+        async move {
+            match task {
+                Some(task) => task.await.unwrap_or(false),
+                None => false,
+            }
+        }
     }
 }
 
-/// Dropping a query future can leave an outstanding request on the wire.
-/// Retire that transport before a subsequent request can use it.
-struct RetireOnDrop<'a>(Option<&'a ReadConnection>);
+/// Retires the connection unless the read ended in a known state: dropping a
+/// query future can leave an outstanding request on the wire, so the
+/// transport must not take another. A read dropped mid-statement (a
+/// disconnect, eviction or teardown) also gets one bounded cancel request,
+/// sent in the background, so the statement does not run on to the server's
+/// timeout. It holds only the cancel target, not the pane.
+struct RetireOnDrop<'a> {
+    connection: &'a ReadConnection,
+    keep: bool,
+    cancel_on_drop: bool,
+}
 
 impl Drop for RetireOnDrop<'_> {
     fn drop(&mut self) {
-        if let Some(connection) = self.0 {
-            connection.retired.store(true, Ordering::Release);
-            connection.driver.abort();
+        if self.keep {
+            return;
+        }
+        let connection = self.connection;
+        connection.retired.store(true, Ordering::Release);
+        connection.driver.abort();
+        if self.cancel_on_drop
+            && let Some(target) = connection.cancel.clone()
+            && let Ok(runtime) = runtime()
+        {
+            runtime.spawn(async move {
+                target.deliver().await;
+            });
         }
     }
 }
@@ -618,7 +751,7 @@ async fn connect_each_address(
     config: &Config,
     endpoint: &Endpoint,
     tls: MakeTlsConnector,
-) -> Result<(Client, ConnectedSocket), (tokio_postgres::Error, bool)> {
+) -> Result<(Client, ConnectedSocket, Option<IpAddr>), (tokio_postgres::Error, bool)> {
     let addresses: Vec<IpAddr> = match endpoint.host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
@@ -629,10 +762,15 @@ async fn connect_each_address(
     if addresses.is_empty() {
         // Let tokio-postgres produce its own resolution error. The second
         // value says the name did not resolve, which its error cannot say.
-        return config.connect(tls).await.map_err(|err| (err, true));
+        return config
+            .connect(tls)
+            .await
+            .map(|(client, socket)| (client, socket, None))
+            .map_err(|err| (err, true));
     }
     connect_addresses(config, tls, &addresses)
         .await
+        .map(|(client, socket, ip)| (client, socket, Some(ip)))
         .map_err(|err| (err, false))
 }
 
@@ -641,13 +779,13 @@ async fn connect_addresses(
     config: &Config,
     tls: MakeTlsConnector,
     addresses: &[IpAddr],
-) -> Result<(Client, ConnectedSocket), tokio_postgres::Error> {
+) -> Result<(Client, ConnectedSocket, IpAddr), tokio_postgres::Error> {
     let mut first_error = None;
     for &ip in addresses {
         let mut config = config.clone();
         config.hostaddr(ip);
         match config.connect(tls.clone()).await {
-            Ok(connected) => return Ok(connected),
+            Ok((client, socket)) => return Ok((client, socket, ip)),
             // Only a failed socket is worth another address. Anything else
             // means the server answered or the request itself was wrong.
             Err(err) if is_unreachable(&err) => {
@@ -792,18 +930,30 @@ impl TablePage {
         }
     }
 
+    /// Reads one page in a read-only transaction. Checks `halt` before each
+    /// statement, so a stopped read sends nothing more; the transaction is
+    /// then dropped, which rolls it back.
     async fn load(
-        client: &Mutex<Client>,
+        client: &mut Client,
         table: &TableRef,
         offset: usize,
+        halt: &AtomicBool,
     ) -> Result<Self, ReadError> {
-        let mut client = client.lock().await;
+        let halted = || {
+            if halt.load(Ordering::Acquire) {
+                Err(ReadError::halted())
+            } else {
+                Ok(())
+            }
+        };
+        halted()?;
         let transaction = client
             .build_transaction()
             .read_only(true)
             .start()
             .await
             .map_err(|err| ReadError::postgres("Could not start a read-only transaction", err))?;
+        halted()?;
         let metadata = transaction
             .query(COLUMNS_SQL, &[&table.oid])
             .await
@@ -876,10 +1026,12 @@ impl TablePage {
             0
         };
         let page_rows = limit.min(MAX_PREVIEW_ROWS - offset);
+        halted()?;
         let result = transaction
             .query(&select, &[&((page_rows + 1) as i64), &(offset as i64)])
             .await
             .map_err(|err| ReadError::postgres("Could not load rows", err))?;
+        halted()?;
         transaction
             .commit()
             .await
@@ -1639,63 +1791,64 @@ mod tests {
         let password = fixture_password();
         runtime().unwrap().block_on(async {
             let direct = fixture_endpoint();
-            for interrupt in ["deadline", "cancel", "network"] {
+            // With the network to the server paused, nothing can be confirmed:
+            // a deadline cannot reach the server through the dead path, a
+            // dropped read gets no answer, and a closed path is a lost
+            // connection. Each retires the connection.
+            for interrupt in ["deadline", "dropped", "network"] {
                 let mut endpoint = fixture_endpoint();
                 let (proxy_port, pause, paused, proxy) = pausable_proxy(direct.port).await;
                 endpoint.port = proxy_port;
                 let (session, ended) = Session::connect(&endpoint, &password).await.unwrap();
-                let table = table_named(&session, "Events \"archive\"");
+                let table = table_named(&session, "Events \"archive\"").clone();
                 pause.send(()).unwrap();
                 paused.await.unwrap();
 
                 let deadline = Duration::from_millis(100);
-                let read = TablePage::load(&session.reader.client, table, 0);
                 if interrupt == "deadline" {
-                    let result = session.reader.run(deadline, read).await;
-                    assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("timed out")));
+                    let result = session.reader.read_within(deadline, &table, 0, None).await;
+                    assert!(matches!(
+                        result,
+                        Err(ReadError {
+                            reconnect: true,
+                            kind: ReadKind::CancelFailed {
+                                cause: StopCause::Deadline
+                            },
+                            ..
+                        })
+                    ));
                 } else {
-                    let mut request = Box::pin(session.reader.run(QUERY_TIMEOUT, read));
-                    assert!(tokio::time::timeout(deadline, request.as_mut()).await.is_err());
+                    let mut request = Box::pin(session.reader.load_page(&table, 0));
+                    assert!(
+                        tokio::time::timeout(deadline, request.as_mut())
+                            .await
+                            .is_err()
+                    );
                     if interrupt == "network" {
                         proxy.abort();
                         let result = tokio::time::timeout(Duration::from_secs(2), request.as_mut())
-                            .await.unwrap();
+                            .await
+                            .unwrap();
                         assert!(matches!(result, Err(error) if error.reconnect));
                     }
                     drop(request);
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                    .await
+                    .unwrap();
                 assert!(matches!(
-                    session.reader.load_page(table, 0).await,
+                    session.reader.load_page(&table, 0).await,
                     Err(error) if error.reconnect
                 ));
 
                 let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
-                let page = fresh.reader.load_page(table_named(&fresh, "Events \"archive\""), 0).await.unwrap();
+                let page = fresh
+                    .reader
+                    .load_page(table_named(&fresh, "Events \"archive\""), 0)
+                    .await
+                    .unwrap();
                 assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
             }
-
-            let (session, ended) = Session::connect(&direct, &password).await.unwrap();
-            let result = session
-                .reader
-                .run(QUERY_TIMEOUT, async {
-                    let mut client = session.reader.client.lock().await;
-                    let transaction = client
-                        .build_transaction()
-                        .read_only(true)
-                        .start()
-                        .await
-                        .unwrap();
-                    transaction
-                        .batch_execute("SET LOCAL statement_timeout TO '20ms'; SELECT pg_sleep(1)")
-                        .await
-                        .map_err(|err| ReadError::postgres("Read stopped", err))
-                })
-                .await;
-            assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("57014")));
-            let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
-            let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
-            assert_eq!(fresh.role, "rustbase_reader");
         });
     }
 }
