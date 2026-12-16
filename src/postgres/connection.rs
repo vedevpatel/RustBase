@@ -1,4 +1,6 @@
-use super::cancel::{self, CancelTarget, StopCause, StopOutcome, StopRequest, Supervised};
+use super::cancel::{
+    self, CancelTarget, Delivery, StopCause, StopOutcome, StopRequest, Supervised,
+};
 use super::problem::Field;
 use std::fs::File;
 use std::io::Read as _;
@@ -477,7 +479,7 @@ impl ReadError {
                 ReadKind::CancelFailed { cause },
             ),
             (StopOutcome::Unconfirmed, _) => (
-                "PostgreSQL did not confirm the read had stopped, so the connection was closed."
+                "PostgreSQL could not confirm the read had stopped, so the connection was closed."
                     .into(),
                 ReadKind::CancelFailed { cause },
             ),
@@ -568,6 +570,7 @@ impl ReadConnection {
                 guard.cancel_on_drop = false;
                 self.deliver_cancel()
             },
+            |error: &ReadError| error.kind == ReadKind::ServerCancelled,
         )
         .await;
         match supervised {
@@ -578,11 +581,11 @@ impl ReadConnection {
             }
             Supervised::Stopped {
                 cause,
-                delivered,
-                settled,
+                reusable,
+                undelivered,
             } => {
-                let recovered = delivered && settled && cancel::recover(&client).await;
-                let outcome = cancel::outcome(delivered, settled, recovered);
+                let recovered = reusable && cancel::recover(&client).await;
+                let outcome = cancel::outcome(reusable, undelivered, recovered);
                 guard.keep = outcome == StopOutcome::Recovered;
                 Err(ReadError::stopped(cause, outcome, deadline))
             }
@@ -592,7 +595,7 @@ impl ReadConnection {
     /// Sends this read's one cancel request on its own task, so that it
     /// completes (within its deadline) even if the read is dropped while it
     /// is on its way: a disconnect right after Stop must not cut it off.
-    fn deliver_cancel(&self) -> impl Future<Output = bool> + use<> {
+    fn deliver_cancel(&self) -> impl Future<Output = Delivery> + use<> {
         let task = match (&self.cancel, runtime()) {
             (Some(target), Ok(runtime)) => {
                 let target = target.clone();
@@ -602,8 +605,9 @@ impl ReadConnection {
         };
         async move {
             match task {
-                Some(task) => task.await.unwrap_or(false),
-                None => false,
+                Some(task) => task.await.unwrap_or(Delivery::Unknown),
+                // No target: nothing was sent.
+                None => Delivery::NotSent,
             }
         }
     }
@@ -2180,11 +2184,15 @@ mod tests {
     #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
     fn stop_races_with_normal_completion() {
         runtime().unwrap().block_on(async {
-            let (session, _ended) = Session::connect(&cancel_endpoint(), &fixture_password())
-                .await
-                .unwrap();
+            let connect = async || {
+                let (session, _) = Session::connect(&cancel_endpoint(), &fixture_password())
+                    .await
+                    .unwrap();
+                let pid = backend_pid(&session).await;
+                (session, pid)
+            };
+            let (mut session, mut pid) = connect().await;
             let observer = observer().await;
-            let pid = backend_pid(&session).await;
             let started = std::time::Instant::now();
             session
                 .reader
@@ -2192,7 +2200,7 @@ mod tests {
                 .await
                 .unwrap();
             let natural = started.elapsed();
-            let (mut stopped, mut finished) = (0, 0);
+            let (mut stopped, mut finished, mut closed) = (0, 0, 0);
             for step in 0..=24 {
                 let delay = natural.mul_f64(0.5 + f64::from(step) / 24.0 * 0.8);
                 let (stop, request) = oneshot::channel();
@@ -2205,10 +2213,21 @@ mod tests {
                         finished += 1;
                         assert_eq!(page.row_count(), 20);
                     }
-                    Err(error) => {
+                    Err(error) if error.kind == ReadKind::Stopped => {
                         stopped += 1;
-                        assert_eq!(error.kind, ReadKind::Stopped, "{}", error.message);
                         assert!(!error.reconnect);
+                    }
+                    // A stop that lost the race: a cancel may still be on its
+                    // way, so the connection is closed, not reused.
+                    Err(error) => {
+                        closed += 1;
+                        assert!(
+                            matches!(error.kind, ReadKind::CancelFailed { .. }) && error.reconnect,
+                            "{}",
+                            error.message
+                        );
+                        (session, pid) = connect().await;
+                        continue;
                     }
                 }
                 session
@@ -2222,7 +2241,7 @@ mod tests {
                 assert_reusable(&session, &observer, pid).await;
             }
             eprintln!(
-                "stop near completion ({natural:?} natural): {stopped} stopped, {finished} finished first (n = 25)"
+                "stop near completion ({natural:?} natural): {stopped} stopped, {finished} finished first, {closed} closed (n = 25)"
             );
         });
     }
@@ -2296,7 +2315,11 @@ mod tests {
                     .await
                     .unwrap();
                 let client = session.reader.client.lock().await;
-                assert!(target.deliver().await, "attempt {attempt}: not delivered");
+                assert_ne!(
+                    target.deliver().await,
+                    Delivery::NotSent,
+                    "attempt {attempt}: not sent"
+                );
                 assert!(
                     cancel::recover(&client).await,
                     "attempt {attempt}: not recovered"
@@ -2350,7 +2373,7 @@ mod tests {
 
             // Confirmed means the server has acted on it: had it signalled
             // either backend, the signal would already be there.
-            assert!(stale.deliver().await);
+            assert_ne!(stale.deliver().await, Delivery::NotSent);
             for pid in [first_pid, second_pid] {
                 let activity = observe::backend(&observer, pid).await.unwrap();
                 assert!(
@@ -2416,8 +2439,8 @@ mod tests {
     }
 
     /// K: the network fails the cancel request (the path to the server
-    /// accepts nothing new). After the delivery deadline the connection is
-    /// retired, and no second cancel is attempted.
+    /// accepts nothing new). The read never answers, so after the settle
+    /// deadline the connection is retired, and no second cancel is attempted.
     #[test]
     #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
     fn an_undeliverable_cancel_retires_the_connection() {
@@ -2448,8 +2471,8 @@ mod tests {
             );
             assert!(error.reconnect);
             assert!(
-                waited >= cancel::DELIVERY_DEADLINE
-                    && waited < cancel::DELIVERY_DEADLINE + Duration::from_secs(2)
+                waited >= cancel::SETTLE_DEADLINE
+                    && waited < cancel::SETTLE_DEADLINE + Duration::from_secs(2)
             );
             let _ = tokio::time::timeout(Duration::from_secs(2), ended)
                 .await
