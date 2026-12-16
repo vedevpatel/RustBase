@@ -478,7 +478,11 @@ fn shortcut_open() -> Keystroke {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::Duration;
+
+    use super::{
+        ATTEMPTS, DEFAULT_SEED, MAX_SETTLE_US, MIN_SETTLE_US, SETTLE, Schedule, round_attempts,
+    };
 
     #[test]
     fn seeds_reproduce_bounded_microsecond_waits() {
