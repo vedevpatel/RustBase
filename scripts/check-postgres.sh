@@ -243,7 +243,7 @@ else
     for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said \
         stops_an_executing_read_on_the_server stops_a_read_waiting_on_a_lock stop_races_with_normal_completion \
         ambiguous_delivery_never_exposes_the_next_query normal_cancel_connections_close_or_reset \
-        recovery_guarantees stale_cancels_reach_no_other_session \
+        recovery_guarantees a_57014_from_another_source_never_lets_a_late_cancel_through a_withdrawn_cancel_is_never_sent stale_cancels_reach_no_other_session \
         the_client_deadline_stops_the_read an_undeliverable_cancel_retires_the_connection \
         an_abandoned_read_is_cancelled_on_the_server; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then

@@ -2280,7 +2280,7 @@ mod tests {
     ) -> ((u32, u32, u32), Duration) {
         let open = || async {
             let mut endpoint = endpoint.clone();
-            let proxy = match relay {
+            let proxy = match relay.clone() {
                 Some(mode) => {
                     let (port, task) = relay_to(endpoint.port, mode).await;
                     endpoint.port = port;
@@ -2351,7 +2351,7 @@ mod tests {
 
     /// How the test relay treats a cancel connection. The session's own
     /// connection (the first one) is always passed through untouched.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     enum Relay {
         /// Each client chunk held back: a slow cancel path.
         Delay(Duration),
@@ -2364,6 +2364,19 @@ mod tests {
         /// Resets the client side once the request has arrived; `forward`
         /// says whether the request reaches PostgreSQL first.
         ResetAfterRequest { forward: bool },
+        /// Holds the request, with the client side open, until the test
+        /// releases it; then forwards it and signals once PostgreSQL has
+        /// closed the connection (it has acted on the request by then).
+        Gate(Arc<Gate>),
+    }
+
+    /// The test's hold on a gated cancel request.
+    #[derive(Debug, Default)]
+    struct Gate {
+        /// Set once the relay has the request in hand.
+        held: AtomicBool,
+        release: tokio::sync::Notify,
+        forwarded: tokio::sync::Notify,
     }
 
     /// A TCP relay to PostgreSQL on `port`. Cancel connections are handled as
@@ -2388,6 +2401,7 @@ mod tests {
                     });
                     continue;
                 }
+                let mode = mode.clone();
                 tokio::spawn(async move {
                     if let Relay::ResetOnAccept = mode {
                         let _ = client.set_zero_linger();
@@ -2452,6 +2466,15 @@ mod tests {
                             let _ = server.write_all(&pending).await;
                             let _ = server.read(&mut from_server).await;
                         }
+                        Relay::Gate(gate) => {
+                            gate.held.store(true, Ordering::Release);
+                            gate.release.notified().await;
+                            let _ = server.write_all(&request).await;
+                            let _ = server.write_all(&pending).await;
+                            while let Ok(1..) = server.read(&mut from_server).await {}
+                            gate.forwarded.notify_one();
+                            drop(client);
+                        }
                         Relay::Delay(_) | Relay::ResetOnAccept => unreachable!(),
                     }
                 });
@@ -2478,7 +2501,7 @@ mod tests {
                 (Relay::ResetOnAccept, false),
             ] {
                 let mut endpoint = cancel_endpoint();
-                let (port, _relay) = relay_to(endpoint.port, mode).await;
+                let (port, _relay) = relay_to(endpoint.port, mode.clone()).await;
                 endpoint.port = port;
                 let (session, ended) = Session::connect(&endpoint, &fixture_password())
                     .await
@@ -2513,12 +2536,131 @@ mod tests {
                     let _ = tokio::time::timeout(Duration::from_secs(2), ended).await;
                 }
                 drop(session);
-                let (counts, _) = race_sweep(&cancel_endpoint(), &observer, 8, Some(mode)).await;
+                let (counts, _) =
+                    race_sweep(&cancel_endpoint(), &observer, 8, Some(mode.clone())).await;
                 eprintln!(
                     "{mode:?}: {} finished first, {} stopped and kept, {} closed (n = 8)",
                     counts.0, counts.1, counts.2
                 );
             }
+        });
+    }
+
+    /// PostgreSQL produces 57014 by itself while our cancel is held on its
+    /// way: its own statement timeout (after the client deadline, or after
+    /// a user Stop), or another session's `pg_cancel_backend`. 57014 cannot
+    /// say whose cancel it was. Once ours is let through, it must not cancel
+    /// a later query on a session that was kept. Deadlines are the
+    /// production 8 s / 10 s scaled to 400 ms / 500 ms.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_57014_from_another_source_never_lets_a_late_cancel_through() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            for source in ["statement timeout after the deadline", "statement timeout after Stop", "another session's cancel"] {
+                let gate = Arc::new(Gate::default());
+                let mut endpoint = cancel_endpoint();
+                let (port, _relay) = relay_to(endpoint.port, Relay::Gate(gate.clone())).await;
+                endpoint.port = port;
+                let (session, ended) = Session::connect(&endpoint, &fixture_password())
+                    .await
+                    .unwrap();
+                let pid = backend_pid(&session).await;
+                let held = async || {
+                    while !gate.held.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let error = if source == "statement timeout after the deadline" {
+                    set_statement_timeout(&session, "500ms").await;
+                    failed(
+                        session
+                            .reader
+                            .read_within(Duration::from_millis(400), table_named(&session, "sleepy"), 0, None)
+                            .await,
+                    )
+                } else {
+                    if source == "statement timeout after Stop" {
+                        set_statement_timeout(&session, "500ms").await;
+                    }
+                    let (stop, request) = oneshot::channel();
+                    let read = spawn_read(&session, "sleepy", Some(request));
+                    await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+                    stop.send(()).unwrap();
+                    if source == "another session's cancel" {
+                        // Our request is in the relay's hands first.
+                        held().await;
+                        let (other, _) = Session::connect(&cancel_endpoint(), &fixture_password())
+                            .await
+                            .unwrap();
+                        let client = other.reader.client.lock().await;
+                        let signalled: bool = client
+                            .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+                            .await
+                            .unwrap()
+                            .get(0);
+                        assert!(signalled);
+                    }
+                    failed(read.await.unwrap())
+                };
+                assert!(
+                    gate.held.load(Ordering::Acquire),
+                    "{source}: the read ended before our cancel was on its way; the case did not occur"
+                );
+                if !error.reconnect {
+                    // The session was kept. A later query is running when our
+                    // cancel finally reaches PostgreSQL.
+                    set_statement_timeout(&session, "10s").await;
+                    let reader = session.reader.clone();
+                    let next = tokio::spawn(async move {
+                        let client = reader.client.lock().await;
+                        client.batch_execute("SELECT pg_sleep(2)").await
+                    });
+                    await_backend(&observer, pid, "ran the next query", running("pg_sleep")).await;
+                    gate.release.notify_one();
+                    gate.forwarded.notified().await;
+                    next.await
+                        .unwrap()
+                        .unwrap_or_else(|err| panic!("{source}: our late cancel hit the next query: {err}"));
+                } else {
+                    // Retired: our cancel can only reach a closed session.
+                    gate.release.notify_one();
+                    gate.forwarded.notified().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+                    assert!(matches!(
+                        session.reader.load_page(table_named(&session, "paged"), 0).await,
+                        Err(error) if error.reconnect
+                    ));
+                }
+                eprintln!("{source}: {:?}, session kept: {}", error.kind, !error.reconnect);
+            }
+        });
+    }
+
+    /// A request withdrawn before it began is never sent: its connection
+    /// opens (so the race with the read is real) but carries no request.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_withdrawn_cancel_is_never_sent() {
+        runtime().unwrap().block_on(async {
+            let gate = Arc::new(Gate::default());
+            let mut endpoint = cancel_endpoint();
+            let (port, _relay) = relay_to(endpoint.port, Relay::Gate(gate.clone())).await;
+            endpoint.port = port;
+            let (session, _ended) = Session::connect(&endpoint, &fixture_password())
+                .await
+                .unwrap();
+            let target = session.reader.cancel.clone().unwrap();
+            let dispatch = Dispatch::default();
+            assert!(dispatch.withdraw());
+            assert_eq!(
+                target.deliver_unless_withdrawn(&dispatch).await,
+                Delivery::NotSent
+            );
+            assert!(
+                !gate.held.load(Ordering::Acquire),
+                "a withdrawn request reached the relay"
+            );
         });
     }
 
