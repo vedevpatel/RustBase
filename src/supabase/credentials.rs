@@ -124,6 +124,8 @@ pub mod memory {
         /// they started, as a slow keychain does: a write made meanwhile is
         /// not in the answer.
         pub hold_read: std::sync::atomic::AtomicBool,
+        /// How many times each key was read.
+        reads: Mutex<HashMap<String, usize>>,
     }
 
     /// Gives other tasks a turn, and asks to be polled again.
@@ -146,6 +148,12 @@ pub mod memory {
     }
 
     impl MemorySecrets {
+        /// How many times an account's token has been read.
+        pub fn token_reads(&self, account_id: &str) -> usize {
+            let key = token_key(account_id);
+            self.reads.lock().unwrap().get(&key).copied().unwrap_or(0)
+        }
+
         pub fn keys(&self) -> Vec<String> {
             self.entries.lock().unwrap().keys().cloned().collect()
         }
@@ -161,6 +169,12 @@ pub mod memory {
 
     impl SecretStore for MemorySecrets {
         async fn read(&self, key: &str) -> Result<Option<(String, Secret)>, SecretError> {
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_default() += 1;
             self.check()?;
             let found = self
                 .entries

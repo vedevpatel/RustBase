@@ -1,7 +1,7 @@
-//! Keychain checks started by the accounts dialog: whether each account's
-//! token is still saved.
+//! Keychain reads of account tokens, started by selecting an account or by
+//! the accounts dialog.
 //!
-//! At most one check runs per account, however often the dialog opens. Each
+//! At most one read (a "check") runs per account, however it is asked for. Each
 //! check carries a ticket, and its answer applies only while that ticket is
 //! still the account's current one: removing the account or replacing its
 //! token cancels the check, so an answer read before that cannot land after
@@ -64,7 +64,6 @@ impl<T> Checks<T> {
         self.running.remove(account);
     }
 
-    #[cfg(any(test, feature = "trace"))]
     pub fn running(&self, account: &str) -> bool {
         self.running.contains_key(account)
     }

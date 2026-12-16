@@ -91,7 +91,7 @@ pub fn run_fixture(
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
             Ok(()) => eprintln!(
-                "supabase fixture: sign-in, discovery, offline, rejected token, add, failed and retried removal, removal during a refresh, keychain checks"
+                "supabase fixture: sign-in, discovery, offline, rejected token, add, failed and retried removal, removal during a refresh, keychain checks, token reads"
             ),
             Err(error) => {
                 eprintln!("supabase fixture failed: {error}");
@@ -811,6 +811,254 @@ impl Fixture {
         }
         self.account_removal_closes_its_projects(cx, &good).await?;
         self.credential_checks(cx).await?;
+        self.token_reads(cx).await?;
+        Ok(())
+    }
+
+    /// Reading an account's token from the keychain when it is selected,
+    /// while the read is slow. A read that started before a replacement
+    /// cannot bring the old token back, an account is read at most once at a
+    /// time however it is asked for, removal drops its read, and a failed
+    /// replacement keeps the token that was there. Every case runs, and all
+    /// failures are reported together.
+    async fn token_reads(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        self.api.set("/v1/organizations", organizations());
+        let mut failures = Vec::new();
+        for (case, result) in [
+            ("replacement", self.read_then_replace(cx).await),
+            ("switching", self.read_while_switching(cx).await),
+            ("removal", self.read_then_remove(cx).await),
+            ("dialog", self.read_then_open_accounts(cx).await),
+            (
+                "failed replacement",
+                self.read_then_fail_replacement(cx).await,
+            ),
+        ] {
+            if let Err(error) = result {
+                failures.push(format!("{case}: {error}"));
+            }
+            // A failed case may leave the keychain slow.
+            set_hold_read(self, cx, false)?;
+            set_hold(self, cx, false)?;
+            set_unavailable(self, cx, false)?;
+            self.drain_reads(cx).await?;
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join(" | "))
+        }
+    }
+
+    fn old_token() -> AccessToken {
+        AccessToken::parse(&format!("sbp_{}", "e8".repeat(20))).unwrap()
+    }
+
+    fn select(&self, cx: &mut AsyncApp, id: &str) -> Result<(), String> {
+        self.update(cx, |pane, _, cx| pane.select_account(id.to_owned(), cx))
+    }
+
+    fn reads(&self, cx: &mut AsyncApp, id: &str) -> Result<usize, String> {
+        self.update(cx, |pane, _, _| match &*pane.secrets {
+            AppSecrets::Memory(memory) => memory.token_reads(id),
+            AppSecrets::Os(_) => 0,
+        })
+    }
+
+    /// Waits until no keychain read is running, then a little longer for
+    /// anything a late answer would trigger.
+    async fn drain_reads(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        self.wait_for(cx, "the keychain reads to finish", |pane, _| {
+            (pane.token_state() != TokenState::Loading && pane.checks.len() == 0).then_some(())
+        })
+        .await?;
+        self.settle(cx).await;
+        Ok(())
+    }
+
+    fn token_of(&self, cx: &mut AsyncApp, id: &str) -> Result<Option<String>, String> {
+        self.update(cx, |pane, _, _| {
+            pane.tokens.get(id).map(|token| token.expose().to_owned())
+        })
+    }
+
+    /// Selected while its read is slow, then its token is replaced.
+    async fn read_then_replace(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let id = self
+            .saved_account(cx, "Replaced", &Self::old_token())
+            .await?;
+        let renewed = format!("sbp_{}", "b9".repeat(20));
+        set_hold_read(self, cx, true)?;
+        self.select(cx, &id)?;
+        self.settle(cx).await;
+        if self.update(cx, |pane, _, _| pane.token_state())? != TokenState::Loading {
+            return Err("selecting the account did not start a keychain read".into());
+        }
+        self.update(cx, |pane, window, cx| {
+            pane.sign_in(Some(id.clone()), window, cx)
+        })?;
+        self.submit(cx, &renewed).await?;
+        if let Some(error) = self.error(cx)? {
+            return Err(format!("the replacement failed: {error}"));
+        }
+        let requests = self.api.requests().len();
+        set_hold_read(self, cx, false)?;
+        self.drain_reads(cx).await?;
+        let token = self.token_of(cx, &id)?;
+        let requests = self.api.requests().len() - requests;
+        self.remove_now(cx, &id).await?;
+        if token.as_deref() != Some(renewed.as_str()) {
+            return Err(
+                "a read that started before the replacement brought back the old token".into(),
+            );
+        }
+        if requests != 0 {
+            return Err(format!("a stale read triggered {requests} request(s)"));
+        }
+        Ok(())
+    }
+
+    /// Two accounts selected back and forth while their reads are slow.
+    async fn read_while_switching(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let first = self.saved_account(cx, "First", &Self::old_token()).await?;
+        let second = self.saved_account(cx, "Second", &Self::old_token()).await?;
+        set_hold_read(self, cx, true)?;
+        for id in [&first, &second, &first] {
+            self.select(cx, id)?;
+            self.settle(cx).await;
+        }
+        let reads = (self.reads(cx, &first)?, self.reads(cx, &second)?);
+        set_hold_read(self, cx, false)?;
+        self.drain_reads(cx).await?;
+        let state = self.update(cx, |pane, _, _| {
+            (
+                pane.account.as_deref() == Some(first.as_str()),
+                pane.token_state() == TokenState::Ready,
+            )
+        })?;
+        let token = self.token_of(cx, &first)?;
+        self.remove_now(cx, &first).await?;
+        self.remove_now(cx, &second).await?;
+        if reads != (1, 1) {
+            return Err(format!(
+                "each account must be read once while its read runs: {reads:?}"
+            ));
+        }
+        if state != (true, true) || token.as_deref() != Some(Self::old_token().expose()) {
+            return Err(format!(
+                "the account selected last did not get its token: {state:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Selected while its read is slow, then removed.
+    async fn read_then_remove(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let id = self.saved_account(cx, "Gone", &Self::old_token()).await?;
+        set_hold_read(self, cx, true)?;
+        self.select(cx, &id)?;
+        self.settle(cx).await;
+        self.remove_now(cx, &id).await?;
+        set_hold_read(self, cx, false)?;
+        self.drain_reads(cx).await?;
+        let left = self.update(cx, |pane, _, _| {
+            (
+                pane.tokens.contains_key(&id),
+                pane.credentials.contains_key(&id),
+                pane.account.as_deref() == Some(id.as_str()),
+            )
+        })?;
+        if left != (false, false, false) {
+            return Err(format!(
+                "a removed account's read left state behind: {left:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Selected while its read is slow, then the account list opens.
+    async fn read_then_open_accounts(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let id = self.saved_account(cx, "Listed", &Self::old_token()).await?;
+        set_hold_read(self, cx, true)?;
+        self.select(cx, &id)?;
+        self.settle(cx).await;
+        self.update(cx, |pane, window, cx| pane.open_accounts(window, cx))?;
+        self.settle(cx).await;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let reads = self.reads(cx, &id)?;
+        set_hold_read(self, cx, false)?;
+        self.drain_reads(cx).await?;
+        let state = (
+            self.token_of(cx, &id)?,
+            self.update(cx, |pane, _, _| pane.credential(&id))?,
+        );
+        self.remove_now(cx, &id).await?;
+        if reads != 1 {
+            return Err(format!(
+                "the account list read a token that was already being read: {reads} reads"
+            ));
+        }
+        if state.0.as_deref() != Some(Self::old_token().expose()) || state.1 != Credential::Present
+        {
+            return Err(format!("the token did not load: {:?}", state.1));
+        }
+        Ok(())
+    }
+
+    /// A replacement the keychain refuses, first while the account's read is
+    /// slow and then once its token is loaded. The saved token stays.
+    async fn read_then_fail_replacement(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let id = self.saved_account(cx, "Kept", &Self::old_token()).await?;
+        set_hold_read(self, cx, true)?;
+        self.select(cx, &id)?;
+        self.settle(cx).await;
+        let pending = self.refused_replacement(cx, &id).await;
+        set_hold_read(self, cx, false)?;
+        self.drain_reads(cx).await?;
+        let while_reading = self.token_of(cx, &id)?;
+        let loaded = self.refused_replacement(cx, &id).await;
+        let after_loaded = self.token_of(cx, &id)?;
+        self.remove_now(cx, &id).await?;
+        pending?;
+        loaded?;
+        let old = Some(Self::old_token().expose().to_owned());
+        if while_reading != old || after_loaded != old {
+            return Err(format!(
+                "a refused replacement lost the saved token: {:?}, {:?}",
+                while_reading.is_some(),
+                after_loaded.is_some()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replaces the token through the dialog, with a keychain that refuses
+    /// the write, and closes the dialog afterwards.
+    async fn refused_replacement(&self, cx: &mut AsyncApp, id: &str) -> Result<(), String> {
+        let replacement = format!("sbp_{}", "c0".repeat(20));
+        set_hold(self, cx, true)?;
+        self.update(cx, |pane, window, cx| {
+            pane.sign_in(Some(id.to_owned()), window, cx)
+        })?;
+        self.submit_in_dialog(cx, &replacement)?;
+        self.wait_for(cx, "the replacement to be written", |pane, _| {
+            pane.persisting.is_some().then_some(())
+        })
+        .await?;
+        set_unavailable(self, cx, true)?;
+        set_hold(self, cx, false)?;
+        self.wait_for(cx, "the write to fail", |pane, _| {
+            pane.persisting.is_none().then_some(())
+        })
+        .await?;
+        set_unavailable(self, cx, false)?;
+        let error = self.error(cx)?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if error.is_none() {
+            return Err("a refused replacement reported no error".into());
+        }
         Ok(())
     }
 
