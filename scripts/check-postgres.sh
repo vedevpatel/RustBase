@@ -176,7 +176,8 @@ esac
 
 # Two more databases for the connection experience checks: one with nothing
 # the role may read, and one whose only table is too slow to read in time
-# (its row policy sleeps), for the read-timeout state.
+# (its row policy sleeps), for the read-timeout state. The second also has a
+# refused read for the PostgreSQL fixture.
 "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
 CREATE DATABASE rustbase_bare;
 CREATE DATABASE rustbase_slow;
@@ -189,6 +190,16 @@ INSERT INTO public.slow_rows SELECT generate_series(1, 100);
 ALTER TABLE public.slow_rows ENABLE ROW LEVEL SECURITY;
 CREATE POLICY slow_reads ON public.slow_rows FOR SELECT TO rustbase_reader USING (public.slow());
 GRANT SELECT ON public.slow_rows TO rustbase_reader;
+-- For rustbase_other only, so the reader's catalog here stays as it was: a
+-- read the server refuses (its row policy raises), and slow_rows, where no
+-- policy lets this role see a row, for a read that succeeds after it.
+CREATE FUNCTION public.refuse() RETURNS boolean LANGUAGE plpgsql VOLATILE
+    AS $$ BEGIN RAISE EXCEPTION 'refused by fixture'; END $$;
+CREATE TABLE public.refused_rows (id integer PRIMARY KEY);
+INSERT INTO public.refused_rows VALUES (1);
+ALTER TABLE public.refused_rows ENABLE ROW LEVEL SECURITY;
+CREATE POLICY refused_reads ON public.refused_rows FOR SELECT TO rustbase_other USING (public.refuse());
+GRANT SELECT ON public.refused_rows, public.slow_rows TO rustbase_other;
 SQL
 
 # Invented tables for the catalog screenshots; see scripts/catalog-gallery.sh.

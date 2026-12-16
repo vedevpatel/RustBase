@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Link, Password, PostgresPane, ReadError};
+use super::{Link, Password, PostgresPane, ReadError, TablePage};
 use crate::{grid::Cell, metrics};
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
@@ -11,7 +11,7 @@ pub fn run_fixture(pane: WeakEntity<PostgresPane>, window: AnyWindowHandle, cx: 
     let fixture = Fixture { pane, window };
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
-            Ok(()) => eprintln!("postgres fixture: pages drawn, selection and footer follow paging, stale session results rejected, saved projects connect and fall back"),
+            Ok(()) => eprintln!("postgres fixture: pages drawn, selection and footer follow paging, stale session results rejected, read and connect lifecycles hold, saved projects connect and fall back"),
             Err(error) => {
                 eprintln!("postgres fixture failed: {error}");
                 std::process::exit(1);
@@ -106,7 +106,7 @@ impl Fixture {
             pane.connect(window, cx);
         })?;
 
-        let (generation, payloads, wide) = self
+        let (payloads, wide) = self
             .wait_for(cx, "the first catalog", |pane, _| {
                 let session = pane.session.as_ref()?;
                 let payloads = session
@@ -117,7 +117,7 @@ impl Fixture {
                     .tables
                     .iter()
                     .position(|table| table.label() == "Demo Space.Wide")?;
-                Some((pane.generation, payloads, wide))
+                Some((payloads, wide))
             })
             .await?;
         sample_footprint("postgres footprint catalog");
@@ -151,6 +151,7 @@ impl Fixture {
         self.wait_for_cell(cx, 0, 0, "1").await?;
         sample_footprint("postgres footprint wide page");
         self.check_selection_across_pages(cx).await?;
+        self.check_repeated_requests(cx, payloads, wide).await?;
 
         // Capture a real result from the first connection. Deliver it late
         // through the same callback that handles worker completions.
@@ -169,27 +170,40 @@ impl Fixture {
         .map_err(|_| "Fixture read worker stopped.")?
         .map_err(|error| error.message)?;
 
-        let cleared = self.update(cx, |pane, window, cx| {
+        // A read in flight goes with the session that started it: nothing is
+        // left running, and nothing arrives afterwards.
+        let (first_read, cleared) = self.update(cx, |pane, window, cx| {
             pane.load_page(wide, 50, window, cx);
+            let read = pane.reads.active();
             pane.disconnect(cx);
             let cleared = pane.session.is_none()
                 && pane.page.is_none()
                 && pane.selected_table.is_none()
-                && pane.pending.is_none();
+                && !pane.busy();
+            (read, cleared)
+        })?;
+        let first_read = first_read.ok_or("A page read did not start.")?;
+        if !cleared {
+            return Err("Disconnecting during a read left the read or the session behind.".into());
+        }
+        self.expect_quiet(cx, "a read stopped by a disconnect")
+            .await?;
+
+        let cleared = self.update(cx, |pane, window, cx| {
             pane.form
                 .user
-                .update(cx, |state, cx| state.set_value(other, window, cx));
+                .update(cx, |state, cx| state.set_value(other.clone(), window, cx));
             pane.form
                 .password
                 .update(cx, |state, cx| state.set_value(password, window, cx));
             pane.connect(window, cx);
-            pane.finish_page(
-                generation,
+            pane.complete_read(
+                first_read,
                 Err(ReadError::disconnected("stale error")),
                 window,
                 cx,
             );
-            cleared && pane.pending.is_some() && pane.error.is_none()
+            pane.connecting.is_some() && pane.error.is_none()
         })?;
         if !cleared {
             return Err("A disconnected session affected the next connection attempt.".into());
@@ -203,18 +217,41 @@ impl Fixture {
                 .then_some(())
         })
         .await?;
-        self.update(cx, |pane, window, cx| pane.load_page(0, 0, window, cx))?;
+        // The first session's read answers while the second session's own
+        // read is in flight: it must neither show nor end that read.
+        let untouched = self.update(cx, |pane, window, cx| {
+            pane.load_page(0, 0, window, cx);
+            let current = pane.reads.active();
+            pane.complete_read(first_read, Ok(stale), window, cx);
+            current.is_some()
+                && pane.reads.active() == current
+                && pane.page.is_none()
+                && pane.error.is_none()
+        })?;
+        if !untouched {
+            return Err("An old result was taken for the second session's read.".into());
+        }
         self.wait_for_cell(cx, 0, 1, "second role only").await?;
+        // And once it has landed, an old failure must not end the session.
         let unchanged = self.update(cx, |pane, window, cx| {
             let previous = pane.page.as_ref().map(|page| page.grid.entity_id());
-            pane.finish_page(generation, Ok(stale), window, cx);
-            previous == pane.page.as_ref().map(|page| page.grid.entity_id()) && pane.error.is_none()
+            pane.complete_read(
+                first_read,
+                Err(ReadError::disconnected("stale error")),
+                window,
+                cx,
+            );
+            previous == pane.page.as_ref().map(|page| page.grid.entity_id())
+                && pane.error.is_none()
+                && pane.session.is_some()
         })?;
         if !unchanged {
-            return Err("An old result replaced the second session's grid.".into());
+            return Err("An old result replaced or ended the second session.".into());
         }
         self.wait_for_cell(cx, 0, 1, "second role only").await?;
         self.update(cx, |pane, _, cx| pane.disconnect(cx))?;
+        self.check_connect_cancelled(cx, password).await?;
+        self.check_rejected_read(cx, &other, password).await?;
         self.check_failure_states(cx, &reader_name, password)
             .await?;
         self.check_projects(cx, &reader_name, password).await
@@ -397,7 +434,7 @@ impl Fixture {
     ) -> Result<(), String> {
         self.wait_for(cx, "the requested page", |pane, _| {
             let page = pane.page.as_ref()?;
-            (pane.pending.is_none() && page.offset == offset && page.rows == rows).then_some(())
+            (!pane.busy() && page.offset == offset && page.rows == rows).then_some(())
         })
         .await
     }
@@ -506,8 +543,7 @@ impl Fixture {
             })?;
             let started = Instant::now();
             loop {
-                let (pending, link) =
-                    self.update(cx, |pane, _, _| (pane.pending.is_some(), pane.link))?;
+                let (pending, link) = self.update(cx, |pane, _, _| (pane.busy(), pane.link))?;
                 if !pending {
                     let matches = match expected {
                         "needs password" => link == Link::NeedsPassword,
@@ -611,7 +647,7 @@ impl Fixture {
                 loop {
                     let state = cx.update(|cx| {
                         let pane = pane.read(cx);
-                        (pane.pending.is_some(), pane.link)
+                        (pane.busy(), pane.link)
                     });
                     if !state.0 && !matches!(state.1, Link::Idle | Link::Connecting { .. }) {
                         return Ok(state.1);
@@ -703,6 +739,7 @@ impl Fixture {
         if !cached_shown || !link.is_online() {
             return Err(format!("A project with a saved password was {link:?}."));
         }
+        self.check_release_during_read(&second, cx).await?;
 
         // 4. Unreachable: the last tables stay, and a project in the
         //    background does not retry.
@@ -753,6 +790,200 @@ impl Fixture {
         Ok(())
     }
 
+    /// Requests made while a read is in flight are ignored, as before the
+    /// read had its own slot: the read keeps its id, its table and its page,
+    /// and the next request after it lands starts a new read.
+    async fn check_repeated_requests(
+        &self,
+        cx: &mut AsyncApp,
+        payloads: usize,
+        wide: usize,
+    ) -> Result<(), String> {
+        let (first, ignored) = self.update(cx, |pane, window, cx| {
+            pane.load_page(payloads, 0, window, cx);
+            let first = pane.reads.active();
+            pane.load_page(wide, 0, window, cx);
+            pane.load_page(payloads, 100, window, cx);
+            pane.step_page(true, window, cx);
+            pane.refresh(window, cx);
+            let ignored = pane.reads.active() == first && pane.selected_table == Some(payloads);
+            (first, ignored)
+        })?;
+        if first.is_none() || !ignored {
+            return Err("A request made during a read replaced the read in flight.".into());
+        }
+        self.wait_for_cell(cx, 0, 0, "1").await?;
+        let next = self.update(cx, |pane, window, cx| {
+            pane.load_page(wide, 0, window, cx);
+            pane.reads.active()
+        })?;
+        if next.is_none() || next == first {
+            return Err("No new read started once the first had landed.".into());
+        }
+        self.wait_for_cell(cx, 0, 0, "1").await
+    }
+
+    /// Waits past the time a local read or connection takes, then checks
+    /// that nothing arrived: no session, no rows, no error, nothing running.
+    async fn expect_quiet(&self, cx: &mut AsyncApp, what: &str) -> Result<(), String> {
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        let quiet = self.update(cx, |pane, _, _| {
+            pane.session.is_none()
+                && pane.page.is_none()
+                && pane.error.is_none()
+                && !pane.busy()
+                && pane.link == Link::Idle
+        })?;
+        if quiet {
+            Ok(())
+        } else {
+            Err(format!("Something arrived after {what}."))
+        }
+    }
+
+    /// Cancelling a connection attempt drops it: no session appears later.
+    /// A second request while it is pending is ignored (a real one would
+    /// replace the password field).
+    async fn check_connect_cancelled(
+        &self,
+        cx: &mut AsyncApp,
+        password: &str,
+    ) -> Result<(), String> {
+        let (repeated_ignored, cancelled) = self.update(cx, |pane, window, cx| {
+            pane.form
+                .password
+                .update(cx, |state, cx| state.set_value(password, window, cx));
+            pane.connect(window, cx);
+            let field = pane.form.password.entity_id();
+            pane.connect(window, cx);
+            let repeated_ignored =
+                pane.connecting.is_some() && pane.form.password.entity_id() == field;
+            pane.disconnect(cx);
+            (repeated_ignored, !pane.busy() && pane.link == Link::Idle)
+        })?;
+        if !repeated_ignored {
+            return Err("A second connection request replaced the attempt in flight.".into());
+        }
+        if !cancelled {
+            return Err("Disconnecting during a connection attempt left it running.".into());
+        }
+        self.expect_quiet(cx, "a cancelled connection attempt")
+            .await
+    }
+
+    /// A read the server refuses leaves the session usable: the error is
+    /// shown, the read is over, and the next read starts and lands. In
+    /// `rustbase_slow`, `rustbase_other` may read `refused_rows`, whose row
+    /// policy raises, and `slow_rows`, where no policy lets it see a row.
+    async fn check_rejected_read(
+        &self,
+        cx: &mut AsyncApp,
+        user: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        self.update(cx, |pane, window, cx| {
+            for (field, value) in [
+                (&pane.form.database, "rustbase_slow"),
+                (&pane.form.user, user),
+                (&pane.form.password, password),
+            ] {
+                field.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+            pane.connect(window, cx);
+        })?;
+        let (refused, empty) = self
+            .wait_for(cx, "the refused table's catalog", |pane, _| {
+                let tables = &pane.session.as_ref()?.tables;
+                let find = |label: &str| tables.iter().position(|table| table.label() == label);
+                find("public.refused_rows").zip(find("public.slow_rows"))
+            })
+            .await?;
+        self.update(cx, |pane, window, cx| {
+            pane.load_page(refused, 0, window, cx)
+        })?;
+        let started = Instant::now();
+        let (error, live) = loop {
+            let state = self.update(cx, |pane, _, _| {
+                (!pane.busy()).then(|| (pane.error.clone(), pane.session.is_some()))
+            })?;
+            if let Some(state) = state {
+                break state;
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err("Timed out waiting for the refused read.".into());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(5))
+                .await;
+        };
+        if !error.is_some_and(|error| error.contains("SQLSTATE P0001")) || !live {
+            return Err("A refused read did not report its error on a live session.".into());
+        }
+        let restarted = self.update(cx, |pane, window, cx| {
+            pane.load_page(empty, 0, window, cx);
+            pane.reads.active().is_some() && pane.error.is_none()
+        })?;
+        if !restarted {
+            return Err("No read could start after a refused one.".into());
+        }
+        self.wait_for(cx, "the read after the refused one", |pane, _| {
+            let page = pane.page.as_ref()?;
+            (!pane.busy() && pane.selected_table == Some(empty) && page.rows == 0).then_some(())
+        })
+        .await?;
+        self.update(cx, |pane, window, cx| {
+            pane.disconnect(cx);
+            pane.form
+                .database
+                .update(cx, |state, cx| state.set_value("postgres", window, cx));
+        })
+    }
+
+    /// The app closes a project, to make room or because its account was
+    /// removed, while the project is reading: the read stops with it, and its
+    /// result, delivered late, changes nothing.
+    async fn check_release_during_read(
+        &self,
+        pane: &Entity<PostgresPane>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        let closed = |cx: &mut AsyncApp| {
+            cx.update(|cx| {
+                let pane = pane.read(cx);
+                pane.page.is_none() && pane.error.is_none() && !pane.fixture_has_work()
+            })
+        };
+        let read = cx
+            .update_window(self.window, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.load_page(0, 0, window, cx);
+                    let read = pane.reads.active();
+                    pane.release();
+                    read
+                })
+            })
+            .map_err(|_| "The fixture window closed.".to_string())?
+            .ok_or("A project's page read did not start.")?;
+        if !closed(cx) {
+            return Err("Closing a project left its read running.".into());
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        cx.update_window(self.window, |_, window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.complete_read(read, Ok(TablePage::synthetic()), window, cx)
+            })
+        })
+        .map_err(|_| "The fixture window closed.".to_string())?;
+        if !closed(cx) {
+            return Err("A closed project's read delivered rows.".into());
+        }
+        Ok(())
+    }
+
     async fn wait_for_cell(
         &self,
         cx: &mut AsyncApp,
@@ -762,7 +993,7 @@ impl Fixture {
     ) -> Result<(), String> {
         self.wait_for(cx, "the requested row to draw", |pane, cx| {
             let page = pane.page.as_ref()?;
-            if pane.pending.is_some() || page.offset != offset {
+            if pane.busy() || page.offset != offset {
                 return None;
             }
             match page.grid.read(cx).first_rendered_cell(column, cx) {
