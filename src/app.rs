@@ -15,7 +15,7 @@ use gpui_kit::*;
 use crate::grid::{GridConfig, GridPane};
 use crate::launch::{Launch, LaunchEvent};
 use crate::layout::{Mode, SidebarState};
-use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane, bind_catalog_keys};
+use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane, bind_catalog_keys, stop_label};
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
 use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
@@ -427,15 +427,45 @@ impl RustBase {
 
     /// Keeps a manual connection as a project without an account, so
     /// self-hosted servers appear in the switcher beside Supabase projects.
-    fn save_manual_connection(&mut self, endpoint: &Endpoint, cx: &mut Context<Self>) {
+    fn save_manual_connection(
+        &mut self,
+        endpoint: &Endpoint,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let profile = Profile::new(None, None, &endpoint.host, endpoint);
-        if let Err(error) = self
+        match self
             .workspace
             .update(cx, |workspace, _| workspace.save_profile(&profile))
         {
-            self.notice = Some(format!("Could not save the connection: {error}"));
-            cx.notify();
+            Ok(saved) => {
+                self.sync_link(&saved.id, cx);
+                Some(saved.id)
+            }
+            Err(error) => {
+                self.notice = Some(format!("Could not save the connection: {error}"));
+                cx.notify();
+                None
+            }
         }
+    }
+
+    /// Saving a connection that is already a project updates that project,
+    /// and the workspace starts its link over. If the project is open, its
+    /// pane still holds the real state (a session, or a password it is
+    /// waiting for), so the header must follow the pane, not the reset.
+    fn sync_link(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let Some(link) = self
+            .project_pane(profile_id)
+            .map(|pane| pane.read(cx).link())
+        else {
+            return;
+        };
+        self.workspace.update(cx, |workspace, _| {
+            if let Some(slot) = workspace.link_mut(profile_id) {
+                *slot = link;
+            }
+        });
+        cx.notify();
     }
 
     fn ensure_supabase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,7 +488,10 @@ impl RustBase {
             |this, _, event: &SupabaseEvent, window, cx| match event {
                 SupabaseEvent::OpenPostgres => this.connect_postgres(window, cx),
                 SupabaseEvent::ShowProjects => this.show_supabase(cx),
-                SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
+                SupabaseEvent::Added(profile_id) => {
+                    this.sync_link(profile_id, cx);
+                    this.switch_project(profile_id, window, cx)
+                }
                 SupabaseEvent::AccountRemoved(profiles) => this.remove_projects(profiles, cx),
             },
         )
@@ -1195,12 +1228,9 @@ impl RustBase {
             .when(status.can_disconnect, |bar| {
                 let pane = pane.clone();
                 bar.child(
-                    action(
-                        "disconnect-postgres",
-                        if status.busy { "Cancel" } else { "Disconnect" },
-                        true,
-                    )
-                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.close_session(cx))),
+                    action("disconnect-postgres", stop_label(status.connecting), true).on_click(
+                        move |_, _, cx| pane.update(cx, |pane, cx| pane.close_session(cx)),
+                    ),
                 )
             })
             .child(refresh)

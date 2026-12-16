@@ -159,9 +159,154 @@ impl Fixture {
             pane.submit_token(window, cx);
         })?;
         self.wait_for(cx, "the token check to finish", |pane, _| {
-            pane.signing_in.is_none().then_some(())
+            (pane.signing_in.is_none() && pane.persisting.is_none()).then_some(())
         })
         .await
+    }
+
+    /// Enters a token through the dialog, as a person does, and presses
+    /// Connect. Opens the dialog first if it is not up.
+    fn submit_in_dialog(&self, cx: &mut AsyncApp, token: &str) -> Result<(), String> {
+        self.update(cx, |pane, window, cx| {
+            if !pane.dialog_open() {
+                pane.sign_in(None, window, cx);
+            }
+            pane.token_input
+                .update(cx, |input, cx| input.set_value(token, window, cx));
+            pane.submit_token(window, cx);
+        })
+    }
+
+    /// Cancellation while a token is being checked, and while the account and
+    /// token are being written. The first stops cleanly; the second waits.
+    async fn sign_in_cancellation(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let token = format!("sbp_{}", "e5".repeat(20));
+        self.api.set("/v1/organizations", organizations());
+
+        // Cancelled during discovery: nothing is added, even when the reply
+        // arrives afterwards. The typed token does not survive the dismissal.
+        self.api.set(
+            "/v1/organizations",
+            organizations().delayed(Duration::from_millis(700)),
+        );
+        self.submit_in_dialog(cx, &token)?;
+        self.wait_for(cx, "the check to start", |pane, _| {
+            pane.signing_in.is_some().then_some(())
+        })
+        .await?;
+        let before = self.update(cx, |pane, _, _| pane.token_input.entity_id())?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let (open, busy, field) = self.update(cx, |pane, _, cx| {
+            (
+                pane.dialog_open(),
+                pane.signing_in.is_some() || pane.persisting.is_some(),
+                (
+                    pane.token_input.entity_id(),
+                    pane.token_input.read(cx).value().to_string(),
+                ),
+            )
+        })?;
+        if open || busy {
+            return Err("Escape must cancel a check in flight and close the dialog.".into());
+        }
+        if field.0 == before || !field.1.is_empty() {
+            return Err("Dismissing the dialog must recreate an empty token field.".into());
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(900))
+            .await;
+        if self.accounts(cx)? != 0 || !self.update(cx, |pane, _, _| memory_keys(pane).is_empty())? {
+            return Err("A check cancelled during discovery still added an account.".into());
+        }
+        self.api.set("/v1/organizations", organizations());
+
+        // A keychain that is slow and then refuses: dismissing waits for it,
+        // and the account that was being added is taken back out.
+        set_hold(self, cx, true)?;
+        self.submit_in_dialog(cx, &token)?;
+        self.wait_for(cx, "the token to be written", |pane, _| {
+            pane.persisting.is_some().then_some(())
+        })
+        .await?;
+        self.refuse_dismissal(cx).await?;
+        set_unavailable(self, cx, true)?;
+        set_hold(self, cx, false)?;
+        self.wait_for(cx, "the write to fail", |pane, _| {
+            pane.persisting.is_none().then_some(())
+        })
+        .await?;
+        set_unavailable(self, cx, false)?;
+        let error = self.error(cx)?.ok_or("A refused write showed no error.")?;
+        if !error.contains("not saved")
+            || self.accounts(cx)? != 0
+            || !self.update(cx, |pane, _, _| memory_keys(pane).is_empty())?
+            || !self.dialog_open(cx)?
+        {
+            return Err(format!(
+                "A refused write left an account or closed the dialog: {error}"
+            ));
+        }
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if self.dialog_open(cx)? {
+            return Err("Escape must close the dialog once nothing is being written.".into());
+        }
+
+        // A keychain that is slow and then accepts: the dialog waits, then
+        // closes on the finished account, which has its token.
+        set_hold(self, cx, true)?;
+        self.submit_in_dialog(cx, &token)?;
+        self.wait_for(cx, "the token to be written", |pane, _| {
+            pane.persisting.is_some().then_some(())
+        })
+        .await?;
+        self.refuse_dismissal(cx).await?;
+        set_hold(self, cx, false)?;
+        self.wait_for(cx, "the account to finish", |pane, _| {
+            pane.persisting.is_none().then_some(())
+        })
+        .await?;
+        self.settle(cx).await;
+        let keys = self.update(cx, |pane, _, _| memory_keys(pane).len())?;
+        if self.accounts(cx)? != 1 || keys != 1 || self.dialog_open(cx)? {
+            return Err(format!(
+                "A delayed write must end with one account and its token and a closed dialog: \
+                 accounts {}, tokens {keys}",
+                self.accounts(cx)?
+            ));
+        }
+        // The steps after this one sign in themselves.
+        self.remove_selected(cx)?;
+        self.wait_for(cx, "the account to be removed", |pane, cx| {
+            (pane.removing.is_none() && pane.workspace.read(cx).accounts().is_empty()).then_some(())
+        })
+        .await?;
+        self.settle(cx).await;
+        Ok(())
+    }
+
+    /// While the account and token are being written, neither Escape nor
+    /// Cancel may close the dialog or stop the write.
+    async fn refuse_dismissal(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let (accounts, keys) = (
+            self.accounts(cx)?,
+            self.update(cx, |pane, _, _| memory_keys(pane).len())?,
+        );
+        if accounts != 1 || keys != 0 {
+            return Err(format!(
+                "While writing, expected the account and no token yet: {accounts}, {keys}."
+            ));
+        }
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let refused = self.update(cx, |pane, window, cx| {
+            !pane.cancel_sign_in(window, cx) && pane.persisting.is_some() && pane.dialog_open()
+        })?;
+        if !refused || !self.dialog_open(cx)? {
+            return Err("Dismissing the dialog stopped a write in flight.".into());
+        }
+        Ok(())
     }
 
     /// Saves screenshots of this window (and only this window) at both sizes,
@@ -369,6 +514,10 @@ impl Fixture {
             return Err("A failed sign-in stored a token.".into());
         }
 
+        // Dismissing sign-in is safe while a token is checked, and waits while
+        // the account and token are written.
+        self.sign_in_cancellation(cx).await?;
+
         // A good token creates the account and shows the list.
         self.api.set("/v1/organizations", organizations());
         self.submit(cx, &good).await?;
@@ -434,6 +583,45 @@ impl Fixture {
             (add.loading.is_none() && add.host.read(cx).value() == "localhost").then_some(())
         })
         .await?;
+        // Dismissing the add dialog drops what was typed, the password
+        // included, and the next one starts from a new field.
+        let typed = self.update(cx, |pane, window, cx| {
+            let add = pane.add.as_ref().unwrap();
+            add.password
+                .update(cx, |input, cx| input.set_value("pw-typed", window, cx));
+            add.password.entity_id()
+        })?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if self.update(cx, |pane, _, _| pane.add.is_some())? || self.dialog_open(cx)? {
+            return Err("Escape must close the add dialog and drop its form.".into());
+        }
+        self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone().unwrap();
+            let discovery = pane.cache(cx).view::<Discovery>(&id).value.unwrap();
+            let project = discovery
+                .projects
+                .iter()
+                .find(|project| project.project_ref == CCC)
+                .cloned()
+                .unwrap();
+            pane.open_add(project, window, cx);
+        })?;
+        self.wait_for(cx, "the database address", |pane, cx| {
+            let add = pane.add.as_ref()?;
+            (add.loading.is_none() && add.host.read(cx).value() == "localhost").then_some(())
+        })
+        .await?;
+        let (fresh, text) = self.update(cx, |pane, _, cx| {
+            let add = pane.add.as_ref().unwrap();
+            (
+                add.password.entity_id(),
+                add.password.read(cx).value().to_string(),
+            )
+        })?;
+        if fresh == typed || !text.is_empty() {
+            return Err("A reopened add dialog must have a new, empty password field.".into());
+        }
         // For taking screenshots: keep the window as it is for a while.
         if let Some(seconds) = std::env::var("RUSTBASE_FIXTURE_HOLD")
             .ok()
@@ -813,6 +1001,26 @@ fn set_fail_delete(fixture: &Fixture, cx: &mut AsyncApp, fail: bool) -> Result<(
             memory
                 .fail_delete
                 .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+}
+
+fn set_hold(fixture: &Fixture, cx: &mut AsyncApp, hold: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .hold_write
+                .store(hold, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+}
+
+fn set_unavailable(fixture: &Fixture, cx: &mut AsyncApp, unavailable: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .unavailable
+                .store(unavailable, std::sync::atomic::Ordering::SeqCst);
         }
     })
 }

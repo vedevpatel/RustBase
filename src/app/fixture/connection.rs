@@ -233,6 +233,70 @@ impl Fixture {
                 .map_err(|_| "closed")?;
             check(restored, "Escape must put focus back where it was")?;
 
+            // --- A dismissed dialog keeps no secret --------------------------
+            // Escape and Cancel both drop the password, text and edit history,
+            // and keep the settings: reopening shows them, with an empty
+            // password.
+            for cancel in [false, true] {
+                let how = if cancel { "Cancel" } else { "Escape" };
+                self.open_dialog(cx).await?;
+                self.with(cx, |pane, window, cx| {
+                    pane.fixture_fill(
+                        [
+                            (Field::Host, "db.kept.example"),
+                            (Field::Port, "5433"),
+                            (Field::Database, "kept"),
+                            (Field::User, "kept_user"),
+                            (Field::Password, "typed-secret"),
+                            (Field::CaFile, ""),
+                        ],
+                        window,
+                        cx,
+                    )
+                })?;
+                let before = self.state(cx)?;
+                check(before.password_chars == 12, "the password must be typed")?;
+                if cancel {
+                    self.with(cx, |pane, window, cx| pane.fixture_cancel(window, cx))?;
+                } else {
+                    self.key("escape", cx)?;
+                }
+                self.frames(2, cx).await;
+                let after = self.state(cx)?;
+                check(!after.dialog, &format!("{how} must close the dialog"))?;
+                check(
+                    after.password_chars == 0 && after.password_field != before.password_field,
+                    &format!("{how} must recreate the password field, with its edit history"),
+                )?;
+                check(
+                    (after.host.as_str(), after.port.as_str()) == ("db.kept.example", "5433")
+                        && (after.database.as_str(), after.user.as_str()) == ("kept", "kept_user"),
+                    &format!("{how} must keep the settings that are not secret"),
+                )?;
+                self.open_dialog(cx).await?;
+                let reopened = self.state(cx)?;
+                check(
+                    reopened.password_chars == 0 && reopened.host == "db.kept.example",
+                    &format!("reopening after {how} must show the settings and no password"),
+                )?;
+                self.key("escape", cx)?;
+                self.frames(2, cx).await;
+            }
+            self.with(cx, |pane, window, cx| {
+                pane.fixture_fill(
+                    [
+                        (Field::Host, ""),
+                        (Field::Port, "5432"),
+                        (Field::Database, "postgres"),
+                        (Field::User, ""),
+                        (Field::Password, ""),
+                        (Field::CaFile, ""),
+                    ],
+                    window,
+                    cx,
+                )
+            })?;
+
             // Reopen: a fresh dialog, nothing carried over but the settings.
             self.open_dialog(cx).await?;
             self.with(cx, |pane, window, cx| pane.fixture_submit(window, cx))?;
@@ -395,6 +459,10 @@ impl Fixture {
                 state.busy && state.dialog,
                 "a connection to a server that never answers must stay in Connecting",
             )?;
+            check(
+                state.connecting,
+                "an attempt with no session yet is a connection, which Cancel stops",
+            )?;
             shots += self
                 .shot_if(&dir, &name("07-postgres-connecting"), cx)
                 .await?;
@@ -535,7 +603,12 @@ impl Fixture {
                 pane.fixture_open_table("public", "slow_rows", window, cx)
             })?;
             self.frames(6, cx).await;
-            check(self.state(cx)?.busy, "a slow read must show as loading")?;
+            let reading = self.state(cx)?;
+            check(reading.busy, "a slow read must show as loading")?;
+            check(
+                reading.connected && !reading.connecting,
+                "a read in flight is not a connection: the toolbar must say Disconnect",
+            )?;
             shots += self.shot_if(&dir, &name("14-loading-table"), cx).await?;
             let state = self.settled("the read to time out", cx).await?;
             self.frames(4, cx).await;
@@ -577,20 +650,12 @@ impl Fixture {
                 user: "rustbase_reader".into(),
                 ca_file: Some(ca),
             };
-            let id = self.update(cx, |view, _, cx| {
-                view.workspace.update(cx, |workspace, _| {
-                    let profile = crate::supabase::store::Profile::new(
-                        None,
-                        None,
-                        &format!("Saved {tag}"),
-                        &endpoint,
-                    );
-                    workspace
-                        .save_profile(&profile)
-                        .expect("in-memory store")
-                        .id
-                })
-            })?;
+            // Saved the way "Save as project" saves: the second pass saves the
+            // same endpoint, so it lands on the project the first one made and
+            // its pane is reused.
+            let id = self
+                .update(cx, |view, _, cx| view.save_manual_connection(&endpoint, cx))?
+                .ok_or("the project must save")?;
             self.update(cx, |view, window, cx| {
                 view.fixture_open_project(&id, window, cx)
             })?;
@@ -609,6 +674,19 @@ impl Fixture {
             check(
                 asks,
                 &format!("a saved project with no saved password must ask for one: {seen}"),
+            )?;
+            self.frames(8, cx).await;
+            // The header reads the workspace and the card reads the pane.
+            // After settling they must say the same thing.
+            let (header, card) = self.read(cx, |view, _, cx| {
+                (
+                    view.workspace.read(cx).link(&id),
+                    saved.read(cx).fixture_state(cx).link,
+                )
+            })?;
+            check(
+                header == card && matches!(header, Link::NeedsPassword),
+                &format!("the header ({header:?}) and the card ({card:?}) disagree"),
             )?;
             shots += self
                 .shot_if(&dir, &name("16-saved-project-password-needed"), cx)

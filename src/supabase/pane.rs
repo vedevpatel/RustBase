@@ -179,7 +179,11 @@ pub struct SupabasePane {
     token_input: Entity<InputState>,
     search: Entity<InputState>,
     signin_error: Option<String>,
+    /// Checking a token with Supabase. Dismissing the dialog stops it.
     signing_in: Option<Task<()>>,
+    /// Adding the account and saving its token. Nothing dismisses this: the
+    /// account and its token are written together or not at all.
+    persisting: Option<Task<()>>,
     loading_token: Option<Task<()>>,
     refreshing: Option<Task<()>>,
     /// Set while an account is being removed; other account actions wait.
@@ -248,6 +252,7 @@ impl SupabasePane {
             search,
             signin_error: None,
             signing_in: None,
+            persisting: None,
             loading_token: None,
             refreshing: None,
             removing: None,
@@ -351,8 +356,14 @@ impl SupabasePane {
         cx.notify();
     }
 
+    /// Recreates the token field, so a token leaves its edit history.
+    pub(super) fn reset_token_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.token_input = cx.new(|cx| token_input(window, cx));
+        self.token_subscription = Self::watch_token_input(&self.token_input, window, cx);
+    }
+
     fn submit_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.signing_in.is_some() || self.removing.is_some() {
+        if self.signing_in.is_some() || self.persisting.is_some() || self.removing.is_some() {
             return;
         }
         let replacing = self.token_target.clone();
@@ -372,16 +383,10 @@ impl SupabasePane {
                 return;
             }
         };
-        // Recreate the field so the token leaves its edit history.
-        self.token_input = cx.new(|cx| token_input(window, cx));
-        self.token_subscription = Self::watch_token_input(&self.token_input, window, cx);
+        self.reset_token_input(window, cx);
         self.signin_error = None;
 
-        let (workspace, secrets, base) = (
-            self.workspace.clone(),
-            self.secrets.clone(),
-            self.api_base.clone(),
-        );
+        let base = self.api_base.clone();
         self.signing_in = Some(cx.spawn_in(window, async move |this, cx| {
             let worker = {
                 let (token, base) = (token.clone(), base.clone());
@@ -390,11 +395,40 @@ impl SupabasePane {
                 )
             };
             let discovered = worker.await.unwrap_or(Err(ApiError::Unreachable));
+            // The check is over. What follows writes the account and its
+            // token, and is handed to a task the dialog cannot cancel.
+            let _ = this.update_in(cx, |pane, window, cx| {
+                pane.signing_in = None;
+                match discovered {
+                    Ok(discovery) => pane.persist_token(discovery, token, replacing, window, cx),
+                    Err(error) => {
+                        let message = accounts::explain(&error);
+                        pane.signin_error = Some(format!("{} {}", message.what, message.next));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Adds the account, if it is new, and saves its token.
+    ///
+    /// The token is kept only if the keychain accepts it: an account that
+    /// cannot sign in again after a restart would be a trap. So a failed save
+    /// takes the new account back out. The dialog cannot be dismissed until
+    /// this settles, so neither half is ever left behind by a cancellation.
+    fn persist_token(
+        &mut self,
+        discovery: Discovery,
+        token: Arc<AccessToken>,
+        replacing: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
+        self.persisting = Some(cx.spawn_in(window, async move |this, cx| {
             let result: Result<String, String> = async {
-                let discovery = discovered.map_err(|error| {
-                    let message = accounts::explain(&error);
-                    format!("{} {}", message.what, message.next)
-                })?;
                 let (account_id, created) = match replacing {
                     Some(id) => (id, false),
                     None => {
@@ -405,8 +439,6 @@ impl SupabasePane {
                         (account.id, true)
                     }
                 };
-                // The token is kept only if the keychain accepts it. An account
-                // that cannot sign in again after a restart would be a trap.
                 if let Err(error) = TokenVault::new(secrets).save(&account_id, &token).await {
                     if created {
                         let _ = workspace
@@ -423,7 +455,7 @@ impl SupabasePane {
             }
             .await;
             let _ = this.update_in(cx, |pane, window, cx| {
-                pane.signing_in = None;
+                pane.persisting = None;
                 match result {
                     Ok(account_id) => {
                         pane.tokens.insert(account_id.clone(), token);
@@ -438,7 +470,6 @@ impl SupabasePane {
                 cx.notify();
             });
         }));
-        cx.notify();
     }
 
     /// Removes the account the removal dialog is about, and with it the

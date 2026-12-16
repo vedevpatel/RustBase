@@ -240,8 +240,7 @@ impl Render for ConnectDialog {
             .child(Button::new("cancel-connect").label("Cancel").on_click({
                 let pane = pane_entity.clone();
                 move |_, window, cx| {
-                    pane.update(cx, |pane, cx| pane.dismiss_dialog(cx));
-                    dialog::close(window, cx);
+                    pane.update(cx, |pane, cx| pane.cancel_dialog(window, cx));
                 }
             }))
             .child(

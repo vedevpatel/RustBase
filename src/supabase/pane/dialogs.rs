@@ -52,7 +52,11 @@ impl SupabasePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.signing_in.is_some() || self.removing.is_some() || dialog::is_open(window, cx) {
+        if self.signing_in.is_some()
+            || self.persisting.is_some()
+            || self.removing.is_some()
+            || dialog::is_open(window, cx)
+        {
             return;
         }
         self.token_target = replacing;
@@ -66,10 +70,7 @@ impl SupabasePane {
                 pane.submit_token(window, cx);
                 false
             },
-            |pane, _, cx| {
-                pane.cancel_sign_in(cx);
-                true
-            },
+            |pane, window, cx| pane.cancel_sign_in(window, cx),
             window,
             cx,
         );
@@ -79,13 +80,23 @@ impl SupabasePane {
         cx.notify();
     }
 
-    /// The token dialog was dismissed. A check in flight stops with it, so
-    /// its result cannot add an account the user walked away from.
-    pub(super) fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+    /// The token dialog was dismissed; returns whether it may close.
+    ///
+    /// A check in flight stops with it, so its result cannot add an account
+    /// the user walked away from. Once the account and token are being
+    /// written, dismissing waits: stopping half way is what leaves an
+    /// account with no token. Either way the token field is recreated, so
+    /// nothing typed survives in its edit history.
+    pub(super) fn cancel_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.persisting.is_some() {
+            return false;
+        }
         self.signing_in = None;
         self.signin_error = None;
         self.shown = None;
+        self.reset_token_input(window, cx);
         cx.notify();
+        true
     }
 
     // ----- accounts ------------------------------------------------------
@@ -323,7 +334,8 @@ impl Render for TokenDialog {
         }
         let pane = pane_entity.read(cx);
         let theme = cx.theme().clone();
-        let busy = pane.signing_in.is_some();
+        let saving = pane.persisting.is_some();
+        let busy = pane.signing_in.is_some() || saving;
         let replacing = pane.token_target.is_some();
         let (title, button) = if replacing {
             ("Enter a new access token", "Save token")
@@ -382,23 +394,37 @@ impl Render for TokenDialog {
                         .text_size(px(text::META))
                         .text_color(theme.muted_foreground)
                         .child(Spinner::new().small())
-                        .child("Checking the token with Supabase…"),
+                        .child(if saving {
+                            "Saving the token to your keychain…"
+                        } else {
+                            "Checking the token with Supabase…"
+                        }),
                 )
             });
 
         let footer = h_flex()
             .gap(px(space::S))
-            .child(Button::new("supabase-cancel").label("Cancel").on_click({
-                let pane = pane_entity.clone();
-                move |_, window, cx| {
-                    pane.update(cx, |pane, cx| pane.cancel_sign_in(cx));
-                    dialog::close(window, cx);
-                }
-            }))
+            .child(
+                Button::new("supabase-cancel")
+                    .label("Cancel")
+                    .disabled(saving)
+                    .on_click({
+                        let pane = pane_entity.clone();
+                        move |_, window, cx| {
+                            if pane.update(cx, |pane, cx| pane.cancel_sign_in(window, cx)) {
+                                dialog::close(window, cx);
+                            }
+                        }
+                    }),
+            )
             .child(
                 Button::new("supabase-connect")
                     .primary()
-                    .label(if busy { "Checking…" } else { button })
+                    .label(match (saving, busy) {
+                        (true, _) => "Saving…",
+                        (false, true) => "Checking…",
+                        _ => button,
+                    })
                     .disabled(busy)
                     .on_click({
                         let pane = pane_entity.clone();

@@ -594,8 +594,8 @@ impl PostgresPane {
                 confirm.update(cx, |pane, cx| pane.connect(window, cx));
                 false
             }),
-            cancel: Rc::new(move |_, cx| {
-                cancel.update(cx, |pane, cx| pane.dismiss_dialog(cx));
+            cancel: Rc::new(move |window, cx| {
+                cancel.update(cx, |pane, cx| pane.dismiss_dialog(window, cx));
                 true
             }),
         };
@@ -606,9 +606,20 @@ impl PostgresPane {
         }
     }
 
+    /// The Cancel button: dismisses, then closes the dialog.
+    fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_dialog(window, cx);
+        crate::dialog::close(window, cx);
+    }
+
     /// The dialog is going away without a connection: an attempt in flight is
     /// cancelled, so a late result cannot arrive afterwards and take over.
-    fn dismiss_dialog(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// The password is not kept: the field is recreated, so neither the text
+    /// nor its edit history is there when the dialog is opened again. The
+    /// other fields stay as they were.
+    fn dismiss_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.password = cx.new(|cx| password_input(window, cx));
         self.field_errors.clear();
         self.dialog = None;
         if self.pending.is_some() {
@@ -1041,6 +1052,7 @@ pub struct FixtureState {
     pub failure: Option<Problem>,
     pub field_errors: Vec<Field>,
     pub busy: bool,
+    pub connecting: bool,
     pub link: Link,
     pub dialog: bool,
     pub connected: bool,
@@ -1051,6 +1063,8 @@ pub struct FixtureState {
     pub database: String,
     pub user: String,
     pub password_chars: usize,
+    /// Identifies the password field: a new one means a fresh edit history.
+    pub password_field: EntityId,
     pub error: Option<String>,
     pub tables: usize,
     pub open_table: bool,
@@ -1064,6 +1078,7 @@ impl PostgresPane {
             failure: self.failure,
             field_errors: self.field_errors.iter().map(|(field, _)| *field).collect(),
             busy: self.pending.is_some(),
+            connecting: self.status().connecting,
             link: self.link,
             dialog: self.dialog_open(),
             connected: self.session.is_some(),
@@ -1077,6 +1092,7 @@ impl PostgresPane {
             database: self.form.database.read(cx).value().to_string(),
             user: self.form.user.read(cx).value().to_string(),
             password_chars: self.form.password.read(cx).value().chars().count(),
+            password_field: self.form.password.entity_id(),
             error: self.error.clone(),
             tables: self.session.as_ref().map_or(0, |s| s.tables.len()),
             open_table: self.page.is_some(),
@@ -1123,6 +1139,11 @@ impl PostgresPane {
         self.connect(window, cx);
     }
 
+    /// Presses the dialog's Cancel button.
+    pub fn fixture_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_dialog(window, cx);
+    }
+
     /// Ends the session as a failed read would, to look at what it leaves.
     pub fn fixture_stop(&mut self, kind: ReadKind, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(kind, window, cx);
@@ -1132,12 +1153,34 @@ impl PostgresPane {
 /// What the shell runs after a table is chosen from the drawer.
 pub type OnOpen = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// The toolbar's button for ending what the pane is doing. Only a connection
+/// attempt can be cancelled; a read cannot yet, so stopping one ends the
+/// session, and the button says so.
+pub fn stop_label(connecting: bool) -> &'static str {
+    if connecting { "Cancel" } else { "Disconnect" }
+}
+
+#[cfg(test)]
+mod stop_label_tests {
+    use super::stop_label;
+
+    #[test]
+    fn only_a_connection_attempt_is_cancelled() {
+        assert_eq!(stop_label(true), "Cancel");
+        assert_eq!(stop_label(false), "Disconnect");
+    }
+}
+
 /// What the window around a project needs from its pane: the table list,
 /// the open table and the figures for the status bar.
 pub struct Status {
     /// "Verified TLS · role" while a session is live.
     pub connection: Option<String>,
     pub busy: bool,
+    /// A connection attempt is in flight and there is no session yet. Only
+    /// then does stopping it cancel anything: during a read it ends the
+    /// session, because a query in flight cannot be cancelled.
+    pub connecting: bool,
     /// A note about the rows on screen.
     pub caption: Option<&'static str>,
     pub pages: Option<Pages>,
@@ -1187,6 +1230,7 @@ impl PostgresPane {
             },
             connection,
             busy,
+            connecting: busy && self.session.is_none(),
             pages,
             can_refresh: self.session.is_some() && !busy && self.selected_table.is_some(),
             can_save: self.session.is_some() && self.profile_id.is_none(),
