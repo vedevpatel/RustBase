@@ -2671,6 +2671,37 @@ mod tests {
         });
     }
 
+    /// The connection closes under a running read before the read itself is
+    /// dropped: what `disconnect` does, since dropping the session aborts its
+    /// driver at once while the read's task is cancelled later from the UI
+    /// thread. The read then fails with a closed connection, but the server
+    /// never saw that and is still executing: the read must still send its
+    /// one teardown cancel, so the statement ends well before the timeout.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_read_whose_connection_closes_under_it_is_still_cancelled() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let pid = backend_pid(&session).await;
+            let read = spawn_read(&session, "sleepy", None);
+            await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+            session.reader.driver.abort();
+            let error = failed(read.await.unwrap());
+            assert!(error.reconnect, "{}", error.message);
+            let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .unwrap();
+            let stopped = await_backend(&observer, pid, "stopped", not_running).await;
+            assert!(
+                stopped < Duration::from_secs(3),
+                "the read ran on for {stopped:?} after its connection closed"
+            );
+        });
+    }
+
     /// How a direct PostgreSQL server ends cancel connections: recorded, not
     /// relied on. Neither ending says whether the backend was signalled.
     #[test]
