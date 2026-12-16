@@ -35,6 +35,7 @@ mod fixture;
 pub use fixture::{
     run as run_shell_fixture, run_bench as run_catalog_bench, run_catalog as run_catalog_fixture,
     run_connection as run_connection_fixture, run_gallery as run_catalog_gallery,
+    run_launch as run_launch_fixture,
 };
 
 #[cfg(feature = "trace")]
@@ -92,6 +93,7 @@ pub fn bind_keys(cx: &mut App) {
         ),
     ]);
     bind_catalog_keys(cx);
+    crate::launch::bind_keys(cx);
 }
 
 /// The shortcut that opens the project switcher, as shown in the header.

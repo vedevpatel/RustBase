@@ -154,6 +154,11 @@ pub mod memory {
             self.reads.lock().unwrap().get(&key).copied().unwrap_or(0)
         }
 
+        /// How many reads of any key there have been.
+        pub fn total_reads(&self) -> usize {
+            self.reads.lock().unwrap().values().sum()
+        }
+
         pub fn keys(&self) -> Vec<String> {
             self.entries.lock().unwrap().keys().cloned().collect()
         }

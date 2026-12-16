@@ -49,6 +49,8 @@ pub enum Script {
     ConnectionFixture,
     #[cfg(feature = "trace")]
     CatalogBench,
+    #[cfg(feature = "trace")]
+    LaunchFixture,
 }
 
 impl Script {
@@ -96,6 +98,8 @@ impl Script {
             ("connection-fixture", []) => Some(Script::ConnectionFixture),
             #[cfg(feature = "trace")]
             ("catalog-bench", []) => Some(Script::CatalogBench),
+            #[cfg(feature = "trace")]
+            ("launch-fixture", []) => Some(Script::LaunchFixture),
             #[cfg(feature = "trace")]
             ("switcher-bench", []) => Some(Script::SwitcherBench),
             ("idle", []) => Some(Script::Idle(60)),
@@ -333,6 +337,8 @@ fn run_script(script: Script, launched: Instant, handle: AnyWindowHandle, cx: &m
         Script::ConnectionFixture => {}
         #[cfg(feature = "trace")]
         Script::CatalogBench => {}
+        #[cfg(feature = "trace")]
+        Script::LaunchFixture => {}
         Script::Diagonal(secs, idle) => {
             cx.spawn(async move |cx| {
                 // A fixed event count, not a deadline, so every machine ends on

@@ -24,6 +24,9 @@ use rusqlite::{Connection, ErrorCode, Row, params};
 use super::management::valid_ref;
 use crate::postgres::Endpoint;
 
+#[cfg(feature = "trace")]
+static USES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Each entry upgrades the schema by one version. Never edit an entry that has
 /// shipped; append a new one.
 const MIGRATIONS: &[&str] = &[
@@ -328,6 +331,13 @@ impl Store {
         })
     }
 
+    /// How many times any store has used its database, for fixtures that
+    /// check a step does not touch SQLite.
+    #[cfg(feature = "trace")]
+    pub fn uses() -> usize {
+        USES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub fn schema_version(&self) -> Result<i64, StoreError> {
         Ok(self
@@ -336,6 +346,8 @@ impl Store {
     }
 
     pub(super) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        #[cfg(feature = "trace")]
+        USES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // A panic while holding the lock leaves the database itself intact.
         self.conn
             .lock()
