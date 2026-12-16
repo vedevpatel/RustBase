@@ -136,6 +136,8 @@ impl Launch {
         rows.iter()
             .map(|row| {
                 v_flex()
+                    // A list item is not stretched to the list's width.
+                    .w_full()
                     .border_b_1()
                     .border_color(border)
                     .child(self.render_row(row, cx))
