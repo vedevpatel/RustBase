@@ -617,11 +617,11 @@ impl Fixture {
             self.frames(4, cx).await;
             let state_after = self.state(cx)?;
             check(
-                matches!(state.outcome, Some(ReadKind::TimedOut { .. })) && state.stopped.is_none(),
+                state.stopped == Some(ReadKind::StoppedAndClosed { timed_out: Some(8) }),
                 &format!(
                     "a read past its deadline is stopped on the server and reported as a \
-                     timeout, not a lost connection: {:?} / {:?}",
-                    state.outcome, state.stopped
+                     timeout, not a lost connection: {:?}",
+                    state.stopped
                 ),
             )?;
             check(
@@ -629,8 +629,10 @@ impl Fixture {
                 "a read timeout must not mark the server unreachable",
             )?;
             check(
-                state_after.connected && state_after.link.is_online() && state_after.rows.is_none(),
-                "a read timeout that the server confirmed must keep the session, with no rows",
+                state_after.stopped_table.as_deref() == Some("public.slow_rows")
+                    && !state_after.connected,
+                "a read timeout must keep the table's name and close the connection, since its \
+                 stop request cannot be confirmed",
             )?;
             shots += self.shot_if(&dir, &name("15-read-timeout"), cx).await?;
             // And it is not retried on its own.
@@ -639,9 +641,7 @@ impl Fixture {
                 .await;
             let state = self.state(cx)?;
             check(
-                !state.busy
-                    && state.connected
-                    && matches!(state.outcome, Some(ReadKind::TimedOut { .. })),
+                !state.busy && !state.connected,
                 "a read timeout must wait for the user, not retry",
             )?;
             self.with(cx, |pane, _, cx| pane.close_session(cx))?;

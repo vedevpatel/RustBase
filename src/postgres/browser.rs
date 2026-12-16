@@ -1162,8 +1162,6 @@ pub struct FixtureState {
     pub busy: bool,
     pub connecting: bool,
     pub stopping: bool,
-    /// How the last read ended, when it was stopped and the session kept.
-    pub outcome: Option<ReadKind>,
     pub link: Link,
     pub dialog: bool,
     pub connected: bool,
@@ -1191,7 +1189,6 @@ impl PostgresPane {
             busy: self.busy(),
             connecting: self.status().connecting,
             stopping: self.reads.is_stopping(),
-            outcome: self.outcome,
             link: self.link,
             dialog: self.dialog_open(),
             connected: self.session.is_some(),

@@ -10,37 +10,43 @@
 //!    encryption), the session's own process id and secret key. It runs on
 //!    its own task, alongside the next step.
 //! 3. The read is polled until its own terminal response arrives.
-//! 4. The session is reused only when no cancel can still reach it (below).
-//!    Otherwise the connection is retired, as before cancellation existed.
+//! 4. The session is reused only when no cancel can still reach it: when
+//!    the read answered before our request began to be written, and the
+//!    request was then withdrawn. Otherwise the connection is retired.
 //! 5. One `ROLLBACK` proves the backend answers and ends any transaction the
 //!    read left behind; see [`recover`].
 //!
-//! # What the protocol guarantees, and what this relies on
+//! # What the protocol guarantees, and the tradeoff this makes
 //!
 //! PostgreSQL never acknowledges a cancel request. The server reads it,
 //! signals the backend if the key matches, and closes the connection; the
 //! signal cancels whatever statement the backend is running when it arrives,
-//! and is ignored if the backend is idle. Nothing on the cancel connection
-//! says whether, or when, the backend was signalled: a clean close or a reset
-//! can come from PostgreSQL after processing, from PostgreSQL before it read
-//! the request, or from an intermediary (a pooler, a proxy) that closes or
-//! resets before forwarding, or forwards later. So how that connection ends
-//! is recorded ([`Delivery`]) but decides nothing.
+//! and is ignored if the backend is idle. Once any byte of a request may have
+//! been written, the client cannot learn whether or when that signal will
+//! arrive:
 //!
-//! What does decide is the stopped statement's own answer. If it failed with
-//! SQLSTATE 57014 (query cancelled) after our request went out, a cancel
-//! reached it, and a request produces at most one signal: nothing is left to
-//! arrive later. That holds through an intermediary too. The other safe case
-//! is a request that provably never left: no connection to the server's
-//! address could be opened. In every other case (the read finished normally
-//! as Stop arrived, stopped between statements, or never answered) a signal
-//! may still be on its way, and could cancel the user's next query; the
-//! connection is retired instead.
+//! - How the cancel connection ends proves nothing. A direct server resets
+//!   it as a rule (our TLS close_notify is unread when its process exits),
+//!   and an intermediary may close or reset before forwarding, or forward
+//!   much later. It is recorded ([`Delivery`]) and decides nothing.
+//! - SQLSTATE 57014 on the stopped statement does not say whose cancel it
+//!   was: the server's own statement timeout, or another authorized
+//!   session's `pg_cancel_backend`, produce the same code, and ours may then
+//!   still be on its way. Message text is localized and not used.
+//! - Neither a successful `ROLLBACK` nor the delivery task finishing says
+//!   anything about when the backend is signalled.
 //!
-//! The one assumption left: a 57014 that some other source caused (the
-//! server's statement timeout, or another session's cancel) at the same
-//! moment as ours, with ours then arriving late. 57014 alone cannot tell
-//! these apart, and locales make the message text unreliable.
+//! So the session is kept only when the client knows no request was sent:
+//! the read answered (it was stopped between statements by the halt flag,
+//! or finished as Stop arrived) before the delivery task began to write, and
+//! the request was withdrawn at that moment ([`Dispatch`]). In every other
+//! case a late cancel could interrupt the user's next query, and the
+//! connection is retired. The statement still ends promptly on the server;
+//! the cost is a reconnect after most stops. Keeping the session in those
+//! cases would need an acknowledged cancellation (`pg_cancel_backend` from a
+//! short-lived second, authenticated connection, which returns once the
+//! backend has been signalled), and so the credentials again: a security
+//! tradeoff not made here.
 
 use std::future::{Future, poll_fn};
 use std::net::IpAddr;
@@ -79,15 +85,56 @@ pub(crate) enum StopCause {
 /// How a stop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopOutcome {
-    /// No cancel can still reach the session, and it passed recovery: it can
-    /// take the next query.
+    /// No cancel was sent, and the session passed recovery: it can take the
+    /// next query.
     Recovered,
+    /// The read stopped, but a cancel may still be on its way: the session
+    /// is closed so that it cannot interrupt a later query.
+    Closed,
     /// The cancel request never left (no connection to the server), and the
     /// read did not stop by itself.
     Undelivered,
-    /// The read did not answer in time, a cancel may still be on its way, or
-    /// recovery failed.
+    /// The read did not answer in time, or recovery failed.
     Unconfirmed,
+}
+
+/// Whether a cancel request has begun to be written. The delivery task
+/// moves Pending → Sending just before its first byte; the supervisor moves
+/// Pending → Withdrawn when the read answers first. Whichever comes first
+/// wins, so a withdrawn request is never sent.
+#[derive(Debug, Default)]
+pub(super) struct Dispatch(std::sync::atomic::AtomicU8);
+
+impl Dispatch {
+    const PENDING: u8 = 0;
+    const SENDING: u8 = 1;
+    const WITHDRAWN: u8 = 2;
+
+    /// The delivery task may write: false if the request was withdrawn.
+    fn start(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::SENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Withdraws the request if it has not begun: true when nothing was, or
+    /// ever will be, written.
+    pub fn withdraw(&self) -> bool {
+        match self.0.compare_exchange(
+            Self::PENDING,
+            Self::WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::WITHDRAWN,
+        }
+    }
 }
 
 /// How a cancel request's connection ended, as far as the client can see.
@@ -134,20 +181,26 @@ impl CancelTarget {
         }
     }
 
-    /// Sends one cancel request, then waits (within [`DELIVERY_DEADLINE`])
-    /// for its connection to end.
+    /// Sends one cancel request that nothing can withdraw.
     pub async fn deliver(&self) -> Delivery {
+        self.deliver_unless_withdrawn(&Dispatch::default()).await
+    }
+
+    /// Sends one cancel request unless `dispatch` withdraws it first, then
+    /// waits (within [`DELIVERY_DEADLINE`]) for its connection to end.
+    pub async fn deliver_unless_withdrawn(&self, dispatch: &Dispatch) -> Delivery {
         let mut sent = false;
-        let delivery = tokio::time::timeout(DELIVERY_DEADLINE, self.send(&mut sent)).await;
+        let delivery =
+            tokio::time::timeout(DELIVERY_DEADLINE, self.send(dispatch, &mut sent)).await;
         match delivery {
             Ok(delivery) => delivery,
             Err(_) if sent => Delivery::Unknown,
-            // Timed out before a connection opened: nothing was written.
+            // Timed out before anything was written.
             Err(_) => Delivery::NotSent,
         }
     }
 
-    async fn send(&self, sent: &mut bool) -> Delivery {
+    async fn send(&self, dispatch: &Dispatch, sent: &mut bool) -> Delivery {
         let Ok(socket) = TcpStream::connect((self.ip, self.port)).await else {
             return Delivery::NotSent;
         };
@@ -155,7 +208,11 @@ impl CancelTarget {
         let Ok(tls) = MakeTlsConnect::<Returned>::make_tls_connect(&mut tls, &self.hostname) else {
             return Delivery::NotSent;
         };
-        // From here on, bytes may reach the server.
+        // From here on, bytes may reach the server, unless the read already
+        // answered and the request was withdrawn.
+        if !dispatch.start() {
+            return Delivery::NotSent;
+        }
         *sent = true;
         let (stream, returned) = Returned::new(socket);
         // tokio-postgres negotiates TLS with the session's own mode
@@ -250,11 +307,13 @@ impl AsyncWrite for Returned {
 pub(super) enum Supervised<T, E> {
     /// The read ended by itself, before any stop: nothing was sent.
     Ran(Result<T, E>),
-    /// The read was stopped and one cancel was sent. `reusable`: no cancel
-    /// can still reach the session (the caller recovers it next).
-    /// `undelivered`: the request never left.
+    /// The read was stopped. `answered`: it ended within the settle
+    /// deadline. `reusable`: no cancel was sent, so none can reach the
+    /// session (the caller recovers it next). `undelivered`: the read did
+    /// not answer and the request never left.
     Stopped {
         cause: StopCause,
+        answered: bool,
         reusable: bool,
         undelivered: bool,
     },
@@ -264,10 +323,11 @@ pub(super) enum Supervised<T, E> {
 ///
 /// A finished read wins a tie, so a stop that arrives with the result sends
 /// nothing. On a stop, `halt` is set, then `deliver` starts the one cancel
-/// request (it must already be under way when it returns), and the read is
-/// given `settle` to answer. Its answer is discarded; it only decides
-/// whether the session may be reused: `cancelled` says whether an error is
-/// SQLSTATE 57014.
+/// request (it must already be under way when it returns, and must not
+/// write once the [`Dispatch`] it is given is withdrawn), and the read is
+/// given `settle` to answer. Its answer is discarded. If it answered, the
+/// request is withdrawn: the session is reusable only if that succeeds,
+/// that is, if nothing had been written yet. See the module notes.
 ///
 /// A stop request whose sender is dropped is not a stop: the pane let go of
 /// the read, and dropping this future handles that.
@@ -277,8 +337,7 @@ pub(super) async fn supervise<T, E, D>(
     stop: Option<StopRequest>,
     deadline: Duration,
     settle: Duration,
-    deliver: impl FnOnce() -> D,
-    cancelled: impl Fn(&E) -> bool,
+    deliver: impl FnOnce(std::sync::Arc<Dispatch>) -> D,
 ) -> Supervised<T, E>
 where
     D: Future<Output = Delivery>,
@@ -309,20 +368,23 @@ where
         Err(result) => return Supervised::Ran(result),
     };
     halt.store(true, Ordering::Release);
-    let delivery = deliver();
-    let answer = tokio::time::timeout(settle, read.as_mut()).await.ok();
-    // A statement that failed with 57014 consumed the signal: none is left.
-    if matches!(&answer, Some(Err(error)) if cancelled(error)) {
+    let dispatch = std::sync::Arc::new(Dispatch::default());
+    let delivery = deliver(dispatch.clone());
+    if tokio::time::timeout(settle, read.as_mut()).await.is_ok() {
+        // The read is over. However it ended (57014 included), only a
+        // request that never began proves no cancel can follow.
         return Supervised::Stopped {
             cause,
-            reusable: true,
+            answered: true,
+            reusable: dispatch.withdraw(),
             undelivered: false,
         };
     }
     let undelivered = delivery.await == Delivery::NotSent;
     Supervised::Stopped {
         cause,
-        reusable: answer.is_some() && undelivered,
+        answered: false,
+        reusable: false,
         undelivered,
     }
 }
@@ -367,13 +429,21 @@ where
         .unwrap_or(false)
 }
 
-/// The outcome of a stop: whether the session could be reused, whether the
-/// request never left, and whether recovery then succeeded.
-pub(super) fn outcome(reusable: bool, undelivered: bool, recovered: bool) -> StopOutcome {
-    match (reusable && recovered, undelivered) {
-        (true, _) => StopOutcome::Recovered,
-        (false, true) => StopOutcome::Undelivered,
-        (false, false) => StopOutcome::Unconfirmed,
+/// The outcome of a stop: whether the read answered, whether the session
+/// could be reused, whether the request never left, and whether recovery
+/// then succeeded.
+pub(super) fn outcome(
+    answered: bool,
+    reusable: bool,
+    undelivered: bool,
+    recovered: bool,
+) -> StopOutcome {
+    match (reusable, recovered, answered, undelivered) {
+        (true, true, _, _) => StopOutcome::Recovered,
+        (true, false, _, _) => StopOutcome::Unconfirmed,
+        (false, _, true, _) => StopOutcome::Closed,
+        (false, _, false, true) => StopOutcome::Undelivered,
+        (false, _, false, false) => StopOutcome::Unconfirmed,
     }
 }
 
@@ -382,6 +452,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::future::{pending, ready};
+    use std::sync::Arc;
 
     const LONG: Duration = Duration::from_secs(30);
 
@@ -391,21 +462,42 @@ mod tests {
             .block_on(future)
     }
 
-    /// An error that is, or is not, a cancelled statement.
+    /// An error that is, or is not, a cancelled statement (57014).
     #[derive(Debug, PartialEq)]
     enum Failure {
         Cancelled,
         Other,
     }
 
-    fn is_cancelled(error: &Failure) -> bool {
-        *error == Failure::Cancelled
-    }
-
     fn stopped() -> Option<StopRequest> {
         let (request, stop) = oneshot::channel();
         request.send(()).unwrap();
         Some(stop)
+    }
+
+    /// Stops a read that answers `answer` once the cancel is dispatched.
+    /// `started` says whether the delivery task had begun to write by then.
+    fn stop_with(
+        answer: Result<u8, Failure>,
+        started: bool,
+    ) -> (Supervised<u8, Failure>, Arc<Dispatch>) {
+        let halt = AtomicBool::new(false);
+        let (finish, finished) = oneshot::channel::<()>();
+        let read = async {
+            finished.await.unwrap();
+            answer
+        };
+        let seen = Cell::new(None);
+        let supervised = run(supervise(read, &halt, stopped(), LONG, LONG, |dispatch| {
+            assert!(halt.load(Ordering::Acquire), "cancelled before halting");
+            if started {
+                assert!(dispatch.start());
+            }
+            seen.set(Some(dispatch));
+            finish.send(()).unwrap();
+            pending::<Delivery>()
+        }));
+        (supervised, seen.take().unwrap())
     }
 
     #[test]
@@ -419,11 +511,10 @@ mod tests {
             stopped(),
             LONG,
             LONG,
-            || {
+            |_| {
                 sent.set(sent.get() + 1);
                 ready(Delivery::Closed)
             },
-            is_cancelled,
         ));
         assert!(matches!(supervised, Supervised::Ran(Ok(7))));
         assert_eq!(sent.get(), 0, "a finished read was cancelled");
@@ -431,109 +522,50 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_statement_proves_nothing_is_left_to_arrive() {
-        let halt = AtomicBool::new(false);
-        let sent = Cell::new(0);
-        let (finish, finished) = oneshot::channel::<()>();
-        let read = async {
-            // Answers only once the cancel is under way.
-            finished.await.unwrap();
-            Err::<u8, _>(Failure::Cancelled)
-        };
-        // How the cancel connection ended does not matter.
-        let supervised = run(supervise(
-            read,
-            &halt,
-            stopped(),
-            LONG,
-            LONG,
-            || {
-                sent.set(sent.get() + 1);
-                assert!(halt.load(Ordering::Acquire), "cancelled before halting");
-                finish.send(()).unwrap();
-                pending::<Delivery>()
-            },
-            is_cancelled,
-        ));
-        assert!(matches!(
-            supervised,
-            Supervised::Stopped {
-                cause: StopCause::User,
-                reusable: true,
-                undelivered: false,
-            }
-        ));
-        assert_eq!(sent.get(), 1);
-    }
-
-    #[test]
-    fn any_other_answer_is_ambiguous_once_the_request_may_have_left() {
-        // The read finished normally just after the stop, stopped between
-        // statements, or failed some other way: a signal may still come,
-        // however the cancel connection ended.
-        for delivery in [Delivery::Closed, Delivery::Reset, Delivery::Unknown] {
-            for answer in [Ok(1), Err(Failure::Other)] {
-                let halt = AtomicBool::new(false);
-                let (finish, finished) = oneshot::channel::<()>();
-                let read = async {
-                    finished.await.unwrap();
-                    answer
-                };
-                let supervised = run(supervise(
-                    read,
-                    &halt,
-                    stopped(),
-                    LONG,
-                    LONG,
-                    || {
-                        finish.send(()).unwrap();
-                        ready(delivery)
-                    },
-                    is_cancelled,
-                ));
-                assert!(
-                    matches!(
-                        supervised,
-                        Supervised::Stopped {
-                            reusable: false,
-                            undelivered: false,
-                            ..
-                        }
-                    ),
-                    "{delivery:?}: reused without proof"
-                );
-            }
+    fn an_answer_before_the_request_starts_withdraws_it_and_keeps_the_session() {
+        for answer in [Ok(1), Err(Failure::Cancelled), Err(Failure::Other)] {
+            let (supervised, dispatch) = stop_with(answer, false);
+            assert!(matches!(
+                supervised,
+                Supervised::Stopped {
+                    answered: true,
+                    reusable: true,
+                    ..
+                }
+            ));
+            // The delivery task can no longer write.
+            assert!(!dispatch.start(), "a withdrawn request was sent");
         }
     }
 
     #[test]
-    fn a_request_that_never_left_cannot_arrive_late() {
-        let halt = AtomicBool::new(false);
-        let (finish, finished) = oneshot::channel::<()>();
-        let read = async {
-            finished.await.unwrap();
-            Ok::<u8, Failure>(1)
-        };
-        let supervised = run(supervise(
-            read,
-            &halt,
-            stopped(),
-            LONG,
-            LONG,
-            || {
-                finish.send(()).unwrap();
-                ready(Delivery::NotSent)
-            },
-            is_cancelled,
-        ));
-        assert!(matches!(
-            supervised,
-            Supervised::Stopped {
-                reusable: true,
-                undelivered: true,
-                ..
-            }
-        ));
+    fn once_the_request_has_started_no_answer_keeps_the_session() {
+        // 57014 included: it may be the server's statement timeout or
+        // another session's cancel, with ours still on its way.
+        for answer in [Ok(1), Err(Failure::Cancelled), Err(Failure::Other)] {
+            let (supervised, _) = stop_with(answer, true);
+            assert!(matches!(
+                supervised,
+                Supervised::Stopped {
+                    answered: true,
+                    reusable: false,
+                    undelivered: false,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn withdrawal_and_start_cannot_both_win() {
+        let dispatch = Dispatch::default();
+        assert!(dispatch.withdraw());
+        assert!(dispatch.withdraw(), "withdrawing twice is still withdrawn");
+        assert!(!dispatch.start());
+        let dispatch = Dispatch::default();
+        assert!(dispatch.start());
+        assert!(!dispatch.withdraw());
+        assert!(!dispatch.start(), "a request started twice");
     }
 
     #[test]
@@ -546,16 +578,19 @@ mod tests {
                 stopped(),
                 LONG,
                 Duration::from_millis(20),
-                || ready(delivery),
-                is_cancelled,
+                |_| ready(delivery),
             ));
             assert!(matches!(
                 supervised,
                 Supervised::Stopped {
+                    answered: false,
                     reusable: false,
                     ..
                 }
             ));
+            if let Supervised::Stopped { undelivered, .. } = supervised {
+                assert_eq!(undelivered, delivery == Delivery::NotSent);
+            }
         }
     }
 
@@ -568,8 +603,7 @@ mod tests {
             None,
             Duration::from_millis(20),
             Duration::from_millis(20),
-            || ready(Delivery::Closed),
-            is_cancelled,
+            |_| ready(Delivery::Closed),
         ));
         assert!(matches!(
             supervised,
@@ -592,15 +626,9 @@ mod tests {
             Ok::<u8, Failure>(3)
         };
         let supervised = run(async {
-            let supervised = supervise(
-                read,
-                &halt,
-                Some(stop),
-                LONG,
-                LONG,
-                || ready(Delivery::Closed),
-                is_cancelled,
-            );
+            let supervised = supervise(read, &halt, Some(stop), LONG, LONG, |_| {
+                ready(Delivery::Closed)
+            });
             let mut supervised = pin!(supervised);
             // The dropped request is seen, and ignored, before the read ends.
             assert!(
@@ -657,11 +685,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_reusable_recovered_stop_keeps_the_session() {
-        assert_eq!(outcome(true, false, true), StopOutcome::Recovered);
-        assert_eq!(outcome(true, true, true), StopOutcome::Recovered);
-        assert_eq!(outcome(true, false, false), StopOutcome::Unconfirmed);
-        assert_eq!(outcome(false, false, false), StopOutcome::Unconfirmed);
-        assert_eq!(outcome(false, true, false), StopOutcome::Undelivered);
+    fn only_a_stop_that_sent_nothing_and_recovered_keeps_the_session() {
+        assert_eq!(outcome(true, true, false, true), StopOutcome::Recovered);
+        assert_eq!(outcome(true, true, false, false), StopOutcome::Unconfirmed);
+        assert_eq!(outcome(true, false, false, false), StopOutcome::Closed);
+        assert_eq!(outcome(false, false, true, false), StopOutcome::Undelivered);
+        assert_eq!(
+            outcome(false, false, false, false),
+            StopOutcome::Unconfirmed
+        );
     }
 }

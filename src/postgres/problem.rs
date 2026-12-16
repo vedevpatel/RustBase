@@ -174,6 +174,7 @@ pub struct ReadProblem {
 pub enum ReadDetail {
     TimedOut { seconds: u64 },
     Stopped,
+    StoppedAndClosed { timed_out: Option<u64> },
     ServerCancelled,
     CancelFailed,
     Lost,
@@ -190,6 +191,16 @@ impl ReadDetail {
             Self::Stopped => {
                 "The read was stopped on the server. The connection is still open.".into()
             }
+            Self::StoppedAndClosed { timed_out } => format!(
+                "{}The connection was closed, because PostgreSQL cannot confirm that the stop \
+                 request will not reach a later read. Reconnect to keep reading.",
+                match timed_out {
+                    Some(seconds) => format!(
+                        "The read took longer than {seconds} seconds, so it was stopped on the server. "
+                    ),
+                    None => "The read was stopped on the server. ".into(),
+                }
+            ),
             Self::ServerCancelled => {
                 "PostgreSQL cancelled the read: its statement timeout, or an administrator. \
                  The connection is still open."
@@ -222,6 +233,15 @@ pub fn read_problem(kind: ReadKind) -> ReadProblem {
             detail: ReadDetail::Stopped,
             action: "Try again",
         },
+        ReadKind::StoppedAndClosed { timed_out } => ReadProblem {
+            title: if timed_out.is_some() {
+                "Read timed out"
+            } else {
+                "Read stopped"
+            },
+            detail: ReadDetail::StoppedAndClosed { timed_out },
+            action: "Reconnect",
+        },
         ReadKind::ServerCancelled => ReadProblem {
             title: "Read cancelled by the server",
             detail: ReadDetail::ServerCancelled,
@@ -245,11 +265,15 @@ pub fn read_problem(kind: ReadKind) -> ReadProblem {
     }
 }
 
-/// Whether a failure ends the session by itself: a lost connection, or a
-/// stop whose recovery could not be confirmed. A stopped, timed-out or
-/// server-cancelled read has recovered, and keeps the session.
+/// Whether a failure ends the session by itself: a lost connection, a stop
+/// whose cancel may still be on its way, or one that could not be
+/// confirmed. A stop that sent no cancel, and a server-cancelled read,
+/// recovered and keep the session.
 pub fn read_ends_session(kind: ReadKind) -> bool {
-    matches!(kind, ReadKind::Lost | ReadKind::CancelFailed { .. })
+    matches!(
+        kind,
+        ReadKind::Lost | ReadKind::CancelFailed { .. } | ReadKind::StoppedAndClosed { .. }
+    )
 }
 
 /// The one line shown above rows that a stopped read left on screen.
@@ -359,6 +383,20 @@ mod tests {
         ] {
             assert!(read_ends_session(kind), "{kind:?}");
         }
+        for kind in [
+            ReadKind::StoppedAndClosed { timed_out: None },
+            ReadKind::StoppedAndClosed { timed_out: Some(8) },
+        ] {
+            assert!(read_ends_session(kind), "{kind:?}");
+            let text = read_problem(kind).detail.text();
+            assert!(
+                !text.contains("still open") && text.contains("Reconnect"),
+                "{kind:?}: {text}"
+            );
+        }
+        let closed = read_problem(ReadKind::StoppedAndClosed { timed_out: Some(8) });
+        assert_eq!(closed.title, "Read timed out");
+        assert!(closed.detail.text().contains("8 seconds"));
         // 57014 alone does not say who cancelled: neither cause is claimed.
         let server = read_problem(ReadKind::ServerCancelled).detail.text();
         assert!(server.contains("statement timeout, or an administrator"));

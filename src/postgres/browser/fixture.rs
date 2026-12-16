@@ -12,7 +12,7 @@ pub fn run_fixture(pane: WeakEntity<PostgresPane>, window: AnyWindowHandle, cx: 
     let fixture = Fixture { pane, window };
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
-            Ok(()) => eprintln!("postgres fixture: pages drawn, selection and footer follow paging, stale session results rejected, read and connect lifecycles hold, reads stop on the server and keep the session, saved projects connect and fall back"),
+            Ok(()) => eprintln!("postgres fixture: pages drawn, selection and footer follow paging, stale session results rejected, read and connect lifecycles hold, reads stop on the server and close the connection once a cancel has gone out, saved projects connect and fall back"),
             Err(error) => {
                 eprintln!("postgres fixture failed: {error}");
                 std::process::exit(1);
@@ -1025,8 +1025,8 @@ impl Fixture {
             })
             .await?;
 
-        // 1. A read blocked on a lock is stopped; the rows shown stay. A
-        //    second Stop sends nothing more.
+        // 1. A page read blocked on a lock is stopped. A second Stop sends
+        //    nothing more.
         self.load(cx, paged, 0).await?;
         self.wait_for_page(cx, 0, 100).await?;
         locker
@@ -1056,22 +1056,30 @@ impl Fixture {
         if !repeated {
             return Err("Stop did not show Stopping, or a second Stop changed the read.".into());
         }
-        let kept = self.settle(cx, "the stopped read").await?;
-        if !kept.0 || kept.1 != Some(ReadKind::Stopped) || kept.2 != Some((0, 100)) {
-            return Err(format!(
-                "A stopped read must keep the session and the rows shown: {kept:?}"
-            ));
-        }
+        // The request went out, so the connection is closed rather than
+        // trusted (see `cancel`): the work area says the read stopped, names
+        // the table, and does not call the server unreachable.
+        self.closed_after_stop(cx, "the stopped page read", "public.paged")
+            .await?;
         watcher
-            .until(cx, "the stopped session idle outside a transaction", |a| {
+            .cleared(cx, "after the stop closed the connection")
+            .await?;
+        locker.execute("COMMIT").await?;
+        connect(cx)?;
+        self.wait_for(cx, "the session", |pane, _| {
+            pane.session.as_ref().map(|_| ())
+        })
+        .await?;
+        self.load(cx, paged, 100).await?;
+        self.wait_for_page(cx, 100, 100).await?;
+        watcher
+            .until(cx, "the new session idle outside a transaction", |a| {
                 a.idle()
             })
             .await?;
-        locker.execute("COMMIT").await?;
-        self.page(cx, true, 100, 100).await?;
 
-        // 2. A read with no rows to keep: the work area says it stopped. A
-        //    stale id cannot stop the next read.
+        // 2. A slow read is stopped the same way. A stale id from it cannot
+        //    stop a read on the next session.
         self.load(cx, sleepy, 0).await?;
         watcher
             .until(cx, "the slow read", |a| a.running("sleepy"))
@@ -1081,12 +1089,14 @@ impl Fixture {
             pane.stop_read(cx);
             read
         })?;
-        let stopped = self.settle(cx, "the slow read to stop").await?;
-        if !stopped.0 || stopped.1 != Some(ReadKind::Stopped) || stopped.2.is_some() {
-            return Err(format!(
-                "A stopped first read must leave no rows: {stopped:?}"
-            ));
-        }
+        self.closed_after_stop(cx, "the slow read to stop", "public.sleepy")
+            .await?;
+        watcher.gone(cx, "after the stop").await?;
+        connect(cx)?;
+        self.wait_for(cx, "the session", |pane, _| {
+            pane.session.as_ref().map(|_| ())
+        })
+        .await?;
         self.load(cx, sleepy, 0).await?;
         watcher
             .until(cx, "the next slow read", |a| a.running("sleepy"))
@@ -1153,27 +1163,44 @@ impl Fixture {
         })
     }
 
-    /// Waits for the pane to finish what it is doing, and returns whether
-    /// it is still connected and online, how its last read ended, and the
-    /// page on screen.
-    async fn settle(
+    /// Waits for a stopped read to settle, and checks that its connection
+    /// was closed: a "read stopped" card for `table`, no rows, and a link
+    /// that is not offline (no automatic retry).
+    async fn closed_after_stop(
         &self,
         cx: &mut AsyncApp,
         what: &str,
-    ) -> Result<(bool, Option<ReadKind>, Option<(usize, usize)>), String> {
+        table: &str,
+    ) -> Result<(), String> {
         let started = Instant::now();
         loop {
             let state = self.update(cx, |pane, _, _| {
                 (!pane.busy()).then(|| {
                     (
-                        pane.session.is_some() && pane.link.is_online() && pane.error.is_none(),
-                        pane.outcome,
-                        pane.page.as_ref().map(|page| (page.offset, page.rows)),
+                        pane.session.is_none(),
+                        pane.stopped.as_ref().map(|stopped| stopped.kind),
+                        pane.stopped
+                            .as_ref()
+                            .and_then(|stopped| stopped.table.clone()),
+                        pane.page.is_none(),
+                        pane.link,
                     )
                 })
             })?;
-            if let Some(state) = state {
-                return Ok(state);
+            if let Some((closed, kind, stopped_table, no_rows, link)) = state {
+                let ok = closed
+                    && kind == Some(ReadKind::StoppedAndClosed { timed_out: None })
+                    && stopped_table.as_deref() == Some(table)
+                    && no_rows
+                    && !matches!(link, Link::Offline { .. });
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{what}: expected the stop to close the connection, found closed {closed}, \
+                         {kind:?}, table {stopped_table:?}, no rows {no_rows}, {link:?}"
+                    ))
+                };
             }
             if started.elapsed() > Duration::from_secs(20) {
                 return Err(format!("Timed out waiting for {what}."));
@@ -1284,6 +1311,23 @@ impl Observer {
             Ok(())
         } else {
             Err(format!("The read was not {what}."))
+        }
+    }
+
+    /// No reader backend is left at all: the closed connection's backend has
+    /// gone, so nothing could take a late cancel.
+    async fn cleared(&self, cx: &mut AsyncApp, when: &str) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            if self.readers().await?.is_empty() {
+                return Ok(());
+            }
+            if started.elapsed() > Duration::from_secs(3) {
+                return Err(format!("A reader backend was still there {when}."));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(2))
+                .await;
         }
     }
 
