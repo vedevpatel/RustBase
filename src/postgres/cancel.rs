@@ -507,6 +507,36 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_never_left_cannot_arrive_late() {
+        let halt = AtomicBool::new(false);
+        let (finish, finished) = oneshot::channel::<()>();
+        let read = async {
+            finished.await.unwrap();
+            Ok::<u8, Failure>(1)
+        };
+        let supervised = run(supervise(
+            read,
+            &halt,
+            stopped(),
+            LONG,
+            LONG,
+            || {
+                finish.send(()).unwrap();
+                ready(Delivery::NotSent)
+            },
+            is_cancelled,
+        ));
+        assert!(matches!(
+            supervised,
+            Supervised::Stopped {
+                reusable: true,
+                undelivered: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_read_that_never_answers_is_never_reused() {
         for delivery in [Delivery::NotSent, Delivery::Closed] {
             let halt = AtomicBool::new(false);
@@ -582,6 +612,48 @@ mod tests {
             supervised.await
         });
         assert!(matches!(supervised, Supervised::Ran(Ok(3))));
+    }
+
+    /// Runs the recovery policy over scripted attempt results. `None` hangs.
+    fn recovery(script: &[Option<Result<(), bool>>], deadline: Duration) -> (bool, usize) {
+        let made = Cell::new(0);
+        let recovered = run(recover_with(
+            || {
+                let step = script[made.get()];
+                made.set(made.get() + 1);
+                async move {
+                    match step {
+                        Some(result) => result,
+                        None => pending().await,
+                    }
+                }
+            },
+            deadline,
+        ));
+        (recovered, made.get())
+    }
+
+    #[test]
+    fn recovery_repeats_once_after_a_cancel_lands_on_it() {
+        assert_eq!(recovery(&[Some(Ok(()))], LONG), (true, 1));
+        assert_eq!(recovery(&[Some(Err(true)), Some(Ok(()))], LONG), (true, 2));
+        // A second cancel, or any other failure, ends it.
+        assert_eq!(
+            recovery(&[Some(Err(true)), Some(Err(true))], LONG),
+            (false, 2)
+        );
+        assert_eq!(recovery(&[Some(Err(false))], LONG), (false, 1));
+        assert_eq!(
+            recovery(&[Some(Err(true)), Some(Err(false))], LONG),
+            (false, 2)
+        );
+    }
+
+    #[test]
+    fn recovery_that_does_not_answer_fails_at_its_deadline() {
+        let started = std::time::Instant::now();
+        assert_eq!(recovery(&[None], Duration::from_millis(30)), (false, 1));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -242,7 +242,8 @@ else
     cargo test --locked --color never postgres::connection::tests:: -- --ignored | tee "$fixture/results"
     for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said \
         stops_an_executing_read_and_reuses_the_backend stops_a_read_waiting_on_a_lock stop_races_with_normal_completion \
-        a_cancel_after_completion_cannot_reach_the_next_query stale_cancels_reach_no_other_session \
+        ambiguous_delivery_never_exposes_the_next_query normal_cancel_connections_close_or_reset \
+        recovery_guarantees stale_cancels_reach_no_other_session \
         the_client_deadline_stops_and_recovers an_undeliverable_cancel_retires_the_connection \
         an_abandoned_read_is_cancelled_on_the_server; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
