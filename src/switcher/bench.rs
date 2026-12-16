@@ -72,14 +72,65 @@ struct Tally {
     unanswered: usize,
 }
 
-/// Idle time after an answered key, for its frame to be presented before the
-/// next input starts.
+/// The original wait, retained for setup, recovery and the fixed control.
 const SETTLE: Duration = Duration::from_millis(100);
+const DEFAULT_SEED: u64 = 42;
+const MIN_SETTLE_US: u64 = 75_000;
+const MAX_SETTLE_US: u64 = 125_000;
+const TIMING_MARK: &str = "switcher timing: ";
 /// How long a key may wait for the frame that answers it. A window that is not
 /// being presented never answers.
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
 /// How many times a round is tried before the run fails.
 const ATTEMPTS: usize = 3;
+
+struct Schedule {
+    state: u64,
+    fixed: bool,
+}
+
+impl Schedule {
+    fn from_env() -> Result<Self, String> {
+        let state = match std::env::var("RUSTBASE_SWITCHER_SEED") {
+            Ok(seed) => seed
+                .parse()
+                .map_err(|_| "Expected an unsigned 64-bit switcher seed.")?,
+            Err(std::env::VarError::NotPresent) => DEFAULT_SEED,
+            Err(error) => return Err(format!("Cannot read switcher seed: {error}")),
+        };
+        let fixed = match std::env::var("RUSTBASE_SWITCHER_TIMING").as_deref() {
+            Ok("fixed") => true,
+            Ok("jitter") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("Expected switcher timing mode jitter or fixed.".into()),
+        };
+        let description = if fixed {
+            "v1 fixed; 100000 us"
+        } else {
+            "v2 jitter; SplitMix64; 75000–125000 us in 1 us steps"
+        };
+        metrics::mark(&format!("{TIMING_MARK}{description}; seed {state}"));
+        Ok(Self { state, fixed })
+    }
+
+    /// Reserve one wait after each key (open, query characters and Enter).
+    /// The whole round owns these waits, so partial attempts never advance
+    /// the schedule of the next round.
+    fn round(&mut self, query: &str) -> Vec<Duration> {
+        (0..query.chars().count() + 2)
+            .map(|_| {
+                if self.fixed {
+                    return SETTLE;
+                }
+                self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                Duration::from_micros(MIN_SETTLE_US + z % (MAX_SETTLE_US - MIN_SETTLE_US + 1))
+            })
+            .collect()
+    }
+}
 
 fn query_for(name: &str) -> String {
     match name.strip_prefix("Service ") {
@@ -89,6 +140,7 @@ fn query_for(name: &str) -> String {
 }
 
 async fn run(fixture: &Fixture, cx: &mut AsyncApp) -> Result<Tally, String> {
+    let mut schedule = Schedule::from_env()?;
     // Let the first frames pass so startup work stays out of the samples.
     cx.background_executor()
         .timer(Duration::from_millis(500))
@@ -119,12 +171,29 @@ async fn run(fixture: &Fixture, cx: &mut AsyncApp) -> Result<Tally, String> {
 
     let mut tally = Tally::default();
     for target in &targets {
-        measure(fixture, target, "cold", &mut tally, cx).await?;
+        measure(
+            fixture,
+            target,
+            "cold",
+            &schedule.round(&target.query),
+            &mut tally,
+            cx,
+        )
+        .await?;
     }
     // Panes of the most recent projects are still open: alternate between them.
     let warm = [&targets[targets.len() - 2], &targets[targets.len() - 1]];
     for index in 0..targets.len() {
-        measure(fixture, warm[index % 2], "warm", &mut tally, cx).await?;
+        let target = warm[index % 2];
+        measure(
+            fixture,
+            target,
+            "warm",
+            &schedule.round(&target.query),
+            &mut tally,
+            cx,
+        )
+        .await?;
     }
     Ok(tally)
 }
@@ -159,19 +228,24 @@ async fn check_isolation(fixture: &Fixture, cx: &mut AsyncApp) -> Result<(), Str
     Ok(())
 }
 
+fn round_attempts(delays: &[Duration]) -> impl Iterator<Item = (usize, &[Duration])> {
+    (1..=ATTEMPTS).zip(std::iter::repeat(delays))
+}
+
 /// Runs one round until it produces clean samples. Disturbed attempts are
 /// recorded in the trace and the tally, then repeated from a known state.
 async fn measure(
     fixture: &Fixture,
     target: &Target,
     kind: &str,
+    delays: &[Duration],
     tally: &mut Tally,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    for attempt in 1..=ATTEMPTS {
+    for (attempt, delays) in round_attempts(delays) {
         resync(fixture, cx).await?;
         metrics::mark(&format!("bench attempt begin: {kind} {}", target.name));
-        match round(fixture, target, kind, tally, cx).await? {
+        match round(fixture, target, kind, delays, tally, cx).await? {
             Outcome::Clean => {
                 metrics::mark(&format!("bench attempt clean: {kind} {}", target.name));
                 tally.rounds += 1;
@@ -223,6 +297,7 @@ async fn key(
     drawn: &str,
     prefix: String,
     keystroke: Keystroke,
+    settle: Duration,
     cx: &mut AsyncApp,
 ) -> bool {
     metrics::arm_drawn(drawn, prefix);
@@ -238,7 +313,7 @@ async fn key(
     if !answered {
         metrics::disarm_drawn();
     }
-    pause(cx).await;
+    cx.background_executor().timer(settle).await;
     answered
 }
 
@@ -260,6 +335,7 @@ async fn round(
     fixture: &Fixture,
     target: &Target,
     kind: &str,
+    delays: &[Duration],
     tally: &mut Tally,
     cx: &mut AsyncApp,
 ) -> Result<Outcome, String> {
@@ -290,6 +366,7 @@ async fn round(
         "switcher drawn: open",
         "switcher||".into(),
         shortcut_open(),
+        delays[0],
         cx,
     )
     .await;
@@ -303,7 +380,7 @@ async fn round(
     }
 
     let mut typed = String::new();
-    for c in target.query.chars() {
+    for (c, &settle) in target.query.chars().zip(&delays[1..]) {
         typed.push(c);
         let answered = key(
             fixture,
@@ -311,6 +388,7 @@ async fn round(
             "switcher drawn: filter",
             format!("switcher|{typed}|"),
             character(&c.to_string()),
+            settle,
             cx,
         )
         .await;
@@ -351,6 +429,7 @@ async fn round(
         &format!("project drawn: {kind}"),
         format!("project|{}|{}", target.id, target.tables),
         Keystroke::parse("enter").expect("valid keystroke"),
+        delays[delays.len() - 1],
         cx,
     )
     .await;
@@ -395,4 +474,70 @@ fn shortcut_open() -> Keystroke {
         "ctrl-k"
     })
     .expect("valid keystroke")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{
+        ATTEMPTS, DEFAULT_SEED, MAX_SETTLE_US, MIN_SETTLE_US, SETTLE, Schedule, round_attempts,
+    };
+
+    #[test]
+    fn seeds_reproduce_bounded_microsecond_waits() {
+        let waits = |seed| {
+            Schedule {
+                state: seed,
+                fixed: false,
+            }
+            .round(&"a".repeat(1_000))
+        };
+        let a = waits(0);
+        assert_eq!(a, waits(0));
+        assert_ne!(a, waits(1));
+        assert!(a.iter().all(|delay| {
+            (MIN_SETTLE_US as u128..=MAX_SETTLE_US as u128).contains(&delay.as_micros())
+        }));
+        assert!(a.iter().any(|delay| delay.as_micros() % 1_000 != 0));
+        let mean_us = a.iter().map(Duration::as_micros).sum::<u128>() / a.len() as u128;
+        assert!((99_000..=101_000).contains(&mean_us));
+    }
+
+    #[test]
+    fn a_partial_attempt_replays_its_round_without_shifting_the_next_one() {
+        let mut build_a = Schedule {
+            state: DEFAULT_SEED,
+            fixed: false,
+        };
+        let mut build_b = Schedule {
+            state: DEFAULT_SEED,
+            fixed: false,
+        };
+        let a = build_a.round("blo");
+        let b = build_b.round("blo");
+        assert_eq!(a.len(), 5);
+        let mut attempts = round_attempts(&b);
+        // Build B was disturbed after open and one character.
+        let (first, delays) = attempts.next().unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(delays[..2], a[..2]);
+        let (retry, delays) = attempts.next().unwrap();
+        assert_eq!(retry, 2);
+        assert_eq!(delays, a);
+        assert_eq!(attempts.count(), ATTEMPTS - 2);
+        assert_eq!(build_b.round("39"), build_a.round("39"));
+    }
+
+    #[test]
+    fn fixed_control_uses_the_historical_wait() {
+        assert_eq!(
+            Schedule {
+                state: 42,
+                fixed: true
+            }
+            .round("bi"),
+            [SETTLE; 4]
+        );
+    }
 }

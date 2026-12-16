@@ -122,7 +122,12 @@ pub struct Options {
 pub fn start(options: &Options, launched: Instant, cx: &mut App) {
     #[cfg(feature = "trace")]
     if let Some(path) = &options.trace {
-        recorder::start(path.clone(), launched, cx);
+        recorder::start(
+            path.clone(),
+            launched,
+            matches!(options.script, Some(Script::SwitcherBench)),
+            cx,
+        );
     }
     #[cfg(not(feature = "trace"))]
     let _ = (options, launched, cx);
@@ -431,6 +436,7 @@ mod recorder {
         first_present: bool,
         first_input: bool,
         window_open: bool,
+        record_frame_signals: bool,
         refresh: Option<Duration>,
         scale: Option<f32>,
         viewport: Option<Size<Pixels>>,
@@ -448,7 +454,7 @@ mod recorder {
         });
     }
 
-    pub fn start(path: PathBuf, t0: Instant, cx: &mut App) {
+    pub fn start(path: PathBuf, t0: Instant, record_frame_signals: bool, cx: &mut App) {
         gpui_kit::profiler::set_trace_enabled(true);
         let collector = cx.foreground_journal().collector();
         RECORDER.set(Some(Recorder {
@@ -460,6 +466,7 @@ mod recorder {
             first_present: false,
             first_input: false,
             window_open: false,
+            record_frame_signals,
             refresh: None,
             scale: None,
             viewport: None,
@@ -659,6 +666,19 @@ mod recorder {
                         at: s.at,
                         kind: Kind::Mark,
                     });
+                }
+                ForegroundJournalEntry::PlatformSignal(signal)
+                    if self.record_frame_signals
+                        && signal.source == FrameRequestSource::NativeCallback =>
+                {
+                    if let Some(at) = signal.signal_at {
+                        self.events.push(Event {
+                            name: "native frame signal".into(),
+                            cat: "frame",
+                            at,
+                            kind: Kind::Mark,
+                        });
+                    }
                 }
                 ForegroundJournalEntry::Discontinuity { lost } => {
                     self.lost += lost;
