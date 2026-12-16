@@ -15,6 +15,7 @@ use crate::supabase::keychain::AppSecrets;
 use crate::supabase::management::Discovery;
 use crate::supabase::mock::{MockApi, Reply};
 use crate::supabase::store::Profile;
+use crate::supabase::token::AccessToken;
 use crate::supabase::workspace::Link;
 
 const AAA: &str = "aaaaaaaaaaaaaaaaaaaa";
@@ -90,7 +91,7 @@ pub fn run_fixture(
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
             Ok(()) => eprintln!(
-                "supabase fixture: sign-in, discovery, offline, rejected token, add, failed and retried removal, removal during a refresh"
+                "supabase fixture: sign-in, discovery, offline, rejected token, add, failed and retried removal, removal during a refresh, keychain checks"
             ),
             Err(error) => {
                 eprintln!("supabase fixture failed: {error}");
@@ -809,7 +810,163 @@ impl Fixture {
             ));
         }
         self.account_removal_closes_its_projects(cx, &good).await?;
+        self.credential_checks(cx).await?;
         Ok(())
+    }
+
+    /// The accounts dialog asks the keychain about every account whose token
+    /// is not loaded. Reopening it never stacks a second check for an
+    /// account, removing one account stops only its check, a check that
+    /// started before a token was replaced cannot put the old token back, and
+    /// a check that answers lets go of its handle.
+    async fn credential_checks(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        self.api.set("/v1/organizations", organizations());
+        let old = AccessToken::parse(&format!("sbp_{}", "f6".repeat(20))).unwrap();
+        let renewed = format!("sbp_{}", "a7".repeat(20));
+
+        // Two accounts whose tokens are saved but not loaded, as after a restart.
+        let checked = self.saved_account(cx, "Checked", &old).await?;
+        let removed = self.saved_account(cx, "Removed", &old).await?;
+
+        // Slow keychain reads: open and close the account list three times.
+        set_hold_read(self, cx, true)?;
+        for _ in 0..3 {
+            self.update(cx, |pane, window, cx| pane.open_accounts(window, cx))?;
+            self.settle(cx).await;
+            if !self.dialog_open(cx)? {
+                return Err("The accounts dialog did not open.".into());
+            }
+            self.press(cx, "escape")?;
+            self.settle(cx).await;
+        }
+        let running = self.update(cx, |pane, _, cx| {
+            let unknown = pane
+                .workspace
+                .read(cx)
+                .accounts()
+                .iter()
+                .filter(|account| !pane.tokens.contains_key(&account.id))
+                .count();
+            (
+                pane.checks.len(),
+                unknown,
+                pane.checks.running(&checked),
+                pane.checks.running(&removed),
+            )
+        })?;
+        if running.0 != running.1 || !running.2 || !running.3 {
+            return Err(format!(
+                "Reopening the account list must keep one keychain check per account: \
+                 {} running for {} accounts (checked {}, removed {})",
+                running.0, running.1, running.2, running.3
+            ));
+        }
+
+        // Removing one account stops its check and no other.
+        self.remove_now(cx, &removed).await?;
+        let after = self.update(cx, |pane, _, _| {
+            (pane.checks.running(&checked), pane.checks.running(&removed))
+        })?;
+        if after != (true, false) {
+            return Err(format!(
+                "Removing an account must stop its keychain check and only its: {after:?}"
+            ));
+        }
+
+        // Replacing a token stops the check that started before it.
+        self.update(cx, |pane, window, cx| {
+            pane.sign_in(Some(checked.clone()), window, cx)
+        })?;
+        self.submit(cx, &renewed).await?;
+        if let Some(error) = self.error(cx)? {
+            return Err(format!("Replacing the token failed: {error}"));
+        }
+        if self.update(cx, |pane, _, _| pane.checks.running(&checked))? {
+            return Err("Replacing a token must stop the keychain check started before it.".into());
+        }
+
+        // The held reads answer now, with the old token. None of it applies.
+        set_hold_read(self, cx, false)?;
+        self.wait_for(cx, "the remaining checks to finish", |pane, _| {
+            (pane.checks.len() == 0).then_some(())
+        })
+        .await?;
+        self.settle(cx).await;
+        let state = self.update(cx, |pane, _, _| {
+            (
+                pane.tokens
+                    .get(&checked)
+                    .map(|token| token.expose() == renewed),
+                pane.credential(&checked),
+                pane.tokens.contains_key(&removed),
+                pane.credentials.contains_key(&removed),
+            )
+        })?;
+        if state != (Some(true), Credential::Present, false, false) {
+            return Err(format!(
+                "A keychain answer read before a removal or a token replacement was applied: \
+                 {state:?}"
+            ));
+        }
+
+        // An unhurried keychain: a check answers and lets go of its handle.
+        let finished = self.saved_account(cx, "Finished", &old).await?;
+        self.update(cx, |pane, window, cx| pane.open_accounts(window, cx))?;
+        self.wait_for(
+            cx,
+            "a check to answer and let go of its handle",
+            |pane, _| {
+                (pane.checks.len() == 0 && pane.credential(&finished) == Credential::Present)
+                    .then_some(())
+            },
+        )
+        .await?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+
+        // Leave no account behind.
+        self.remove_now(cx, &checked).await?;
+        self.remove_now(cx, &finished).await
+    }
+
+    /// Adds an account whose token is saved in the keychain but not loaded.
+    async fn saved_account(
+        &self,
+        cx: &mut AsyncApp,
+        label: &str,
+        token: &AccessToken,
+    ) -> Result<String, String> {
+        let (id, secrets) = self.update(cx, |pane, _, cx| {
+            let added = pane
+                .workspace
+                .update(cx, |workspace, _| workspace.add_account(label));
+            added
+                .map(|account| (account.id, pane.secrets.clone()))
+                .map_err(|error| error.to_string())
+        })??;
+        TokenVault::new(secrets)
+            .save(&id, token)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(id)
+    }
+
+    /// Removes an account as confirming the removal dialog does, and waits.
+    async fn remove_now(&self, cx: &mut AsyncApp, id: &str) -> Result<(), String> {
+        self.update(cx, |pane, window, cx| {
+            pane.request_remove(id.to_owned(), window, cx);
+            pane.remove_account(window, cx);
+        })?;
+        self.wait_for(cx, "the account to be removed", |pane, cx| {
+            let gone = !pane
+                .workspace
+                .read(cx)
+                .accounts()
+                .iter()
+                .any(|account| account.id == id);
+            (pane.removing.is_none() && gone).then_some(())
+        })
+        .await
     }
 }
 
@@ -1011,6 +1168,16 @@ fn set_hold(fixture: &Fixture, cx: &mut AsyncApp, hold: bool) -> Result<(), Stri
         if let AppSecrets::Memory(memory) = &*pane.secrets {
             memory
                 .hold_write
+                .store(hold, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+}
+
+fn set_hold_read(fixture: &Fixture, cx: &mut AsyncApp, hold: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .hold_read
                 .store(hold, std::sync::atomic::Ordering::SeqCst);
         }
     })

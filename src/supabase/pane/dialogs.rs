@@ -140,32 +140,45 @@ impl SupabasePane {
             .filter(|id| !self.tokens.contains_key(id))
             .collect();
         for id in unknown {
-            self.credentials.insert(id.clone(), Credential::Checking);
             let secrets = self.secrets.clone();
-            self.checking.push(cx.spawn(async move |this, cx| {
-                let loaded = TokenVault::new(secrets).load(&id).await;
-                let _ = this.update(cx, |pane, cx| {
-                    let exists = pane
-                        .workspace
-                        .read(cx)
-                        .accounts()
-                        .iter()
-                        .any(|account| account.id == id);
-                    if !exists {
-                        return;
-                    }
-                    let status = match loaded {
-                        Ok(Some(token)) => {
-                            pane.tokens.insert(id.clone(), Arc::new(token));
-                            Credential::Present
+            // A check already running for this account answers for this
+            // opening too.
+            let started = self.checks.start(&id, |ticket| {
+                let id = id.clone();
+                cx.spawn(async move |this, cx| {
+                    let loaded = TokenVault::new(secrets).load(&id).await;
+                    let _ = this.update(cx, |pane, cx| {
+                        // Only the account's current check may answer: one
+                        // that was cancelled, because the account was removed
+                        // or its token replaced, has nothing to say.
+                        if !pane.checks.finish(&id, ticket) {
+                            return;
                         }
-                        Ok(None) => Credential::Missing,
-                        Err(_) => Credential::Unreadable,
-                    };
-                    pane.credentials.insert(id, status);
-                    cx.notify();
-                });
-            }));
+                        let exists = pane
+                            .workspace
+                            .read(cx)
+                            .accounts()
+                            .iter()
+                            .any(|account| account.id == id);
+                        if !exists {
+                            return;
+                        }
+                        let status = match loaded {
+                            Ok(Some(token)) => {
+                                pane.tokens.insert(id.clone(), Arc::new(token));
+                                Credential::Present
+                            }
+                            Ok(None) => Credential::Missing,
+                            Err(_) => Credential::Unreadable,
+                        };
+                        pane.credentials.insert(id, status);
+                        cx.notify();
+                    });
+                })
+            });
+            if started {
+                self.credentials.insert(id, Credential::Checking);
+            }
         }
     }
 

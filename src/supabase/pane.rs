@@ -38,6 +38,7 @@ use crate::postgres::{Endpoint, Field, runtime};
 use crate::theme::space;
 use crate::ui::{icon, notice};
 
+mod checks;
 mod dialogs;
 #[cfg(feature = "trace")]
 mod fixture;
@@ -196,7 +197,8 @@ pub struct SupabasePane {
     /// Whether each account's token is in the keychain. Looked up when the
     /// accounts dialog opens; never polled.
     credentials: HashMap<String, Credential>,
-    checking: Vec<Task<()>>,
+    /// Those lookups while they run: at most one per account.
+    checks: checks::Checks<Task<()>>,
     /// The account the removal dialog is about, and why the last try failed.
     remove_target: Option<String>,
     remove_error: Option<String>,
@@ -260,7 +262,7 @@ impl SupabasePane {
             notice: None,
             notice_failed: false,
             credentials: HashMap::new(),
-            checking: Vec::new(),
+            checks: Default::default(),
             remove_target: None,
             remove_error: None,
             shown: None,
@@ -458,6 +460,9 @@ impl SupabasePane {
                 pane.persisting = None;
                 match result {
                     Ok(account_id) => {
+                        // A keychain check that started before the new token
+                        // was saved may answer with the old one: drop it.
+                        pane.checks.cancel(&account_id);
                         pane.tokens.insert(account_id.clone(), token);
                         pane.credentials
                             .insert(account_id.clone(), Credential::Present);
@@ -494,7 +499,9 @@ impl SupabasePane {
             self.refreshing = None;
             self.loading_token = None;
         }
-        self.checking.clear();
+        // Only this account's keychain check stops; the others' answers
+        // still apply.
+        self.checks.cancel(&id);
         if self.token_target.as_deref() == Some(id.as_str()) {
             self.signing_in = None;
         }

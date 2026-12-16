@@ -120,6 +120,10 @@ pub mod memory {
         /// Writes wait while this is set, as a slow keychain does. A write
         /// that resumes afterwards still sees `unavailable`.
         pub hold_write: std::sync::atomic::AtomicBool,
+        /// Reads wait while this is set, then answer with what was stored when
+        /// they started, as a slow keychain does: a write made meanwhile is
+        /// not in the answer.
+        pub hold_read: std::sync::atomic::AtomicBool,
     }
 
     /// Gives other tasks a turn, and asks to be polled again.
@@ -158,12 +162,16 @@ pub mod memory {
     impl SecretStore for MemorySecrets {
         async fn read(&self, key: &str) -> Result<Option<(String, Secret)>, SecretError> {
             self.check()?;
-            Ok(self
+            let found = self
                 .entries
                 .lock()
                 .unwrap()
                 .get(key)
-                .map(|(owner, secret)| (owner.clone(), Secret::new(secret.clone()))))
+                .map(|(owner, secret)| (owner.clone(), Secret::new(secret.clone())));
+            while self.hold_read.load(std::sync::atomic::Ordering::SeqCst) {
+                Yield(false).await;
+            }
+            Ok(found)
         }
 
         async fn write(&self, key: &str, owner: &str, secret: &[u8]) -> Result<(), SecretError> {
