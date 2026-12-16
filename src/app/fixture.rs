@@ -155,7 +155,7 @@ impl Fixture {
         let (screen, rows, grid, panes) = self.read(cx, |view, _, cx| {
             (
                 view.shell.screen,
-                launch::rows(view.workspace.read(cx)).len(),
+                view.workspace.read(cx).profiles().len(),
                 view.grid.is_some(),
                 view.postgres.is_some() || view.supabase.is_some(),
             )
@@ -176,10 +176,13 @@ impl Fixture {
         self.frames(2, cx).await;
         let (saved, idle, any_pane) = self.read(cx, |view, _, cx| {
             let workspace = view.workspace.read(cx);
-            let rows = launch::rows(workspace);
+            let saved = workspace.profiles().len();
             (
-                workspace.profiles().len(),
-                rows.iter().filter(|row| row.link == Link::Idle).count(),
+                saved,
+                (0..saved)
+                    .filter_map(|index| launch::row(workspace, index))
+                    .filter(|row| row.link == Link::Idle)
+                    .count(),
                 workspace
                     .profiles()
                     .iter()

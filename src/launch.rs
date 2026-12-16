@@ -2,8 +2,11 @@
 //!
 //! It draws only what is already in memory (the saved profiles, the Supabase
 //! account labels and each project's connection state). It never connects,
-//! reads the keychain or touches the network, so it is as fast on the first
-//! frame as it is with two hundred projects.
+//! reads the keychain or touches the network. The list is virtualized: only
+//! the rows in view are built, so a frame costs the same with ten saved
+//! projects or ten thousand.
+
+use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -29,29 +32,35 @@ pub struct Row {
     pub link: Link,
 }
 
-/// The saved projects in list order. Reads memory only.
-pub fn rows(workspace: &Workspace) -> Vec<Row> {
-    workspace
-        .profiles()
-        .iter()
-        .map(|profile| {
-            let origin = match (&profile.account_id, &profile.project_ref) {
-                (Some(account), _) => workspace
-                    .accounts()
-                    .iter()
-                    .find(|candidate| &candidate.id == account)
-                    .map_or("Supabase", |account| account.label.as_str()),
-                (None, Some(_)) => "Supabase",
-                (None, None) => "PostgreSQL",
-            };
-            Row {
-                id: profile.id.clone(),
-                name: profile.name.clone(),
-                detail: format!("{origin} • {}", profile.host),
-                link: workspace.link(&profile.id),
-            }
-        })
-        .collect()
+/// The saved project at `index` in list order, or `None` past the end.
+/// Reads memory only, and only that project: the list asks for the rows in
+/// view, so nothing is cloned or formatted for the others.
+pub fn row(workspace: &Workspace, index: usize) -> Option<Row> {
+    let profile = workspace.profiles().get(index)?;
+    let origin = match (&profile.account_id, &profile.project_ref) {
+        (Some(account), _) => workspace
+            .accounts()
+            .iter()
+            .find(|candidate| &candidate.id == account)
+            .map_or("Supabase", |account| account.label.as_str()),
+        (None, Some(_)) => "Supabase",
+        (None, None) => "PostgreSQL",
+    };
+    Some(Row {
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        detail: format!("{origin} • {}", profile.host),
+        link: workspace.link(&profile.id),
+    })
+}
+
+/// The label over the list.
+fn saved_heading(count: usize) -> String {
+    if count == 1 {
+        "SAVED PROJECT".to_owned()
+    } else {
+        format!("SAVED PROJECTS ({count})")
+    }
 }
 
 pub enum LaunchEvent {
@@ -63,6 +72,7 @@ pub enum LaunchEvent {
 
 pub struct Launch {
     workspace: Entity<Workspace>,
+    scroll: UniformListScrollHandle,
     _observe: Subscription,
 }
 
@@ -73,8 +83,26 @@ impl Launch {
         let observe = cx.observe(&workspace, |_, _, cx| cx.notify());
         Self {
             workspace,
+            scroll: UniformListScrollHandle::new(),
             _observe: observe,
         }
+    }
+
+    /// Builds the rows in `range`, and nothing for the others.
+    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Div> {
+        let rows: Vec<Row> = {
+            let workspace = self.workspace.read(cx);
+            range.filter_map(|index| row(workspace, index)).collect()
+        };
+        let border = cx.theme().border;
+        rows.iter()
+            .map(|row| {
+                v_flex()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(self.render_row(row, cx))
+            })
+            .collect()
     }
 
     fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -190,11 +218,12 @@ impl Launch {
 
 impl Render for Launch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = rows(self.workspace.read(cx));
+        let count = self.workspace.read(cx).profiles().len();
         crate::metrics::list_drawn();
         let theme = cx.theme().clone();
 
         let heading = v_flex()
+            .flex_shrink_0()
             .gap(px(space::S))
             .child(
                 div()
@@ -209,38 +238,44 @@ impl Render for Launch {
                     .child("Choose a saved project or connect a database."),
             );
 
-        let saved = (!rows.is_empty()).then(|| {
-            let count = rows.len();
+        let saved = (count > 0).then(|| {
             v_flex()
                 .w_full()
+                // Lets the list give up height, so the actions stay in the window.
+                .min_h_0()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .pb(px(space::S))
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child(if count == 1 {
-                            "SAVED PROJECT".to_owned()
-                        } else {
-                            format!("SAVED PROJECTS ({count})")
-                        }),
+                        .child(saved_heading(count)),
                 )
                 .child(
-                    v_flex()
-                        .id("saved-projects")
-                        .w_full()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .children(rows.iter().map(|row| {
-                            v_flex()
-                                .border_b_1()
-                                .border_color(theme.border)
-                                .child(self.render_row(row, cx))
-                        })),
+                    // As tall as its rows until the window runs out of room,
+                    // then it scrolls by itself; nothing else on the screen
+                    // scrolls. Only the rows in view are built.
+                    uniform_list(
+                        "saved-projects",
+                        count,
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            this.render_rows(range, cx)
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .w_full()
+                    // Its natural height: each row and its border, and the
+                    // list's top border. Shrinks from there, to one row.
+                    .flex_basis(px(count as f32 * (ROW_HEIGHT + 1.) + 1.))
+                    .min_h(px(ROW_HEIGHT))
+                    .border_t_1()
+                    .border_color(theme.border),
                 )
         });
 
         let actions = h_flex()
+            .flex_shrink_0()
             .gap(px(space::S))
             .child(
                 Button::new("connect-supabase")
@@ -256,29 +291,28 @@ impl Render for Launch {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(LaunchEvent::ConnectPostgres))),
             );
 
+        let column = v_flex()
+            .w(px(COLUMN))
+            .max_w_full()
+            // A long list takes the room left over, and no more.
+            .max_h_full()
+            .px(px(space::L))
+            .gap(px(space::XL))
+            .child(heading)
+            .when_some(saved, |column, saved| column.child(saved))
+            .when(count == 0, |column| column.child(self.render_empty(cx)))
+            .child(actions);
+
         div()
             .id("launch")
             .size_full()
-            .overflow_y_scroll()
             .child(
                 v_flex()
-                    .min_h_full()
+                    .size_full()
                     .items_center()
                     .justify_center()
                     .py(px(space::XL))
-                    .child(
-                        v_flex()
-                            .w(px(COLUMN))
-                            .max_w_full()
-                            .px(px(space::L))
-                            .gap(px(space::XL))
-                            .child(heading)
-                            .when_some(saved, |column, saved| column.child(saved))
-                            .when(rows.is_empty(), |column| {
-                                column.child(self.render_empty(cx))
-                            })
-                            .child(actions),
-                    ),
+                    .child(column),
             )
             .font_features(tabular_figures())
     }
@@ -289,7 +323,7 @@ mod tests {
     use std::sync::Arc;
 
     // Not `super::*`: that would bring GPUI's own `test` attribute into scope.
-    use super::{Link, Workspace, rows};
+    use super::{Link, Workspace, row, saved_heading};
     use crate::postgres::Endpoint;
     use crate::supabase::cache::Cache;
     use crate::supabase::store::{Profile, Store};
@@ -310,9 +344,22 @@ mod tests {
         }
     }
 
+    fn rows(workspace: &Workspace) -> Vec<super::Row> {
+        (0..workspace.profiles().len())
+            .map(|index| row(workspace, index).unwrap())
+            .collect()
+    }
+
     #[test]
     fn a_fresh_installation_has_no_rows() {
-        assert!(rows(&workspace()).is_empty());
+        assert_eq!(row(&workspace(), 0), None);
+    }
+
+    #[test]
+    fn the_heading_counts_the_saved_projects() {
+        assert_eq!(saved_heading(1), "SAVED PROJECT");
+        assert_eq!(saved_heading(2), "SAVED PROJECTS (2)");
+        assert_eq!(saved_heading(10_000), "SAVED PROJECTS (10000)");
     }
 
     #[test]
@@ -331,6 +378,7 @@ mod tests {
 
         let listed = rows(&workspace);
         assert_eq!(listed.len(), 2);
+        assert_eq!(row(&workspace, 2), None, "nothing past the end");
         let billing = listed.iter().find(|row| row.name == "Billing").unwrap();
         assert_eq!(billing.detail, "Acme • db.abcdefghijklmnopqrst.supabase.co");
         assert_eq!(billing.link, Link::Idle, "nothing connects by itself");
@@ -350,5 +398,68 @@ mod tests {
             .find(|row| row.name == "Local development")
             .unwrap();
         assert_eq!(local.link, Link::Idle);
+    }
+
+    #[test]
+    fn each_row_is_its_own_profile_even_when_names_repeat() {
+        let mut workspace = workspace();
+        let first = workspace
+            .save_profile(&Profile::new(None, None, "Staging", &endpoint("one")))
+            .unwrap();
+        let second = workspace
+            .save_profile(&Profile::new(None, None, "Staging", &endpoint("two")))
+            .unwrap();
+        *workspace.link_mut(&second.id).unwrap() = Link::Online;
+
+        // Every index names the profile at that position in list order.
+        for (index, profile) in workspace.profiles().iter().enumerate() {
+            let row = row(&workspace, index).unwrap();
+            assert_eq!(row.id, profile.id);
+            assert_eq!(row.detail, format!("PostgreSQL • {}", profile.host));
+        }
+        let listed = rows(&workspace);
+        assert_ne!(listed[0].id, listed[1].id);
+        let by_id = |id: &str| listed.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(by_id(&first.id).link, Link::Idle);
+        assert_eq!(by_id(&second.id).link, Link::Online);
+    }
+
+    /// A valid, distinct Supabase project ref: twenty lowercase letters.
+    fn project_ref(mut index: usize) -> String {
+        let mut letters = vec![b'a'; 20];
+        for slot in letters.iter_mut().rev() {
+            *slot = b'a' + (index % 26) as u8;
+            index /= 26;
+        }
+        String::from_utf8(letters).unwrap()
+    }
+
+    #[test]
+    fn a_row_far_down_a_long_list_names_its_own_account() {
+        let mut workspace = workspace();
+        let accounts: Vec<_> = ["Acme", "Globex", "Initech"]
+            .into_iter()
+            .map(|label| workspace.add_account(label).unwrap())
+            .collect();
+        for index in 0..300 {
+            let account = &accounts[index % accounts.len()];
+            let host = format!("db{index:03}.example");
+            let profile = Profile::new(
+                Some(account.id.clone()),
+                Some(project_ref(index)),
+                &format!("Service {index:03}"),
+                &endpoint(&host),
+            );
+            workspace.save_profile(&profile).unwrap();
+        }
+        let last = workspace.profiles().len() - 1;
+        let row = row(&workspace, last).unwrap();
+        let profile = &workspace.profiles()[last];
+        let label = &accounts
+            .iter()
+            .find(|account| Some(&account.id) == profile.account_id.as_ref())
+            .unwrap()
+            .label;
+        assert_eq!(row.detail, format!("{label} • {}", profile.host));
     }
 }
