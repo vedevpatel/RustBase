@@ -270,6 +270,189 @@ impl Fixture {
         })
     }
 
+    /// A real key press: down, then up, as a button needs to activate.
+    fn key_press(&self, key: &'static str, cx: &mut AsyncApp) -> Result<(), String> {
+        let keystroke = Keystroke::parse(key).map_err(|e| e.to_string())?;
+        cx.update_window(self.window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    /// The launch screen with `count` projects, scrolled to the top, with
+    /// focus where the window starts.
+    async fn keyboard_start(&self, count: usize, cx: &mut AsyncApp) -> Result<(), String> {
+        self.reseed(count, cx).await?;
+        self.scroll_to(0, ScrollStrategy::Top, cx).await?;
+        self.update(cx, |view, window, cx| window.focus(&view.focus, cx))?;
+        self.frame(cx).await;
+        Ok(())
+    }
+
+    /// Presses Tab `tabs` times from the start, then `key`, and says what
+    /// opened: a row's position, or the screen.
+    async fn keyboard_outcome(
+        &self,
+        count: usize,
+        keys: &[&'static str],
+        cx: &mut AsyncApp,
+    ) -> Result<String, String> {
+        self.keyboard_start(count, cx).await?;
+        // No wait between keys, as with key repeat: the window redraws
+        // before each key when it needs to.
+        for key in keys {
+            self.key_press(key, cx)?;
+        }
+        self.frames(2, cx).await;
+        let dialog = self.dialog_open(cx)?;
+        let outcome = self.read(cx, |view, _, cx| {
+            let workspace = view.workspace.read(cx);
+            match view.shell.screen {
+                Screen::Project => workspace
+                    .active()
+                    .and_then(|p| workspace.profiles().iter().position(|q| q.id == p.id))
+                    .map_or("project ?".to_owned(), |i| format!("row {i}")),
+                Screen::Supabase => "Supabase".to_owned(),
+                _ if dialog => "PostgreSQL".to_owned(),
+                _ => "nothing".to_owned(),
+            }
+        })?;
+        if self.dialog_open(cx)? {
+            self.key("escape", cx)?;
+            self.frames(2, cx).await;
+        }
+        self.update(cx, |view, _, cx| view.show_launch(cx))?;
+        self.frame(cx).await;
+        Ok(outcome)
+    }
+
+    /// Keyboard access as it was when every row was built: Tab and
+    /// Shift-Tab reach every project and both actions, Enter and Space open
+    /// the focused row, and a focused row that scrolled out of view still
+    /// answers Enter and Tab.
+    async fn keyboard(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let started = Instant::now();
+        let tabs = |n: usize| vec!["tab"; n];
+        let with = |mut keys: Vec<&'static str>, more: &[&'static str]| {
+            keys.extend_from_slice(more);
+            keys
+        };
+        for count in [3usize, 200] {
+            let at = |what: &str| {
+                format!(
+                    "keyboard, {count} projects: {what} (after {:?})",
+                    started.elapsed()
+                )
+            };
+            // Stop 1 is the header; rows follow, then the two actions.
+            let cases: Vec<(Vec<&'static str>, String)> = vec![
+                (with(tabs(2), &["enter"]), "row 0".into()),
+                (with(tabs(2), &["space"]), "row 0".into()),
+                (
+                    with(tabs(count + 1), &["enter"]),
+                    format!("row {}", count - 1),
+                ),
+                (with(tabs(count + 2), &["enter"]), "Supabase".into()),
+                (with(tabs(count + 3), &["space"]), "PostgreSQL".into()),
+                // Back from the first action to the last project, and on up.
+                (
+                    with(tabs(count + 2), &["shift-tab", "enter"]),
+                    format!("row {}", count - 1),
+                ),
+                (
+                    with(tabs(count + 2), &["shift-tab", "shift-tab", "enter"]),
+                    format!("row {}", count - 2),
+                ),
+                // Back past the first row: the header, which opens nothing.
+                (with(tabs(2), &["shift-tab", "enter"]), "nothing".into()),
+            ];
+            let mut cases = cases;
+            if count > 20 {
+                // Rows far beyond the ones in view.
+                cases.push((with(tabs(12), &["enter"]), "row 10".into()));
+                cases.push((with(tabs(101), &["enter"]), "row 99".into()));
+            }
+            for (keys, expected) in cases {
+                let outcome = self.keyboard_outcome(count, &keys, cx).await?;
+                let shown = format!(
+                    "{} Tab, then {}",
+                    keys.iter().filter(|k| **k == "tab").count(),
+                    keys.iter()
+                        .filter(|k| **k != "tab")
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                check(
+                    outcome == expected,
+                    &at(&format!("{shown} opened {outcome}, expected {expected}")),
+                )?;
+            }
+
+            // A focused row scrolled out of view still answers Enter, and
+            // Tab goes on from it.
+            if count > 20 {
+                for (then, expected) in
+                    [(&["enter"][..], "row 0"), (&["tab", "enter"][..], "row 1")]
+                {
+                    self.keyboard_start(count, cx).await?;
+                    for key in ["tab", "tab"] {
+                        self.key_press(key, cx)?;
+                        self.frame(cx).await;
+                    }
+                    self.scroll_to(count - 1, ScrollStrategy::Bottom, cx)
+                        .await?;
+                    self.frames(2, cx).await;
+                    for key in then {
+                        self.key_press(key, cx)?;
+                        self.frame(cx).await;
+                    }
+                    self.frames(2, cx).await;
+                    let opened = self.read(cx, |view, _, cx| {
+                        let workspace = view.workspace.read(cx);
+                        (view.shell.screen == Screen::Project)
+                            .then(|| {
+                                workspace.active().and_then(|p| {
+                                    workspace.profiles().iter().position(|q| q.id == p.id)
+                                })
+                            })
+                            .flatten()
+                    })?;
+                    check(
+                        opened.map(|i| format!("row {i}")).as_deref() == Some(expected),
+                        &at(&format!(
+                            "focused row 0 scrolled out of view, then {then:?}: opened {opened:?}, expected {expected}"
+                        )),
+                    )?;
+                    self.update(cx, |view, _, cx| view.show_launch(cx))?;
+                    self.frame(cx).await;
+                }
+            }
+
+            // Back on the launch screen after opening a project by keyboard,
+            // focus starts over from the top of the window.
+            self.keyboard_outcome(count, &with(tabs(2), &["enter"]), cx)
+                .await?;
+            let root = self.read(cx, |view, window, _| view.focus.is_focused(window))?;
+            check(
+                root,
+                &at("returning to the launch screen must leave focus where the window starts"),
+            )?;
+        }
+        eprintln!(
+            "launch fixture: keyboard, Tab and Shift-Tab through every project and both actions, Enter and Space, a focused row out of view"
+        );
+        Ok(())
+    }
+
     pub(super) async fn launch_list(&self, cx: &mut AsyncApp) -> Result<(), String> {
         let started = Instant::now();
         let at = |what: &str| format!("{what} (after {:?})", started.elapsed());
@@ -459,8 +642,9 @@ impl Fixture {
             }
         }
 
-        // The rest runs at 1280×800 with 1,000 projects.
+        // The rest runs at 1280×800.
         self.resize(1280., 800., cx).await?;
+        self.keyboard(cx).await?;
         self.reseed(1_000, cx).await?;
         let at = |what: &str| at(&format!("1,000 projects: {what}"));
 

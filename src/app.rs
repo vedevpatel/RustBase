@@ -93,6 +93,7 @@ pub fn bind_keys(cx: &mut App) {
         ),
     ]);
     bind_catalog_keys(cx);
+    crate::launch::bind_keys(cx);
 }
 
 /// The shortcut that opens the project switcher, as shown in the header.

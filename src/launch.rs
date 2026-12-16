@@ -6,6 +6,7 @@
 //! the rows in view are built, so a frame costs the same with ten saved
 //! projects or ten thousand.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
@@ -17,6 +18,22 @@ use gpui_kit::*;
 use crate::supabase::workspace::{Link, Workspace};
 use crate::theme::{size, space, text};
 use crate::ui::{button_text, dot, icon, link_status, meta, tabular_figures};
+
+actions!(launch, [NextRow, PreviousRow]);
+
+const LIST_CONTEXT: &str = "LaunchList";
+const ACTIONS_CONTEXT: &str = "LaunchActions";
+
+/// Tab and Shift-Tab in the saved-projects list, and Shift-Tab from the
+/// first action back into it. More specific than the root's own Tab, so they
+/// win while focus is there.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", NextRow, Some(LIST_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousRow, Some(LIST_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousRow, Some(ACTIONS_CONTEXT)),
+    ]);
+}
 
 /// Width of the centered column.
 const COLUMN: f32 = 510.;
@@ -73,6 +90,19 @@ pub enum LaunchEvent {
 pub struct Launch {
     workspace: Entity<Workspace>,
     scroll: UniformListScrollHandle,
+    /// Keyboard focus for the rows that exist, by profile id: the rows in
+    /// view and the focused one. The list owns them so it can move focus to
+    /// a row that is not built yet, as Tab did when every row was built.
+    row_focus: HashMap<String, FocusHandle>,
+    /// The list itself. Holds focus for a focused row that scrolled out of
+    /// view, so Enter, Space and Tab still act on that row.
+    list_focus: FocusHandle,
+    /// The row that last had focus, by position and id.
+    focused: Option<(usize, String)>,
+    /// The rows built for the latest frame.
+    visible: Range<usize>,
+    sync_pending: bool,
+    supabase_focus: FocusHandle,
     #[cfg(feature = "trace")]
     probe: Probe,
     _observe: Subscription,
@@ -104,6 +134,12 @@ impl Launch {
         Self {
             workspace,
             scroll: UniformListScrollHandle::new(),
+            row_focus: HashMap::new(),
+            list_focus: cx.focus_handle(),
+            focused: None,
+            visible: 0..0,
+            sync_pending: false,
+            supabase_focus: cx.focus_handle(),
             #[cfg(feature = "trace")]
             probe: Probe::default(),
             _observe: observe,
@@ -120,14 +156,165 @@ impl Launch {
         &self.scroll
     }
 
+    fn row_handle(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.row_focus
+            .entry(id.to_owned())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    /// Focuses the row at `index`, scrolling it into view.
+    fn focus_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .workspace
+            .read(cx)
+            .profiles()
+            .get(index)
+            .map(|p| p.id.clone())
+        else {
+            return;
+        };
+        let handle = self.row_handle(&id, cx);
+        self.focused = Some((index, id));
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The position of the focused row: the one in view that has focus, or
+    /// the one the list holds focus for.
+    fn focused_index(&self, window: &Window, cx: &App) -> Option<usize> {
+        let profiles = self.workspace.read(cx).profiles();
+        if let Some((index, id)) = &self.focused
+            && profiles.get(*index).is_some_and(|p| &p.id == id)
+            && (self.list_focus.is_focused(window)
+                || self.row_focus.get(id).is_some_and(|h| h.is_focused(window)))
+        {
+            return Some(*index);
+        }
+        self.visible.clone().find(|&index| {
+            profiles
+                .get(index)
+                .and_then(|p| self.row_focus.get(&p.id))
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+    }
+
+    /// Tab moves through every project, not only the rows in view, then on
+    /// to the actions.
+    fn next_row(&mut self, _: &NextRow, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.workspace.read(cx).profiles().len();
+        match self.focused_index(window, cx) {
+            Some(index) if index + 1 < count => self.focus_row(index + 1, window, cx),
+            _ if self.list_focus.is_focused(window) => self.supabase_focus.focus(window, cx),
+            _ => window.focus_next(cx),
+        }
+    }
+
+    /// Shift-Tab moves back through every project, then out of the list.
+    fn previous_row(&mut self, _: &PreviousRow, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.workspace.read(cx).profiles().len();
+        if self.supabase_focus.is_focused(window) && count > 0 {
+            // From the first action back to the last project.
+            return self.focus_row(count - 1, window, cx);
+        }
+        match self.focused_index(window, cx) {
+            Some(index) if index > 0 => self.focus_row(index - 1, window, cx),
+            // The first row, parked out of view: bring it back first.
+            Some(index) if self.list_focus.is_focused(window) => self.focus_row(index, window, cx),
+            _ => window.focus_prev(cx),
+        }
+    }
+
+    /// Enter and Space open a focused row that scrolled out of view, as the
+    /// row itself would.
+    fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if !matches!(keystroke.key.as_str(), "enter" | "space")
+            || modifiers.modified()
+            || !self.list_focus.is_focused(window)
+        {
+            return;
+        }
+        let Some((_, id)) = self.focused.clone() else {
+            return;
+        };
+        cx.stop_propagation();
+        self.open(id, cx);
+    }
+
+    /// Opens a project. The rows give up their focus handles, as they did
+    /// when each row owned its own: the project screen takes over, and
+    /// coming back starts from the top of the window again.
+    fn open(&mut self, id: String, cx: &mut Context<Self>) {
+        self.focused = None;
+        self.row_focus.clear();
+        cx.emit(LaunchEvent::Open(id));
+    }
+
+    /// After a frame: if the focused row left the view, the list holds focus
+    /// for it; when it comes back, the row has focus again. Forgets the
+    /// handles of rows that are gone.
+    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_pending = false;
+        let profiles = self.workspace.read(cx).profiles();
+        if let Some((index, id)) = &self.focused
+            && profiles.get(*index).is_none_or(|p| &p.id != id)
+        {
+            // The list changed under it.
+            self.focused = None;
+        }
+        let keep: HashSet<&str> = profiles
+            [self.visible.start.min(profiles.len())..self.visible.end.min(profiles.len())]
+            .iter()
+            .map(|p| p.id.as_str())
+            .chain(self.focused.as_ref().map(|(_, id)| id.as_str()))
+            .collect();
+        self.row_focus.retain(|id, _| keep.contains(id.as_str()));
+        let Some((index, id)) = self.focused.clone() else {
+            return;
+        };
+        let Some(handle) = self.row_focus.get(&id).cloned() else {
+            return;
+        };
+        let in_view = self.visible.contains(&index);
+        if !in_view && handle.is_focused(window) {
+            self.list_focus.focus(window, cx);
+        } else if in_view && self.list_focus.is_focused(window) {
+            handle.focus(window, cx);
+        }
+    }
+
     /// Builds the rows in `range`, and nothing for the others.
-    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Div> {
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        // The last call of a frame builds the rows in view (the first one
+        // only measures a row).
+        self.visible = range.clone();
         #[cfg(feature = "trace")]
         let shown = range.clone();
         let rows: Vec<Row> = {
             let workspace = self.workspace.read(cx);
-            range.filter_map(|index| row(workspace, index)).collect()
+            range
+                .clone()
+                .filter_map(|index| row(workspace, index))
+                .collect()
         };
+        for (index, row) in range.zip(&rows) {
+            let handle = self.row_handle(&row.id, cx);
+            if handle.is_focused(window) {
+                self.focused = Some((index, row.id.clone()));
+            }
+        }
+        if !self.sync_pending {
+            self.sync_pending = true;
+            cx.defer_in(window, |this, window, cx| this.sync_focus(window, cx));
+        }
         #[cfg(feature = "trace")]
         {
             self.probe.built += rows.len();
@@ -176,13 +363,14 @@ impl Launch {
             other => other.color(cx),
         };
         Button::new(SharedString::from(format!("open-{}", row.id)))
+            .track_focus(&self.row_focus[&row.id])
             .ghost()
             .w_full()
             .h(px(ROW_HEIGHT))
             .rounded(px(0.))
             .px(px(space::S + 2.))
             .tooltip(format!("Open {}", row.name))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(LaunchEvent::Open(id.clone()))))
+            .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx)))
             .child(
                 h_flex()
                     .w_full()
@@ -308,8 +496,8 @@ impl Render for Launch {
                     uniform_list(
                         "saved-projects",
                         count,
-                        cx.processor(|this, range: Range<usize>, _, cx| {
-                            this.render_rows(range, cx)
+                        cx.processor(|this, range: Range<usize>, window, cx| {
+                            this.render_rows(range, window, cx)
                         }),
                     )
                     .track_scroll(&self.scroll)
@@ -321,13 +509,23 @@ impl Render for Launch {
                     .border_t_1()
                     .border_color(theme.border),
                 )
+                .key_context(LIST_CONTEXT)
+                .track_focus(&self.list_focus)
+                .on_action(cx.listener(Self::next_row))
+                .on_action(cx.listener(Self::previous_row))
+                .on_key_down(cx.listener(Self::on_list_key))
         });
 
         let actions = h_flex()
             .flex_shrink_0()
             .gap(px(space::S))
+            // Shift-Tab from the first action goes to the last project, as it
+            // did when every row was built.
+            .key_context(ACTIONS_CONTEXT)
+            .on_action(cx.listener(Self::previous_row))
             .child(
                 Button::new("connect-supabase")
+                    .track_focus(&self.supabase_focus)
                     .primary()
                     .accessibility_label("Connect Supabase")
                     .child(button_text("Connect Supabase"))
