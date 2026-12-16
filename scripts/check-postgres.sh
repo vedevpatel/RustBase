@@ -87,6 +87,9 @@ fi
 \getenv fixture_password RUSTBASE_TEST_PG_PASSWORD
 CREATE ROLE rustbase_reader LOGIN PASSWORD :'fixture_password';
 CREATE ROLE rustbase_other LOGIN PASSWORD :'fixture_password';
+-- Watches the other sessions (pg_stat_activity) and takes locks, for the
+-- cancellation checks. Never used by the app.
+CREATE ROLE rustbase_observer LOGIN PASSWORD :'fixture_password' IN ROLE pg_read_all_stats;
 CREATE SCHEMA "Demo Space";
 CREATE TABLE "Demo Space"."Events ""archive""" (id integer PRIMARY KEY, note text, extra jsonb);
 INSERT INTO "Demo Space"."Events ""archive"""
@@ -202,6 +205,31 @@ CREATE POLICY refused_reads ON public.refused_rows FOR SELECT TO rustbase_other 
 GRANT SELECT ON public.refused_rows, public.slow_rows TO rustbase_other;
 SQL
 
+# A database for query cancellation, so no other check's catalog changes.
+# `sleepy` keeps a read genuinely executing (its row policy sleeps 0.5 s per
+# row, 50 s in all), `timed` finishes by itself in about 200 ms (10 ms per
+# row), and the observer may lock `paged`.
+"${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE DATABASE rustbase_cancel;
+SQL
+"${fixture_psql[@]}" -d rustbase_cancel -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE FUNCTION public.pause(seconds float8) RETURNS boolean LANGUAGE plpgsql VOLATILE
+    AS $$ BEGIN PERFORM pg_sleep(seconds); RETURN true; END $$;
+CREATE TABLE public.sleepy (id integer PRIMARY KEY);
+INSERT INTO public.sleepy SELECT generate_series(1, 100);
+ALTER TABLE public.sleepy ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sleepy_reads ON public.sleepy FOR SELECT TO rustbase_reader USING (public.pause(0.5));
+CREATE TABLE public.timed (id integer PRIMARY KEY);
+INSERT INTO public.timed SELECT generate_series(1, 20);
+ALTER TABLE public.timed ENABLE ROW LEVEL SECURITY;
+CREATE POLICY timed_reads ON public.timed FOR SELECT TO rustbase_reader USING (public.pause(0.01));
+CREATE TABLE public.paged (id integer PRIMARY KEY, note text);
+INSERT INTO public.paged SELECT n, 'row ' || n FROM generate_series(1, 300) AS n;
+GRANT SELECT ON public.sleepy, public.timed, public.paged TO rustbase_reader;
+-- LOCK TABLE ... ACCESS EXCLUSIVE needs one of UPDATE, DELETE or TRUNCATE.
+GRANT UPDATE ON public.paged TO rustbase_observer;
+SQL
+
 # Invented tables for the catalog screenshots; see scripts/catalog-gallery.sh.
 if [[ -n "${RUSTBASE_FIXTURE_GALLERY:-}" ]]; then
     "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <scripts/fixtures/catalog-gallery.sql
@@ -212,7 +240,12 @@ if [[ $# -gt 0 ]]; then
     "$@"
 else
     cargo test --locked --color never postgres::connection::tests:: -- --ignored | tee "$fixture/results"
-    for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said; do
+    for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said \
+        stops_an_executing_read_on_the_server stops_a_read_waiting_on_a_lock stop_races_with_normal_completion \
+        ambiguous_delivery_never_exposes_the_next_query normal_cancel_connections_close_or_reset \
+        recovery_guarantees a_57014_from_another_source_never_lets_a_late_cancel_through a_withdrawn_cancel_is_never_sent a_read_whose_connection_closes_under_it_is_still_cancelled stale_cancels_reach_no_other_session \
+        the_client_deadline_stops_the_read an_undeliverable_cancel_retires_the_connection \
+        an_abandoned_read_is_cancelled_on_the_server; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2
             exit 1

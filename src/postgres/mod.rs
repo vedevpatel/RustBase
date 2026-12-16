@@ -1,4 +1,5 @@
 mod browser;
+mod cancel;
 mod connection;
 mod page_read;
 mod problem;

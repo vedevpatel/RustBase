@@ -1,3 +1,6 @@
+use super::cancel::{
+    self, CancelTarget, Delivery, Dispatch, StopCause, StopOutcome, StopRequest, Supervised,
+};
 use super::problem::Field;
 use std::fs::File;
 use std::io::Read as _;
@@ -359,9 +362,22 @@ impl Session {
             })?;
         let config = client_config(endpoint, password);
 
-        let (mut client, connection) = connect_each_address(&config, endpoint, tls)
-            .await
-            .map_err(|(err, unresolved)| connect_error(err, password.is_empty(), unresolved))?;
+        let (mut client, connection, address) =
+            connect_each_address(&config, endpoint, tls.clone())
+                .await
+                .map_err(|(err, unresolved)| connect_error(err, password.is_empty(), unresolved))?;
+        // Cancelling goes to the address this session is connected to, with
+        // the same verified TLS. Without a known address there is no target,
+        // and stopping a read closes the connection instead.
+        let cancel = address.map(|ip| {
+            Arc::new(CancelTarget::new(
+                client.cancel_token(),
+                ip,
+                endpoint.port,
+                endpoint.host.clone(),
+                tls,
+            ))
+        });
         #[cfg(feature = "trace")]
         let connected_at = std::time::Instant::now();
         let (ended, connection_ended) = oneshot::channel();
@@ -385,6 +401,7 @@ impl Session {
                 client: Mutex::new(client),
                 driver: driver.abort_handle(),
                 retired: AtomicBool::new(false),
+                cancel,
             }),
             role,
             tables,
@@ -403,15 +420,31 @@ pub(super) struct ReadConnection {
     client: Mutex<Client>,
     driver: AbortHandle,
     retired: AtomicBool,
+    /// How to cancel this session's running statement on the server.
+    cancel: Option<Arc<CancelTarget>>,
 }
 
 /// What a failed read means, apart from its message. A timeout is not a lost
 /// connection: the server was reachable and the read ran out of time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadKind {
-    /// The read exceeded a deadline: this app's, or the server's statement
-    /// timeout (SQLSTATE 57014). `seconds` is the limit that applied.
+    /// The user stopped the read; the server cancelled it and the session
+    /// recovered.
+    Stopped,
+    /// The read exceeded this app's deadline of `seconds`; the server
+    /// cancelled it and the session recovered.
     TimedOut { seconds: u64 },
+    /// The server cancelled the statement without being asked by this read
+    /// (SQLSTATE 57014): its statement timeout, or someone else's cancel.
+    /// Which one cannot be told apart, so neither is claimed.
+    ServerCancelled,
+    /// The read stopped, but a cancel request may still be on its way (see
+    /// `cancel`), so the connection was closed before it could reach a later
+    /// query. `timed_out` names the client deadline when that was the cause.
+    StoppedAndClosed { timed_out: Option<u64> },
+    /// A stop could not be confirmed: the cancel request did not reach the
+    /// server, or the session did not recover. The connection was closed.
+    CancelFailed { cause: StopCause },
     /// The connection is gone or unusable.
     Lost,
     /// The server answered with an error for this read, and the connection is fine.
@@ -434,32 +467,73 @@ impl ReadError {
         }
     }
 
-    fn timed_out(deadline: Duration) -> Self {
+    /// What a stop came to. Only a recovered session stays open.
+    fn stopped(cause: StopCause, outcome: StopOutcome, deadline: Duration) -> Self {
+        let seconds = deadline.as_secs();
+        let (message, kind) = match (outcome, cause) {
+            (StopOutcome::Recovered, StopCause::User) => ("Stopped.".into(), ReadKind::Stopped),
+            (StopOutcome::Recovered, StopCause::Deadline) => (
+                format!("The read took longer than {seconds} seconds and was stopped."),
+                ReadKind::TimedOut { seconds },
+            ),
+            (StopOutcome::Closed, StopCause::User) => (
+                "Stopped. The connection was closed so that the stop request cannot reach a \
+                 later read."
+                    .into(),
+                ReadKind::StoppedAndClosed { timed_out: None },
+            ),
+            (StopOutcome::Closed, StopCause::Deadline) => (
+                format!(
+                    "The read took longer than {seconds} seconds and was stopped. The connection \
+                     was closed so that the stop request cannot reach a later read."
+                ),
+                ReadKind::StoppedAndClosed {
+                    timed_out: Some(seconds),
+                },
+            ),
+            (StopOutcome::Undelivered, _) => (
+                "The request to stop the read did not reach PostgreSQL, so the connection was \
+                 closed."
+                    .into(),
+                ReadKind::CancelFailed { cause },
+            ),
+            (StopOutcome::Unconfirmed, _) => (
+                "PostgreSQL could not confirm the read had stopped, so the connection was closed."
+                    .into(),
+                ReadKind::CancelFailed { cause },
+            ),
+        };
         Self {
-            message: "The PostgreSQL read timed out.".into(),
-            reconnect: true,
-            kind: ReadKind::TimedOut {
-                seconds: deadline.as_secs(),
-            },
+            message,
+            reconnect: outcome != StopOutcome::Recovered,
+            kind,
+        }
+    }
+
+    /// The read was told to stop before its next statement.
+    fn halted() -> Self {
+        Self {
+            message: "Stopped before the next statement.".into(),
+            reconnect: false,
+            kind: ReadKind::Stopped,
         }
     }
 
     fn postgres(action: &str, err: tokio_postgres::Error) -> Self {
-        let statement_timeout =
-            err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
+        // A cancelled statement (57014) ends with an ordinary error response:
+        // the connection stays in step, and the dropped transaction rolls
+        // back. Only a failed connection or a server shutting down retires it.
+        let cancelled = err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
         let reconnect = err.code().is_none_or(|code| {
-            code.code().starts_with("08")
-                || matches!(code.code(), "57014" | "57P01" | "57P02" | "57P03")
+            code.code().starts_with("08") || matches!(code.code(), "57P01" | "57P02" | "57P03")
         });
         Self {
             message: query_error(action, err),
             reconnect,
-            kind: if statement_timeout {
-                ReadKind::TimedOut {
-                    seconds: STATEMENT_TIMEOUT.as_secs(),
-                }
-            } else if reconnect {
+            kind: if reconnect {
                 ReadKind::Lost
+            } else if cancelled {
+                ReadKind::ServerCancelled
             } else {
                 ReadKind::Rejected
             },
@@ -468,42 +542,242 @@ impl ReadError {
 }
 
 impl ReadConnection {
+    /// Reads a page that nothing but the client deadline stops.
+    #[cfg(any(test, feature = "trace"))]
     pub async fn load_page(&self, table: &TableRef, offset: usize) -> Result<TablePage, ReadError> {
-        self.run(QUERY_TIMEOUT, TablePage::load(&self.client, table, offset))
-            .await
+        self.read_page(table, offset, None).await
     }
 
-    async fn run<T>(
+    /// Reads a page. `stop` stops it on the server, as the client deadline
+    /// does; see the `cancel` module.
+    pub async fn read_page(
+        &self,
+        table: &TableRef,
+        offset: usize,
+        stop: Option<StopRequest>,
+    ) -> Result<TablePage, ReadError> {
+        self.read_within(QUERY_TIMEOUT, table, offset, stop).await
+    }
+
+    async fn read_within(
         &self,
         deadline: Duration,
-        read: impl Future<Output = Result<T, ReadError>>,
-    ) -> Result<T, ReadError> {
+        table: &TableRef,
+        offset: usize,
+        stop: Option<StopRequest>,
+    ) -> Result<TablePage, ReadError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(ReadError::disconnected(
                 "The PostgreSQL connection has closed.",
             ));
         }
-        let mut guard = RetireOnDrop(Some(self));
-        let result = tokio::time::timeout(deadline, read)
-            .await
-            .unwrap_or_else(|_| Err(ReadError::timed_out(deadline)));
-        if !result.as_ref().is_err_and(|error| error.reconnect) {
-            guard.0 = None;
+        let mut guard = RetireOnDrop {
+            connection: self,
+            keep: false,
+            cancel_on_drop: true,
+        };
+        let mut client = self.client.lock().await;
+        let halt = AtomicBool::new(false);
+        let supervised = cancel::supervise(
+            TablePage::load(&mut client, table, offset, &halt),
+            &halt,
+            stop,
+            deadline,
+            cancel::SETTLE_DEADLINE,
+            |dispatch| {
+                // At most one cancel per read: none again if this is dropped.
+                guard.cancel_on_drop = false;
+                self.deliver_cancel(dispatch)
+            },
+        )
+        .await;
+        match supervised {
+            Supervised::Ran(result) => {
+                let closed = result.as_ref().is_err_and(|error| error.reconnect);
+                // A read that ended with an answer from the server, rows or
+                // error, has no statement left running. One that failed
+                // because the connection closed under it (as when the
+                // session is dropped before its read is) may still be
+                // running on the server, which never saw the close: it keeps
+                // its one teardown cancel.
+                guard.cancel_on_drop = closed;
+                guard.keep = !closed;
+                result
+            }
+            Supervised::Stopped {
+                cause,
+                answered,
+                reusable,
+                undelivered,
+            } => {
+                let recovered = reusable && cancel::recover(&client).await;
+                let outcome = cancel::outcome(answered, reusable, undelivered, recovered);
+                guard.keep = outcome == StopOutcome::Recovered;
+                Err(ReadError::stopped(cause, outcome, deadline))
+            }
         }
-        result
+    }
+
+    /// Sends this read's one cancel request on its own task, so that it
+    /// completes (within its deadline) even if the read is dropped while it
+    /// is on its way: a disconnect right after Stop must not cut it off.
+    fn deliver_cancel(&self, dispatch: Arc<Dispatch>) -> impl Future<Output = Delivery> + use<> {
+        let task = match (&self.cancel, runtime()) {
+            (Some(target), Ok(runtime)) => {
+                let target = target.clone();
+                Some(runtime.spawn(async move { target.deliver_unless_withdrawn(&dispatch).await }))
+            }
+            _ => None,
+        };
+        async move {
+            match task {
+                Some(task) => task.await.unwrap_or(Delivery::Unknown),
+                // No target: nothing was sent.
+                None => Delivery::NotSent,
+            }
+        }
     }
 }
 
-/// Dropping a query future can leave an outstanding request on the wire.
-/// Retire that transport before a subsequent request can use it.
-struct RetireOnDrop<'a>(Option<&'a ReadConnection>);
+/// Retires the connection unless the read ended in a known state: dropping a
+/// query future can leave an outstanding request on the wire, so the
+/// transport must not take another. A read dropped mid-statement (a
+/// disconnect, eviction or teardown) also gets one bounded cancel request,
+/// sent in the background, so the statement does not run on to the server's
+/// timeout. It holds only the cancel target, not the pane.
+struct RetireOnDrop<'a> {
+    connection: &'a ReadConnection,
+    keep: bool,
+    cancel_on_drop: bool,
+}
 
 impl Drop for RetireOnDrop<'_> {
     fn drop(&mut self) {
-        if let Some(connection) = self.0 {
-            connection.retired.store(true, Ordering::Release);
-            connection.driver.abort();
+        if self.keep {
+            return;
         }
+        let connection = self.connection;
+        connection.retired.store(true, Ordering::Release);
+        connection.driver.abort();
+        if self.cancel_on_drop
+            && let Some(target) = connection.cancel.clone()
+            && let Ok(runtime) = runtime()
+        {
+            runtime.spawn(async move {
+                target.deliver().await;
+            });
+        }
+    }
+}
+
+/// An independent connection that watches sessions through
+/// `pg_stat_activity`, for the cancellation checks. Never used by the app.
+#[cfg(any(test, feature = "trace"))]
+pub(crate) mod observe {
+    use super::*;
+
+    /// What a backend is doing, as `pg_stat_activity` reports it.
+    #[derive(Debug)]
+    pub struct Activity {
+        pub state: Option<String>,
+        pub wait_event_type: Option<String>,
+        pub query: String,
+        /// Inside a transaction: one is open or aborted, or holds a
+        /// transaction id.
+        pub in_transaction: bool,
+    }
+
+    impl Activity {
+        /// Running a statement that mentions `table`.
+        pub fn running(&self, table: &str) -> bool {
+            self.state.as_deref() == Some("active") && self.query.contains(table)
+        }
+
+        /// Waiting for nothing, with no transaction open.
+        pub fn idle(&self) -> bool {
+            self.state.as_deref() == Some("idle") && !self.in_transaction
+        }
+    }
+
+    /// Connects as `rustbase_observer`, over the fixture's verified TLS.
+    pub async fn connect(
+        port: u16,
+        ca: &Path,
+        password: &[u8],
+        database: &str,
+    ) -> Result<Client, String> {
+        let endpoint = Endpoint {
+            host: "localhost".into(),
+            port,
+            database: database.into(),
+            user: "rustbase_observer".into(),
+            ca_file: Some(ca.into()),
+        };
+        let tls = tls_connector(Some(ca))?;
+        let config = client_config(&endpoint, password);
+        let (client, connection, _) = connect_each_address(&config, &endpoint, tls)
+            .await
+            .map_err(|(err, _)| err.to_string())?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(client)
+    }
+
+    /// Backend `pid`, or `None` once it has gone. Each call is a fresh
+    /// snapshot: statistics are cached only within a transaction.
+    #[cfg(test)]
+    pub async fn backend(observer: &Client, pid: i32) -> Result<Option<Activity>, String> {
+        let row = observer
+            .query_opt(
+                "SELECT state, wait_event_type, coalesce(query, ''),
+                        xact_start IS NOT NULL OR backend_xid IS NOT NULL
+                        OR coalesce(state, '') LIKE 'idle in transaction%'
+                 FROM pg_stat_activity WHERE pid = $1",
+                &[&pid],
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(row.map(|row| Activity {
+            state: row.get(0),
+            wait_event_type: row.get(1),
+            query: row.get(2),
+            in_transaction: row.get(3),
+        }))
+    }
+
+    /// The backends of `user` in `database`, other than the observer's own.
+    #[cfg(feature = "trace")]
+    pub async fn backends_of(
+        observer: &Client,
+        user: &str,
+        database: &str,
+    ) -> Result<Vec<(i32, Activity)>, String> {
+        let rows = observer
+            .query(
+                "SELECT pid, state, wait_event_type, coalesce(query, ''),
+                        xact_start IS NOT NULL OR backend_xid IS NOT NULL
+                        OR coalesce(state, '') LIKE 'idle in transaction%'
+                 FROM pg_stat_activity
+                 WHERE usename = $1 AND datname = $2 AND pid <> pg_backend_pid()",
+                &[&user, &database],
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get(0),
+                    Activity {
+                        state: row.get(1),
+                        wait_event_type: row.get(2),
+                        query: row.get(3),
+                        in_transaction: row.get(4),
+                    },
+                )
+            })
+            .collect())
     }
 }
 
@@ -618,7 +892,7 @@ async fn connect_each_address(
     config: &Config,
     endpoint: &Endpoint,
     tls: MakeTlsConnector,
-) -> Result<(Client, ConnectedSocket), (tokio_postgres::Error, bool)> {
+) -> Result<(Client, ConnectedSocket, Option<IpAddr>), (tokio_postgres::Error, bool)> {
     let addresses: Vec<IpAddr> = match endpoint.host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
@@ -629,10 +903,15 @@ async fn connect_each_address(
     if addresses.is_empty() {
         // Let tokio-postgres produce its own resolution error. The second
         // value says the name did not resolve, which its error cannot say.
-        return config.connect(tls).await.map_err(|err| (err, true));
+        return config
+            .connect(tls)
+            .await
+            .map(|(client, socket)| (client, socket, None))
+            .map_err(|err| (err, true));
     }
     connect_addresses(config, tls, &addresses)
         .await
+        .map(|(client, socket, ip)| (client, socket, Some(ip)))
         .map_err(|err| (err, false))
 }
 
@@ -641,13 +920,13 @@ async fn connect_addresses(
     config: &Config,
     tls: MakeTlsConnector,
     addresses: &[IpAddr],
-) -> Result<(Client, ConnectedSocket), tokio_postgres::Error> {
+) -> Result<(Client, ConnectedSocket, IpAddr), tokio_postgres::Error> {
     let mut first_error = None;
     for &ip in addresses {
         let mut config = config.clone();
         config.hostaddr(ip);
         match config.connect(tls.clone()).await {
-            Ok(connected) => return Ok(connected),
+            Ok((client, socket)) => return Ok((client, socket, ip)),
             // Only a failed socket is worth another address. Anything else
             // means the server answered or the request itself was wrong.
             Err(err) if is_unreachable(&err) => {
@@ -792,18 +1071,30 @@ impl TablePage {
         }
     }
 
+    /// Reads one page in a read-only transaction. Checks `halt` before each
+    /// statement, so a stopped read sends nothing more; the transaction is
+    /// then dropped, which rolls it back.
     async fn load(
-        client: &Mutex<Client>,
+        client: &mut Client,
         table: &TableRef,
         offset: usize,
+        halt: &AtomicBool,
     ) -> Result<Self, ReadError> {
-        let mut client = client.lock().await;
+        let halted = || {
+            if halt.load(Ordering::Acquire) {
+                Err(ReadError::halted())
+            } else {
+                Ok(())
+            }
+        };
+        halted()?;
         let transaction = client
             .build_transaction()
             .read_only(true)
             .start()
             .await
             .map_err(|err| ReadError::postgres("Could not start a read-only transaction", err))?;
+        halted()?;
         let metadata = transaction
             .query(COLUMNS_SQL, &[&table.oid])
             .await
@@ -876,10 +1167,12 @@ impl TablePage {
             0
         };
         let page_rows = limit.min(MAX_PREVIEW_ROWS - offset);
+        halted()?;
         let result = transaction
             .query(&select, &[&((page_rows + 1) as i64), &(offset as i64)])
             .await
             .map_err(|err| ReadError::postgres("Could not load rows", err))?;
+        halted()?;
         transaction
             .commit()
             .await
@@ -1639,63 +1932,1113 @@ mod tests {
         let password = fixture_password();
         runtime().unwrap().block_on(async {
             let direct = fixture_endpoint();
-            for interrupt in ["deadline", "cancel", "network"] {
+            // With the network to the server paused, nothing can be confirmed:
+            // a deadline cannot reach the server through the dead path, a
+            // dropped read gets no answer, and a closed path is a lost
+            // connection. Each retires the connection.
+            for interrupt in ["deadline", "dropped", "network"] {
                 let mut endpoint = fixture_endpoint();
                 let (proxy_port, pause, paused, proxy) = pausable_proxy(direct.port).await;
                 endpoint.port = proxy_port;
                 let (session, ended) = Session::connect(&endpoint, &password).await.unwrap();
-                let table = table_named(&session, "Events \"archive\"");
+                let table = table_named(&session, "Events \"archive\"").clone();
                 pause.send(()).unwrap();
                 paused.await.unwrap();
 
                 let deadline = Duration::from_millis(100);
-                let read = TablePage::load(&session.reader.client, table, 0);
                 if interrupt == "deadline" {
-                    let result = session.reader.run(deadline, read).await;
-                    assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("timed out")));
+                    let result = session.reader.read_within(deadline, &table, 0, None).await;
+                    assert!(matches!(
+                        result,
+                        Err(ReadError {
+                            reconnect: true,
+                            kind: ReadKind::CancelFailed {
+                                cause: StopCause::Deadline
+                            },
+                            ..
+                        })
+                    ));
                 } else {
-                    let mut request = Box::pin(session.reader.run(QUERY_TIMEOUT, read));
-                    assert!(tokio::time::timeout(deadline, request.as_mut()).await.is_err());
+                    let mut request = Box::pin(session.reader.load_page(&table, 0));
+                    assert!(
+                        tokio::time::timeout(deadline, request.as_mut())
+                            .await
+                            .is_err()
+                    );
                     if interrupt == "network" {
                         proxy.abort();
                         let result = tokio::time::timeout(Duration::from_secs(2), request.as_mut())
-                            .await.unwrap();
+                            .await
+                            .unwrap();
                         assert!(matches!(result, Err(error) if error.reconnect));
                     }
                     drop(request);
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                    .await
+                    .unwrap();
                 assert!(matches!(
-                    session.reader.load_page(table, 0).await,
+                    session.reader.load_page(&table, 0).await,
                     Err(error) if error.reconnect
                 ));
 
                 let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
-                let page = fresh.reader.load_page(table_named(&fresh, "Events \"archive\""), 0).await.unwrap();
+                let page = fresh
+                    .reader
+                    .load_page(table_named(&fresh, "Events \"archive\""), 0)
+                    .await
+                    .unwrap();
                 assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
             }
 
-            let (session, ended) = Session::connect(&direct, &password).await.unwrap();
-            let result = session
+            // The server's own statement timeout (57014, not asked for by this
+            // read) is reported as such, and keeps the session: the error is
+            // an ordinary response, and the dropped transaction rolls back.
+            let (session, _ended) = Session::connect(&cancel_endpoint(), &password)
+                .await
+                .unwrap();
+            let observer = observer().await;
+            let pid = backend_pid(&session).await;
+            set_statement_timeout(&session, "200ms").await;
+            let error = session
                 .reader
-                .run(QUERY_TIMEOUT, async {
+                .read_within(
+                    Duration::from_secs(5),
+                    table_named(&session, "sleepy"),
+                    0,
+                    None,
+                )
+                .await;
+            let error = failed(error);
+            assert_eq!(error.kind, ReadKind::ServerCancelled, "{}", error.message);
+            assert!(!error.reconnect && error.message.contains("57014"));
+            set_statement_timeout(&session, "10s").await;
+            assert_reusable(&session, &observer, pid).await;
+        });
+    }
+
+    /// The error of a read that must have failed.
+    fn failed(result: Result<TablePage, ReadError>) -> ReadError {
+        match result {
+            Ok(_) => panic!("the read finished instead of stopping"),
+            Err(error) => error,
+        }
+    }
+
+    fn cancel_endpoint() -> Endpoint {
+        Endpoint {
+            database: "rustbase_cancel".into(),
+            ..fixture_endpoint()
+        }
+    }
+
+    async fn observer() -> Client {
+        let endpoint = fixture_endpoint();
+        observe::connect(
+            endpoint.port,
+            endpoint.ca_file.as_deref().unwrap(),
+            &fixture_password(),
+            "rustbase_cancel",
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn backend_pid(session: &Session) -> i32 {
+        let client = session.reader.client.lock().await;
+        client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn set_statement_timeout(session: &Session, value: &str) {
+        let client = session.reader.client.lock().await;
+        client
+            .batch_execute(&format!("SET statement_timeout TO '{value}'"))
+            .await
+            .unwrap();
+    }
+
+    /// Polls backend `pid` until `matches` holds, and returns how long that
+    /// took. The observation is the synchronization: no fixed sleep decides
+    /// whether a check passes.
+    async fn await_backend(
+        observer: &Client,
+        pid: i32,
+        what: &str,
+        matches: impl Fn(Option<&observe::Activity>) -> bool,
+    ) -> Duration {
+        let started = std::time::Instant::now();
+        loop {
+            let activity = observe::backend(observer, pid).await.unwrap();
+            if matches(activity.as_ref()) {
+                return started.elapsed();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "backend {pid} never {what}: {activity:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn running(table: &'static str) -> impl Fn(Option<&observe::Activity>) -> bool {
+        move |activity| activity.is_some_and(|activity| activity.running(table))
+    }
+
+    fn not_running(activity: Option<&observe::Activity>) -> bool {
+        activity.is_none_or(|activity| activity.state.as_deref() != Some("active"))
+    }
+
+    /// The same backend takes the next read, and is then idle with no
+    /// transaction open or aborted.
+    async fn assert_reusable(session: &Session, observer: &Client, pid: i32) {
+        assert_eq!(
+            backend_pid(session).await,
+            pid,
+            "the session changed backend"
+        );
+        let page = session
+            .reader
+            .load_page(table_named(session, "paged"), 0)
+            .await
+            .unwrap();
+        assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
+        await_backend(
+            observer,
+            pid,
+            "went idle outside a transaction",
+            |activity| activity.is_some_and(observe::Activity::idle),
+        )
+        .await;
+    }
+
+    /// The stop closed the connection: it ends, its backend goes away, and
+    /// the session takes no further read, so no late cancel can reach one.
+    async fn assert_closed(
+        session: &Session,
+        ended: oneshot::Receiver<()>,
+        observer: &Client,
+        pid: i32,
+    ) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+            .await
+            .unwrap();
+        await_backend(observer, pid, "went away", |activity| activity.is_none()).await;
+        assert!(matches!(
+            session.reader.load_page(table_named(session, "paged"), 0).await,
+            Err(error) if error.reconnect
+        ));
+    }
+
+    fn spawn_read(
+        session: &Session,
+        table: &str,
+        stop: Option<StopRequest>,
+    ) -> tokio::task::JoinHandle<Result<TablePage, ReadError>> {
+        let reader = session.reader.clone();
+        let table = table_named(session, table).clone();
+        tokio::spawn(async move { reader.read_page(&table, 0, stop).await })
+    }
+
+    /// Prints n, p50, p95 (nearest rank) and the extremes.
+    fn report(what: &str, samples: &mut [Duration]) {
+        samples.sort();
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let rank = |p: f64| samples[((p * samples.len() as f64).ceil() as usize).max(1) - 1];
+        eprintln!(
+            "{what}: n = {}, p50 {:.2} ms, p95 {:.2} ms, min {:.2} ms, max {:.2} ms",
+            samples.len(),
+            ms(rank(0.50)),
+            ms(rank(0.95)),
+            ms(samples[0]),
+            ms(samples[samples.len() - 1]),
+        );
+    }
+
+    /// A: a read that is genuinely executing (seen in pg_stat_activity) is
+    /// stopped on the server. C: far sooner than the 10 s statement timeout.
+    /// The cancel request has gone out, so the connection is closed (see
+    /// `cancel`); its backend goes away and nothing is left running.
+    ///
+    /// Timing: both intervals start at the same Stop timestamp and are taken
+    /// independently. One task polls the observer until the statement is no
+    /// longer active; the other awaits the read, which returns once the
+    /// server has answered. Neither waits for the other.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn stops_an_executing_read_on_the_server() {
+        runtime().unwrap().block_on(async {
+            let observer = Arc::new(observer().await);
+            let (mut to_stop, mut to_return, mut polls) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..20 {
+                let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                    .await
+                    .unwrap();
+                let pid = backend_pid(&session).await;
+                let (stop, request) = oneshot::channel();
+                let read = spawn_read(&session, "sleepy", Some(request));
+                await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+                let watcher = observer.clone();
+                let asked = std::time::Instant::now();
+                let server = tokio::spawn(async move {
+                    let mut count = 0u32;
+                    loop {
+                        let activity = observe::backend(&watcher, pid).await.unwrap();
+                        count += 1;
+                        if not_running(activity.as_ref()) {
+                            return (asked.elapsed(), count);
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                });
+                stop.send(()).unwrap();
+                let error = failed(read.await.unwrap());
+                to_return.push(asked.elapsed());
+                let (stopped, count) = server.await.unwrap();
+                to_stop.push(stopped);
+                polls.push(stopped / count);
+                assert_eq!(
+                    error.kind,
+                    ReadKind::StoppedAndClosed { timed_out: None },
+                    "{}",
+                    error.message
+                );
+                assert!(error.reconnect);
+                assert!(stopped < Duration::from_secs(2));
+                assert_closed(&session, ended, &observer, pid).await;
+            }
+            report(
+                "stop requested → statement ended on the server (observed)",
+                &mut to_stop,
+            );
+            report("stop requested → read returned", &mut to_return);
+            report("observer poll interval (mean per sample)", &mut polls);
+        });
+    }
+
+    /// B: a read blocked on another session's lock is stopped, and the lock
+    /// holder is untouched.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn stops_a_read_waiting_on_a_lock() {
+        runtime().unwrap().block_on(async {
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            // Statistics are cached within a transaction, so the lock holder
+            // cannot also be the watcher.
+            let (watcher, locker) = (observer().await, observer().await);
+            let pid = backend_pid(&session).await;
+            locker
+                .batch_execute("BEGIN; LOCK TABLE public.paged IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let (stop, request) = oneshot::channel();
+            let read = spawn_read(&session, "paged", Some(request));
+            await_backend(&watcher, pid, "waited on the lock", |activity| {
+                activity.is_some_and(|activity| activity.wait_event_type.as_deref() == Some("Lock"))
+            })
+            .await;
+            stop.send(()).unwrap();
+            let error = failed(read.await.unwrap());
+            assert_eq!(
+                error.kind,
+                ReadKind::StoppedAndClosed { timed_out: None },
+                "{}",
+                error.message
+            );
+            assert!(error.reconnect);
+            locker.query_one("SELECT 1", &[]).await.unwrap();
+            locker.batch_execute("COMMIT").await.unwrap();
+            assert_closed(&session, ended, &watcher, pid).await;
+        });
+    }
+
+    /// F: Stop arrives around the moment the read finishes by itself, on
+    /// either side. A session is kept only when no cancel was sent: no stop
+    /// happened, or the read answered before the request began and it was
+    /// withdrawn. Otherwise the connection is closed. A kept session's next
+    /// statement, long enough to be hit, is never cancelled.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn stop_races_with_normal_completion() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (counts, natural) = race_sweep(&cancel_endpoint(), &observer, 25, None).await;
+            eprintln!(
+                "direct, stop near completion ({natural:?} natural): {} finished first, {} stopped and kept, {} closed (n = 25)",
+                counts.0, counts.1, counts.2
+            );
+        });
+    }
+
+    /// Stops `n` reads of `timed` at points spread around their natural
+    /// completion, through `relay` if given. Returns how many finished first,
+    /// were stopped with the session kept, and were stopped with the
+    /// connection closed, and the natural duration.
+    async fn race_sweep(
+        endpoint: &Endpoint,
+        observer: &Client,
+        n: u32,
+        relay: Option<Relay>,
+    ) -> ((u32, u32, u32), Duration) {
+        let open = || async {
+            let mut endpoint = endpoint.clone();
+            let proxy = match relay.clone() {
+                Some(mode) => {
+                    let (port, task) = relay_to(endpoint.port, mode).await;
+                    endpoint.port = port;
+                    Some(task)
+                }
+                None => None,
+            };
+            let (session, _) = Session::connect(&endpoint, &fixture_password())
+                .await
+                .unwrap();
+            let pid = backend_pid(&session).await;
+            (session, pid, proxy)
+        };
+        let (mut session, mut pid, mut proxy) = open().await;
+        let started = std::time::Instant::now();
+        session
+            .reader
+            .load_page(table_named(&session, "timed"), 0)
+            .await
+            .unwrap();
+        let natural = started.elapsed();
+        let mut counts = (0, 0, 0);
+        for step in 0..n {
+            let delay = natural.mul_f64(0.5 + f64::from(step) / f64::from(n.max(2) - 1) * 0.8);
+            let (stop, request) = oneshot::channel();
+            let read = spawn_read(&session, "timed", Some(request));
+            // The race point itself: every outcome is checked below.
+            tokio::time::sleep(delay).await;
+            let _ = stop.send(());
+            match read.await.unwrap() {
+                Ok(page) => {
+                    counts.0 += 1;
+                    assert_eq!(page.row_count(), 20);
+                }
+                Err(error) if error.kind == ReadKind::Stopped => {
+                    counts.1 += 1;
+                    assert!(!error.reconnect);
+                }
+                Err(error) => {
+                    counts.2 += 1;
+                    assert_eq!(
+                        error.kind,
+                        ReadKind::StoppedAndClosed { timed_out: None },
+                        "{}",
+                        error.message
+                    );
+                    assert!(error.reconnect);
+                    drop(proxy.take());
+                    (session, pid, proxy) = open().await;
+                    continue;
+                }
+            }
+            // Long enough that a cancel still on its way would land on it.
+            session
+                .reader
+                .client
+                .lock()
+                .await
+                .batch_execute("SELECT pg_sleep(0.6)")
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("step {step}: a late cancel hit the next query: {err}")
+                });
+            assert_reusable(&session, observer, pid).await;
+        }
+        (counts, natural)
+    }
+
+    /// How the test relay treats a cancel connection. The session's own
+    /// connection (the first one) is always passed through untouched.
+    #[derive(Clone, Debug)]
+    enum Relay {
+        /// Each client chunk held back: a slow cancel path.
+        Delay(Duration),
+        /// Closes the client side cleanly the moment the request arrives,
+        /// and forwards it later: an intermediary whose close proves nothing.
+        CloseEarly(Duration),
+        /// Resets the connection as soon as it opens, before anything
+        /// reaches PostgreSQL.
+        ResetOnAccept,
+        /// Resets the client side once the request has arrived; `forward`
+        /// says whether the request reaches PostgreSQL first.
+        ResetAfterRequest { forward: bool },
+        /// Holds the request, with the client side open, until the test
+        /// releases it; then forwards it and signals once PostgreSQL has
+        /// closed the connection (it has acted on the request by then).
+        Gate(Arc<Gate>),
+    }
+
+    /// The test's hold on a gated cancel request.
+    #[derive(Debug, Default)]
+    struct Gate {
+        /// Set once the relay has the request in hand.
+        held: AtomicBool,
+        release: tokio::sync::Notify,
+        forwarded: tokio::sync::Notify,
+    }
+
+    /// A TCP relay to PostgreSQL on `port`. Cancel connections are handled as
+    /// `mode` says. To find the request, the relay passes the 8-byte
+    /// SSLRequest, then reads TLS records: the client's first application
+    /// data record is the cancel request. That holds for TLS 1.2, which
+    /// native-tls negotiates on macOS (Secure Transport); under TLS 1.3 the
+    /// handshake itself is sent as application data records.
+    async fn relay_to(port: u16, mode: Relay) -> (u16, AbortOnDropHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listen_port = listener.local_addr().unwrap().port();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                if std::mem::take(&mut first) {
+                    tokio::spawn(async move {
+                        let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    });
+                    continue;
+                }
+                let mode = mode.clone();
+                tokio::spawn(async move {
+                    if let Relay::ResetOnAccept = mode {
+                        let _ = client.set_zero_linger();
+                        return;
+                    }
+                    let mut server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    let mut pending = Vec::new();
+                    let mut ssl_request = 8;
+                    let (mut from_client, mut from_server) = ([0u8; 4096], [0u8; 4096]);
+                    let request = loop {
+                        tokio::select! {
+                            read = client.read(&mut from_client) => {
+                                let Ok(n @ 1..) = read else { return };
+                                if let Relay::Delay(delay) = mode {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                pending.extend_from_slice(&from_client[..n]);
+                                // The SSLRequest, then whole TLS records.
+                                if ssl_request > 0 {
+                                    let take = ssl_request.min(pending.len());
+                                    let bytes: Vec<u8> = pending.drain(..take).collect();
+                                    ssl_request -= take;
+                                    if server.write_all(&bytes).await.is_err() { return; }
+                                }
+                                let mut found = None;
+                                while pending.len() >= 5 {
+                                    let length = 5 + usize::from(u16::from_be_bytes([pending[3], pending[4]]));
+                                    if pending.len() < length { break; }
+                                    let record: Vec<u8> = pending.drain(..length).collect();
+                                    if record[0] == 0x17 && !matches!(mode, Relay::Delay(_)) {
+                                        found = Some(record);
+                                        break;
+                                    }
+                                    if server.write_all(&record).await.is_err() { return; }
+                                }
+                                if let Some(record) = found { break record; }
+                            }
+                            read = server.read(&mut from_server) => {
+                                let Ok(n @ 1..) = read else { return };
+                                if client.write_all(&from_server[..n]).await.is_err() { return; }
+                            }
+                        }
+                    };
+                    match mode {
+                        Relay::ResetAfterRequest { forward } => {
+                            if forward {
+                                let _ = server.write_all(&request).await;
+                                let _ = server.write_all(&pending).await;
+                            }
+                            let _ = client.set_zero_linger();
+                            drop(client);
+                            if forward {
+                                // Let PostgreSQL finish with it.
+                                let _ = server.read(&mut from_server).await;
+                            }
+                        }
+                        Relay::CloseEarly(delay) => {
+                            let _ = client.shutdown().await;
+                            drop(client);
+                            tokio::time::sleep(delay).await;
+                            let _ = server.write_all(&request).await;
+                            let _ = server.write_all(&pending).await;
+                            let _ = server.read(&mut from_server).await;
+                        }
+                        Relay::Gate(gate) => {
+                            gate.held.store(true, Ordering::Release);
+                            gate.release.notified().await;
+                            let _ = server.write_all(&request).await;
+                            let _ = server.write_all(&pending).await;
+                            while let Ok(1..) = server.read(&mut from_server).await {}
+                            gate.forwarded.notify_one();
+                            drop(client);
+                        }
+                        Relay::Delay(_) | Relay::ResetOnAccept => unreachable!(),
+                    }
+                });
+            }
+        }));
+        (listen_port, task)
+    }
+
+    /// Cancel connections that close, reset or forward late, as a pooler or
+    /// a broken network might. A stop whose request went out always closes
+    /// the connection, and a session kept because nothing was sent never has
+    /// its next statement hit. For each relay: a stop of a read seen running
+    /// on the server, then stops around natural completion.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn ambiguous_delivery_never_exposes_the_next_query() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            for (mode, reaches_server) in [
+                (Relay::Delay(Duration::from_millis(100)), true),
+                (Relay::CloseEarly(Duration::from_millis(300)), true),
+                (Relay::ResetAfterRequest { forward: true }, true),
+                (Relay::ResetAfterRequest { forward: false }, false),
+                (Relay::ResetOnAccept, false),
+            ] {
+                let mut endpoint = cancel_endpoint();
+                let (port, _relay) = relay_to(endpoint.port, mode.clone()).await;
+                endpoint.port = port;
+                let (session, ended) = Session::connect(&endpoint, &fixture_password())
+                    .await
+                    .unwrap();
+                let pid = backend_pid(&session).await;
+                let (stop, request) = oneshot::channel();
+                let read = spawn_read(&session, "sleepy", Some(request));
+                await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+                stop.send(()).unwrap();
+                let error = failed(read.await.unwrap());
+                if reaches_server {
+                    // The read answered, but the request had gone out: the
+                    // connection is closed rather than trusted.
+                    assert_eq!(
+                        error.kind,
+                        ReadKind::StoppedAndClosed { timed_out: None },
+                        "{mode:?}: {}",
+                        error.message
+                    );
+                    assert!(error.reconnect);
+                    assert_closed(&session, ended, &observer, pid).await;
+                } else {
+                    assert_eq!(
+                        error.kind,
+                        ReadKind::CancelFailed {
+                            cause: StopCause::User
+                        },
+                        "{mode:?}: {}",
+                        error.message
+                    );
+                    assert!(error.reconnect);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ended).await;
+                }
+                drop(session);
+                let (counts, _) =
+                    race_sweep(&cancel_endpoint(), &observer, 8, Some(mode.clone())).await;
+                eprintln!(
+                    "{mode:?}: {} finished first, {} stopped and kept, {} closed (n = 8)",
+                    counts.0, counts.1, counts.2
+                );
+            }
+        });
+    }
+
+    /// PostgreSQL produces 57014 by itself while our cancel is held on its
+    /// way: its own statement timeout (after the client deadline, or after
+    /// a user Stop), or another session's `pg_cancel_backend`. 57014 cannot
+    /// say whose cancel it was. Once ours is let through, it must not cancel
+    /// a later query on a session that was kept. Deadlines are the
+    /// production 8 s / 10 s scaled to 400 ms / 500 ms.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_57014_from_another_source_never_lets_a_late_cancel_through() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            for source in ["statement timeout after the deadline", "statement timeout after Stop", "another session's cancel"] {
+                let gate = Arc::new(Gate::default());
+                let mut endpoint = cancel_endpoint();
+                let (port, _relay) = relay_to(endpoint.port, Relay::Gate(gate.clone())).await;
+                endpoint.port = port;
+                let (session, ended) = Session::connect(&endpoint, &fixture_password())
+                    .await
+                    .unwrap();
+                let pid = backend_pid(&session).await;
+                let held = async || {
+                    while !gate.held.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let error = if source == "statement timeout after the deadline" {
+                    set_statement_timeout(&session, "500ms").await;
+                    failed(
+                        session
+                            .reader
+                            .read_within(Duration::from_millis(400), table_named(&session, "sleepy"), 0, None)
+                            .await,
+                    )
+                } else {
+                    if source == "statement timeout after Stop" {
+                        set_statement_timeout(&session, "500ms").await;
+                    }
+                    let (stop, request) = oneshot::channel();
+                    let read = spawn_read(&session, "sleepy", Some(request));
+                    await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+                    stop.send(()).unwrap();
+                    if source == "another session's cancel" {
+                        // Our request is in the relay's hands first.
+                        held().await;
+                        let (other, _) = Session::connect(&cancel_endpoint(), &fixture_password())
+                            .await
+                            .unwrap();
+                        let client = other.reader.client.lock().await;
+                        let signalled: bool = client
+                            .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+                            .await
+                            .unwrap()
+                            .get(0);
+                        assert!(signalled);
+                    }
+                    failed(read.await.unwrap())
+                };
+                assert!(
+                    gate.held.load(Ordering::Acquire),
+                    "{source}: the read ended before our cancel was on its way; the case did not occur"
+                );
+                if !error.reconnect {
+                    // The session was kept. A later query is running when our
+                    // cancel finally reaches PostgreSQL.
+                    set_statement_timeout(&session, "10s").await;
+                    let reader = session.reader.clone();
+                    let next = tokio::spawn(async move {
+                        let client = reader.client.lock().await;
+                        client.batch_execute("SELECT pg_sleep(2)").await
+                    });
+                    await_backend(&observer, pid, "ran the next query", running("pg_sleep")).await;
+                    gate.release.notify_one();
+                    gate.forwarded.notified().await;
+                    next.await
+                        .unwrap()
+                        .unwrap_or_else(|err| panic!("{source}: our late cancel hit the next query: {err}"));
+                } else {
+                    // Retired: our cancel can only reach a closed session.
+                    gate.release.notify_one();
+                    gate.forwarded.notified().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+                    assert!(matches!(
+                        session.reader.load_page(table_named(&session, "paged"), 0).await,
+                        Err(error) if error.reconnect
+                    ));
+                }
+                eprintln!("{source}: {:?}, session kept: {}", error.kind, !error.reconnect);
+            }
+        });
+    }
+
+    /// A request withdrawn before it began is never sent: its connection
+    /// opens (so the race with the read is real) but carries no request.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_withdrawn_cancel_is_never_sent() {
+        runtime().unwrap().block_on(async {
+            let gate = Arc::new(Gate::default());
+            let mut endpoint = cancel_endpoint();
+            let (port, _relay) = relay_to(endpoint.port, Relay::Gate(gate.clone())).await;
+            endpoint.port = port;
+            let (session, _ended) = Session::connect(&endpoint, &fixture_password())
+                .await
+                .unwrap();
+            let target = session.reader.cancel.clone().unwrap();
+            let dispatch = Dispatch::default();
+            assert!(dispatch.withdraw());
+            assert_eq!(
+                target.deliver_unless_withdrawn(&dispatch).await,
+                Delivery::NotSent
+            );
+            assert!(
+                !gate.held.load(Ordering::Acquire),
+                "a withdrawn request reached the relay"
+            );
+        });
+    }
+
+    /// The connection closes under a running read before the read itself is
+    /// dropped: what `disconnect` does, since dropping the session aborts its
+    /// driver at once while the read's task is cancelled later from the UI
+    /// thread. The read then fails with a closed connection, but the server
+    /// never saw that and is still executing: the read must still send its
+    /// one teardown cancel, so the statement ends well before the timeout.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_read_whose_connection_closes_under_it_is_still_cancelled() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let pid = backend_pid(&session).await;
+            let read = spawn_read(&session, "sleepy", None);
+            await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+            session.reader.driver.abort();
+            let error = failed(read.await.unwrap());
+            assert!(error.reconnect, "{}", error.message);
+            let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .unwrap();
+            let stopped = await_backend(&observer, pid, "stopped", not_running).await;
+            assert!(
+                stopped < Duration::from_secs(3),
+                "the read ran on for {stopped:?} after its connection closed"
+            );
+        });
+    }
+
+    /// How a direct PostgreSQL server ends cancel connections: recorded, not
+    /// relied on. Neither ending says whether the backend was signalled.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn normal_cancel_connections_close_or_reset() {
+        runtime().unwrap().block_on(async {
+            let (session, _ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let target = session.reader.cancel.clone().unwrap();
+            let (mut closed, mut reset) = (0, 0);
+            for _ in 0..30 {
+                match target.deliver().await {
+                    Delivery::Closed => closed += 1,
+                    Delivery::Reset => reset += 1,
+                    other => panic!("a direct cancel connection ended as {other:?}"),
+                }
+            }
+            eprintln!("direct cancel connections: {closed} closed, {reset} reset (n = 30)");
+            // An idle backend ignores the cancels: the session is fine.
+            let page = session
+                .reader
+                .load_page(table_named(&session, "paged"), 0)
+                .await
+                .unwrap();
+            assert_eq!(page.row_count(), 100);
+        });
+    }
+
+    /// What recovery guarantees, and why it is a separate, read ROLLBACK.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn recovery_guarantees() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let pid = backend_pid(&session).await;
+
+            // 1. On the real stop path, tokio-postgres's implicit rollback of
+            //    the dropped transaction has already ended it: the explicit
+            //    ROLLBACK is not what cleans up there.
+            for _ in 0..5 {
+                let target = session.reader.cancel.clone().unwrap();
+                let table = table_named(&session, "sleepy").clone();
+                let stopped = {
                     let mut client = session.reader.client.lock().await;
-                    let transaction = client
-                        .build_transaction()
-                        .read_only(true)
-                        .start()
-                        .await
-                        .unwrap();
-                    transaction
-                        .batch_execute("SET LOCAL statement_timeout TO '20ms'; SELECT pg_sleep(1)")
-                        .await
-                        .map_err(|err| ReadError::postgres("Read stopped", err))
+                    let halt = AtomicBool::new(false);
+                    let (stop, request) = oneshot::channel();
+                    let supervised = cancel::supervise(
+                        TablePage::load(&mut client, &table, 0, &halt),
+                        &halt,
+                        Some(request),
+                        QUERY_TIMEOUT,
+                        cancel::SETTLE_DEADLINE,
+                        // Under way when it returns, as `supervise` requires.
+                        |dispatch| {
+                            let task = tokio::spawn(async move {
+                                target.deliver_unless_withdrawn(&dispatch).await
+                            });
+                            async move { task.await.unwrap() }
+                        },
+                    );
+                    // The read must keep being polled to send its next
+                    // statement, so it runs alongside the observer.
+                    let (supervised, ()) = tokio::join!(supervised, async {
+                        await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+                        stop.send(()).unwrap();
+                    });
+                    matches!(supervised, Supervised::Stopped { answered: true, .. })
+                };
+                assert!(stopped);
+                // No statement from the session since the stop: the backend
+                // is idle outside a transaction all the same.
+                await_backend(
+                    &observer,
+                    pid,
+                    "went idle outside a transaction without the explicit ROLLBACK",
+                    |activity| activity.is_some_and(observe::Activity::idle),
+                )
+                .await;
+            }
+
+            // 2. The read ROLLBACK ends a transaction that was left open, or
+            //    left aborted (as when the implicit rollback did not run or
+            //    failed: its answer is never read).
+            for setup in ["BEGIN; SELECT 1", "BEGIN; SELECT 1/0"] {
+                {
+                    let client = session.reader.client.lock().await;
+                    let _ = client.batch_execute(setup).await;
+                }
+                await_backend(&observer, pid, "was left in a transaction", |activity| {
+                    activity.is_some_and(|activity| activity.in_transaction)
                 })
                 .await;
-            assert!(matches!(result, Err(error) if error.reconnect && error.message.contains("57014")));
-            let _ = tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
-            let (fresh, _) = Session::connect(&direct, &password).await.unwrap();
-            assert_eq!(fresh.role, "rustbase_reader");
+                let client = session.reader.client.lock().await;
+                assert!(cancel::recover(&client).await, "{setup}");
+                drop(client);
+                assert_reusable(&session, &observer, pid).await;
+            }
+
+            // 3. A backend that does not answer fails recovery at its deadline.
+            let mut endpoint = cancel_endpoint();
+            let (proxy_port, pause, paused, _proxy) = pausable_proxy(endpoint.port).await;
+            endpoint.port = proxy_port;
+            let (silent, _) = Session::connect(&endpoint, &fixture_password())
+                .await
+                .unwrap();
+            pause.send(()).unwrap();
+            paused.await.unwrap();
+            let started = std::time::Instant::now();
+            assert!(!cancel::recover(&*silent.reader.client.lock().await).await);
+            let waited = started.elapsed();
+            assert!(
+                waited >= cancel::RECOVERY_DEADLINE
+                    && waited < cancel::RECOVERY_DEADLINE + Duration::from_secs(1)
+            );
+
+            // 4. A closed connection fails recovery at once.
+            session.reader.driver.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .unwrap();
+            assert!(!cancel::recover(&*session.reader.client.lock().await).await);
+        });
+    }
+
+    /// I: a cancel key from a session that has ended reaches no other.
+    /// M: stopping one session leaves another of the same role and database
+    /// running.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn stale_cancels_reach_no_other_session() {
+        let password = fixture_password();
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (old, old_ended) = Session::connect(&cancel_endpoint(), &password)
+                .await
+                .unwrap();
+            let stale = old.reader.cancel.clone().unwrap();
+            let old_pid = backend_pid(&old).await;
+            drop(old);
+            let _ = tokio::time::timeout(Duration::from_secs(2), old_ended)
+                .await
+                .unwrap();
+            await_backend(&observer, old_pid, "went away", |activity| {
+                activity.is_none()
+            })
+            .await;
+
+            let (first, first_ended) = Session::connect(&cancel_endpoint(), &password)
+                .await
+                .unwrap();
+            let (second, second_ended) = Session::connect(&cancel_endpoint(), &password)
+                .await
+                .unwrap();
+            let (first_pid, second_pid) = (backend_pid(&first).await, backend_pid(&second).await);
+            let (stop_first, request) = oneshot::channel();
+            let first_read = spawn_read(&first, "sleepy", Some(request));
+            let (stop_second, request) = oneshot::channel();
+            let second_read = spawn_read(&second, "sleepy", Some(request));
+            await_backend(&observer, first_pid, "ran", running("sleepy")).await;
+            await_backend(&observer, second_pid, "ran", running("sleepy")).await;
+
+            // From a direct server, the close comes after the request was
+            // processed: had it signalled either backend, the signal would
+            // already be there. (A test-only assumption; see `cancel`.)
+            assert_ne!(stale.deliver().await, Delivery::NotSent);
+            for pid in [first_pid, second_pid] {
+                let activity = observe::backend(&observer, pid).await.unwrap();
+                assert!(
+                    activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.running("sleepy")),
+                    "a stale cancel reached backend {pid}: {activity:?}"
+                );
+            }
+
+            stop_first.send(()).unwrap();
+            let error = failed(first_read.await.unwrap());
+            assert_eq!(
+                error.kind,
+                ReadKind::StoppedAndClosed { timed_out: None },
+                "{}",
+                error.message
+            );
+            let activity = observe::backend(&observer, second_pid).await.unwrap();
+            assert!(
+                activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.running("sleepy")),
+                "stopping one session stopped another: {activity:?}"
+            );
+            assert_closed(&first, first_ended, &observer, first_pid).await;
+
+            stop_second.send(()).unwrap();
+            let error = failed(second_read.await.unwrap());
+            assert_eq!(
+                error.kind,
+                ReadKind::StoppedAndClosed { timed_out: None },
+                "{}",
+                error.message
+            );
+            assert_closed(&second, second_ended, &observer, second_pid).await;
+        });
+    }
+
+    /// J: the client deadline stops the read on the server too, and the
+    /// connection is closed as after any stop whose request went out. (The
+    /// real 8 s deadline runs in the connection fixture; here it is
+    /// shortened.)
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn the_client_deadline_stops_the_read() {
+        runtime().unwrap().block_on(async {
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let observer = observer().await;
+            let pid = backend_pid(&session).await;
+            let started = std::time::Instant::now();
+            let error = session
+                .reader
+                .read_within(
+                    Duration::from_millis(300),
+                    table_named(&session, "sleepy"),
+                    0,
+                    None,
+                )
+                .await;
+            let error = failed(error);
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(
+                error.kind,
+                ReadKind::StoppedAndClosed { timed_out: Some(0) },
+                "{}",
+                error.message
+            );
+            assert!(error.reconnect);
+            assert_closed(&session, ended, &observer, pid).await;
+        });
+    }
+
+    /// K: the network fails the cancel request (the path to the server
+    /// accepts nothing new). The read never answers, so after the settle
+    /// deadline the connection is retired, and no second cancel is attempted.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn an_undeliverable_cancel_retires_the_connection() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let mut endpoint = cancel_endpoint();
+            // The proxy relays the session's connection and accepts no other.
+            let (proxy_port, _pause, _paused, _proxy) = pausable_proxy(endpoint.port).await;
+            endpoint.port = proxy_port;
+            let (session, ended) = Session::connect(&endpoint, &fixture_password())
+                .await
+                .unwrap();
+            let pid = backend_pid(&session).await;
+            let (stop, request) = oneshot::channel();
+            let read = spawn_read(&session, "sleepy", Some(request));
+            await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+            let asked = std::time::Instant::now();
+            stop.send(()).unwrap();
+            let error = failed(read.await.unwrap());
+            let waited = asked.elapsed();
+            assert_eq!(
+                error.kind,
+                ReadKind::CancelFailed {
+                    cause: StopCause::User
+                },
+                "{}",
+                error.message
+            );
+            assert!(error.reconnect);
+            assert!(
+                waited >= cancel::SETTLE_DEADLINE
+                    && waited < cancel::SETTLE_DEADLINE + Duration::from_secs(2)
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .unwrap();
+            assert!(matches!(
+                session.reader.load_page(table_named(&session, "paged"), 0).await,
+                Err(error) if error.reconnect
+            ));
+        });
+    }
+
+    /// L: a read dropped mid-statement (what disconnecting, evicting a
+    /// project, removing its account or closing the window do to it) is
+    /// cancelled on the server, not left to run to the statement timeout.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn an_abandoned_read_is_cancelled_on_the_server() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let pid = backend_pid(&session).await;
+            let read = spawn_read(&session, "sleepy", None);
+            await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+            read.abort();
+            let stopped = await_backend(&observer, pid, "stopped", not_running).await;
+            assert!(
+                stopped < Duration::from_secs(3),
+                "an abandoned read ran on for {stopped:?}"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), ended)
+                .await
+                .unwrap();
+
+            // Stop, then let go almost at once (a disconnect right after
+            // Stop). Whether the worker had already started the cancel or
+            // not, the statement must end on the server: the delivery runs
+            // on its own task, and an abandoned read without one gets the
+            // teardown cancel. The delays straddle the moment the worker
+            // picks up the stop.
+            for delay_us in [0, 200, 500, 1_000, 2_000, 5_000] {
+                let (session, _ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                    .await
+                    .unwrap();
+                let pid = backend_pid(&session).await;
+                let (stop, request) = oneshot::channel();
+                let read = spawn_read(&session, "sleepy", Some(request));
+                await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+                stop.send(()).unwrap();
+                tokio::time::sleep(Duration::from_micros(delay_us)).await;
+                read.abort();
+                let stopped = await_backend(&observer, pid, "stopped", not_running).await;
+                assert!(
+                    stopped < Duration::from_secs(3),
+                    "dropped {delay_us} µs after Stop, the read ran on for {stopped:?}"
+                );
+            }
         });
     }
 }

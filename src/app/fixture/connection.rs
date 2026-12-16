@@ -604,7 +604,10 @@ impl Fixture {
             })?;
             self.frames(6, cx).await;
             let reading = self.state(cx)?;
-            check(reading.busy, "a slow read must show as loading")?;
+            check(
+                reading.busy && !reading.stopping,
+                "a slow read must show as loading, not stopping",
+            )?;
             check(
                 reading.connected && !reading.connecting,
                 "a read in flight is not a connection: the toolbar must say Disconnect",
@@ -614,9 +617,10 @@ impl Fixture {
             self.frames(4, cx).await;
             let state_after = self.state(cx)?;
             check(
-                matches!(state.stopped, Some(ReadKind::TimedOut { .. })),
+                state.stopped == Some(ReadKind::StoppedAndClosed { timed_out: Some(8) }),
                 &format!(
-                    "a read past its deadline is a timeout, not a lost connection: {:?}",
+                    "a read past its deadline is stopped on the server and reported as a \
+                     timeout, not a lost connection: {:?}",
                     state.stopped
                 ),
             )?;
@@ -627,7 +631,8 @@ impl Fixture {
             check(
                 state_after.stopped_table.as_deref() == Some("public.slow_rows")
                     && !state_after.connected,
-                "a read timeout must keep the table's name and release the session",
+                "a read timeout must keep the table's name and close the connection, since its \
+                 stop request cannot be confirmed",
             )?;
             shots += self.shot_if(&dir, &name("15-read-timeout"), cx).await?;
             // And it is not retried on its own.
@@ -639,6 +644,7 @@ impl Fixture {
                 !state.busy && !state.connected,
                 "a read timeout must wait for the user, not retry",
             )?;
+            self.with(cx, |pane, _, cx| pane.close_session(cx))?;
 
             // --- A saved project with no saved password ----------------------
             // It asks in the same dialog, with focus on the password.

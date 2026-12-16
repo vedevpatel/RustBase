@@ -2,7 +2,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Link, Password, PostgresPane, ReadError, TablePage};
+use super::{Link, Password, PostgresPane, ReadError, ReadKind, TablePage};
+use crate::postgres::connection::observe;
 use crate::{grid::Cell, metrics};
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
@@ -11,7 +12,7 @@ pub fn run_fixture(pane: WeakEntity<PostgresPane>, window: AnyWindowHandle, cx: 
     let fixture = Fixture { pane, window };
     cx.spawn(async move |cx| {
         match fixture.run(cx).await {
-            Ok(()) => eprintln!("postgres fixture: pages drawn, selection and footer follow paging, stale session results rejected, read and connect lifecycles hold, saved projects connect and fall back"),
+            Ok(()) => eprintln!("postgres fixture: pages drawn, selection and footer follow paging, stale session results rejected, read and connect lifecycles hold, reads stop on the server and close the connection once a cancel has gone out, saved projects connect and fall back"),
             Err(error) => {
                 eprintln!("postgres fixture failed: {error}");
                 std::process::exit(1);
@@ -252,6 +253,8 @@ impl Fixture {
         self.update(cx, |pane, _, cx| pane.disconnect(cx))?;
         self.check_connect_cancelled(cx, password).await?;
         self.check_rejected_read(cx, &other, password).await?;
+        self.check_stops(cx, &port, &ca, &reader_name, password)
+            .await?;
         self.check_failure_states(cx, &reader_name, password)
             .await?;
         self.check_projects(cx, &reader_name, password).await
@@ -984,6 +987,230 @@ impl Fixture {
         Ok(())
     }
 
+    /// Stop, through the pane, against reads the server is seen running (an
+    /// observer watches pg_stat_activity in `rustbase_cancel`): rows already
+    /// shown stay, repeated and stale stops do nothing, the session takes the
+    /// next read, and disconnecting or closing the project during a read
+    /// ends its statement on the server instead of leaving it to the 10 s
+    /// statement timeout.
+    async fn check_stops(
+        &self,
+        cx: &mut AsyncApp,
+        port: &str,
+        ca: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let port: u16 = port.parse().map_err(|_| "Bad fixture port.")?;
+        let watcher = Observer::connect(port, ca, password).await?;
+        let locker = Observer::connect(port, ca, password).await?;
+        let connect = |cx: &mut AsyncApp| {
+            self.update(cx, |pane, window, cx| {
+                for (field, value) in [
+                    (&pane.form.database, "rustbase_cancel"),
+                    (&pane.form.user, user),
+                    (&pane.form.password, password),
+                ] {
+                    field.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+                pane.connect(window, cx);
+            })
+        };
+        connect(cx)?;
+        let (paged, sleepy) = self
+            .wait_for(cx, "the cancellation database's catalog", |pane, _| {
+                let tables = &pane.session.as_ref()?.tables;
+                let find = |label: &str| tables.iter().position(|table| table.label() == label);
+                find("public.paged").zip(find("public.sleepy"))
+            })
+            .await?;
+
+        // 1. A page read blocked on a lock is stopped. A second Stop sends
+        //    nothing more.
+        self.load(cx, paged, 0).await?;
+        self.wait_for_page(cx, 0, 100).await?;
+        locker
+            .execute("BEGIN; LOCK TABLE public.paged IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        let reading = self.update(cx, |pane, window, cx| {
+            pane.step_page(true, window, cx);
+            let status = pane.status();
+            status.reading && !status.stopping
+        })?;
+        if !reading {
+            return Err("A page read did not offer Stop.".into());
+        }
+        watcher
+            .until(cx, "the read to wait on the lock", |activity| {
+                activity.wait_event_type.as_deref() == Some("Lock")
+            })
+            .await?;
+        let repeated = self.update(cx, |pane, _, cx| {
+            let read = pane.reads.active();
+            pane.stop_read(cx);
+            let stopping = pane.status();
+            pane.stop_read(cx);
+            let again = pane.status();
+            stopping.stopping && !stopping.reading && again.stopping && pane.reads.active() == read
+        })?;
+        if !repeated {
+            return Err("Stop did not show Stopping, or a second Stop changed the read.".into());
+        }
+        // The request went out, so the connection is closed rather than
+        // trusted (see `cancel`): the work area says the read stopped, names
+        // the table, and does not call the server unreachable.
+        self.closed_after_stop(cx, "the stopped page read", "public.paged")
+            .await?;
+        watcher
+            .cleared(cx, "after the stop closed the connection")
+            .await?;
+        locker.execute("COMMIT").await?;
+        connect(cx)?;
+        self.wait_for(cx, "the session", |pane, _| {
+            pane.session.as_ref().map(|_| ())
+        })
+        .await?;
+        self.load(cx, paged, 100).await?;
+        self.wait_for_page(cx, 100, 100).await?;
+        watcher
+            .until(cx, "the new session idle outside a transaction", |a| {
+                a.idle()
+            })
+            .await?;
+
+        // 2. A slow read is stopped the same way. A stale id from it cannot
+        //    stop a read on the next session.
+        self.load(cx, sleepy, 0).await?;
+        watcher
+            .until(cx, "the slow read", |a| a.running("sleepy"))
+            .await?;
+        let first = self.update(cx, |pane, _, cx| {
+            let read = pane.reads.active();
+            pane.stop_read(cx);
+            read
+        })?;
+        self.closed_after_stop(cx, "the slow read to stop", "public.sleepy")
+            .await?;
+        watcher.gone(cx, "after the stop").await?;
+        connect(cx)?;
+        self.wait_for(cx, "the session", |pane, _| {
+            pane.session.as_ref().map(|_| ())
+        })
+        .await?;
+        self.load(cx, sleepy, 0).await?;
+        watcher
+            .until(cx, "the next slow read", |a| a.running("sleepy"))
+            .await?;
+        let ignored = self.update(cx, |pane, _, _| {
+            let first = first.expect("the first read had an id");
+            !pane.reads.request_stop(first) && pane.status().reading
+        })?;
+        if !ignored {
+            return Err("A finished read's id stopped the next read.".into());
+        }
+        watcher
+            .still(cx, "running after a stale stop", |a| a.running("sleepy"))
+            .await?;
+
+        // 3. Disconnect stays available while stopping, and ends it.
+        self.update(cx, |pane, _, cx| {
+            pane.stop_read(cx);
+            pane.close_session(cx);
+        })?;
+        watcher
+            .gone(cx, "after a disconnect while stopping")
+            .await?;
+
+        // 4. Disconnecting during a read cancels it on the server.
+        connect(cx)?;
+        self.wait_for(cx, "the session", |pane, _| {
+            pane.session.as_ref().map(|_| ())
+        })
+        .await?;
+        self.load(cx, sleepy, 0).await?;
+        watcher
+            .until(cx, "the slow read", |a| a.running("sleepy"))
+            .await?;
+        self.update(cx, |pane, _, cx| pane.close_session(cx))?;
+        watcher.gone(cx, "after a disconnect").await?;
+
+        // 5. So does closing the project (eviction, or removing its account).
+        connect(cx)?;
+        self.wait_for(cx, "the session", |pane, _| {
+            pane.session.as_ref().map(|_| ())
+        })
+        .await?;
+        self.load(cx, sleepy, 0).await?;
+        watcher
+            .until(cx, "the slow read", |a| a.running("sleepy"))
+            .await?;
+        let released = self.update(cx, |pane, _, _| {
+            pane.release();
+            !pane.fixture_has_work()
+        })?;
+        if !released {
+            return Err("Closing a project left work running.".into());
+        }
+        watcher.gone(cx, "after the project closed").await?;
+        if self.update(cx, |pane, _, _| pane.page.is_some() || pane.busy())? {
+            return Err("A closed project's read delivered rows.".into());
+        }
+        self.update(cx, |pane, window, cx| {
+            pane.disconnect(cx);
+            pane.form
+                .database
+                .update(cx, |state, cx| state.set_value("postgres", window, cx));
+        })
+    }
+
+    /// Waits for a stopped read to settle, and checks that its connection
+    /// was closed: a "read stopped" card for `table`, no rows, and a link
+    /// that is not offline (no automatic retry).
+    async fn closed_after_stop(
+        &self,
+        cx: &mut AsyncApp,
+        what: &str,
+        table: &str,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            let state = self.update(cx, |pane, _, _| {
+                (!pane.busy()).then(|| {
+                    (
+                        pane.session.is_none(),
+                        pane.stopped.as_ref().map(|stopped| stopped.kind),
+                        pane.stopped
+                            .as_ref()
+                            .and_then(|stopped| stopped.table.clone()),
+                        pane.page.is_none(),
+                        pane.link,
+                    )
+                })
+            })?;
+            if let Some((closed, kind, stopped_table, no_rows, link)) = state {
+                let ok = closed
+                    && kind == Some(ReadKind::StoppedAndClosed { timed_out: None })
+                    && stopped_table.as_deref() == Some(table)
+                    && no_rows
+                    && !matches!(link, Link::Offline { .. });
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{what}: expected the stop to close the connection, found closed {closed}, \
+                         {kind:?}, table {stopped_table:?}, no rows {no_rows}, {link:?}"
+                    ))
+                };
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err(format!("Timed out waiting for {what}."));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(5))
+                .await;
+        }
+    }
+
     async fn wait_for_cell(
         &self,
         cx: &mut AsyncApp,
@@ -1008,5 +1235,119 @@ impl Fixture {
 fn sample_footprint(name: &'static str) {
     if let Some(bytes) = metrics::footprint_bytes() {
         metrics::counter(name, bytes as f64 / 1_048_576.);
+    }
+}
+
+/// An independent `rustbase_observer` connection to `rustbase_cancel`, run on
+/// the PostgreSQL runtime, that watches `rustbase_reader`'s backends.
+struct Observer {
+    client: Arc<tokio_postgres::Client>,
+}
+
+impl Observer {
+    async fn connect(port: u16, ca: &str, password: &str) -> Result<Self, String> {
+        let (ca, password) = (std::path::PathBuf::from(ca), password.to_owned());
+        let client = AbortOnDropHandle::new(super::connection::runtime()?.spawn(async move {
+            observe::connect(port, &ca, password.as_bytes(), "rustbase_cancel").await
+        }))
+        .await
+        .map_err(|_| "The observer task stopped.")??;
+        Ok(Self {
+            client: Arc::new(client),
+        })
+    }
+
+    async fn execute(&self, sql: &'static str) -> Result<(), String> {
+        let client = self.client.clone();
+        AbortOnDropHandle::new(
+            super::connection::runtime()?
+                .spawn(async move { client.batch_execute(sql).await.map_err(|e| e.to_string()) }),
+        )
+        .await
+        .map_err(|_| "The observer task stopped.")?
+    }
+
+    /// The reader's backends and what each is doing.
+    async fn readers(&self) -> Result<Vec<observe::Activity>, String> {
+        let client = self.client.clone();
+        let found = AbortOnDropHandle::new(super::connection::runtime()?.spawn(async move {
+            observe::backends_of(&client, "rustbase_reader", "rustbase_cancel").await
+        }))
+        .await
+        .map_err(|_| "The observer task stopped.")??;
+        Ok(found.into_iter().map(|(_, activity)| activity).collect())
+    }
+
+    /// Polls until a reader backend matches. The observation is the
+    /// synchronization, not a fixed wait.
+    async fn until(
+        &self,
+        cx: &mut AsyncApp,
+        what: &str,
+        matches: impl Fn(&observe::Activity) -> bool,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            if self.readers().await?.iter().any(&matches) {
+                return Ok(());
+            }
+            if started.elapsed() > Duration::from_secs(15) {
+                return Err(format!("The server never showed {what}."));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(2))
+                .await;
+        }
+    }
+
+    /// A reader backend still matches.
+    async fn still(
+        &self,
+        _: &mut AsyncApp,
+        what: &str,
+        matches: impl Fn(&observe::Activity) -> bool,
+    ) -> Result<(), String> {
+        if self.readers().await?.iter().any(matches) {
+            Ok(())
+        } else {
+            Err(format!("The read was not {what}."))
+        }
+    }
+
+    /// No reader backend is left at all: the closed connection's backend has
+    /// gone, so nothing could take a late cancel.
+    async fn cleared(&self, cx: &mut AsyncApp, when: &str) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            if self.readers().await?.is_empty() {
+                return Ok(());
+            }
+            if started.elapsed() > Duration::from_secs(3) {
+                return Err(format!("A reader backend was still there {when}."));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(2))
+                .await;
+        }
+    }
+
+    /// No reader backend is running the slow read any more, well within the
+    /// 10 s statement timeout that would otherwise end it.
+    async fn gone(&self, cx: &mut AsyncApp, when: &str) -> Result<(), String> {
+        let started = Instant::now();
+        loop {
+            if !self.readers().await?.iter().any(|a| a.running("sleepy")) {
+                return Ok(());
+            }
+            if started.elapsed() > Duration::from_secs(3) {
+                return Err(format!(
+                    "The slow read was still running on the server {:?} {when}.",
+                    started.elapsed()
+                ));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(2))
+                .await;
+        }
     }
 }
