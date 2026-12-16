@@ -55,22 +55,31 @@ fn window_id() -> Result<String, String> {
         .ok_or_else(|| format!("no rustbase window found: {text}"))
 }
 
+/// Saves this process's window, and only that window, to `path`.
+pub(crate) fn capture_window(path: &Path) -> Result<(), String> {
+    let id = window_id()?;
+    let status = Command::new("screencapture")
+        .args(["-x", "-o", "-l", &id])
+        .arg(path)
+        .status()
+        .map_err(|e| format!("screencapture: {e}"))?;
+    if !status.success() || !path.exists() {
+        return Err(format!("screencapture failed for {}", path.display()));
+    }
+    eprintln!("shot {}", path.display());
+    Ok(())
+}
+
 impl Fixture {
     /// Saves this window, and only this window, as `<dir>/<name>.png`.
-    async fn shot(&self, dir: &Path, name: &str, cx: &mut AsyncApp) -> Result<(), String> {
+    pub(super) async fn shot(
+        &self,
+        dir: &Path,
+        name: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
         self.frames(5, cx).await;
-        let id = window_id()?;
-        let path = dir.join(format!("{name}.png"));
-        let status = Command::new("screencapture")
-            .args(["-x", "-o", "-l", &id])
-            .arg(&path)
-            .status()
-            .map_err(|e| format!("screencapture: {e}"))?;
-        if !status.success() || !path.exists() {
-            return Err(format!("screencapture failed for {name}"));
-        }
-        eprintln!("shot {name}");
-        Ok(())
+        capture_window(&dir.join(format!("{name}.png")))
     }
 
     /// Opens a project and connects it with the fixture password.

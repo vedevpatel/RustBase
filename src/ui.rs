@@ -4,11 +4,11 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::supabase::workspace::Link;
-use crate::theme::{Tone, size, text};
+use crate::theme::{Tone, size, space, text};
 
 /// A 16 px outline icon in the current text color.
 pub fn icon(name: IconName) -> Icon {
@@ -65,6 +65,48 @@ pub fn link_status(link: Link) -> (Tone, &'static str) {
 /// `accessibility_label` so it is still announced by name.
 pub fn button_text(label: impl Into<SharedString>) -> Div {
     div().text_size(px(text::BODY)).child(label.into())
+}
+
+/// A state that fills the work area: what is happening or went wrong, and what
+/// to do about it. `lead` is an icon or a spinner. Every state uses this one
+/// layout, so switching between them moves nothing.
+pub fn notice(
+    lead: impl IntoElement,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    extra: Option<SharedString>,
+    actions: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            v_flex()
+                .max_w(px(420.))
+                .px(px(space::XL))
+                .gap(px(space::M))
+                .items_center()
+                .text_center()
+                .child(lead)
+                .child(
+                    div()
+                        .text_size(px(text::DIALOG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.into()),
+                )
+                .child(div().text_color(muted).child(detail.into()))
+                .children(extra.map(|line| {
+                    div()
+                        .text_size(px(text::META))
+                        .text_color(muted)
+                        .child(line)
+                }))
+                .child(actions),
+        )
 }
 
 /// Secondary text: 12 px in the secondary color.

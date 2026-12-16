@@ -34,9 +34,11 @@ use super::management::{ApiError, Discovery, ManagementClient, Project};
 use super::store::{Account, now};
 use super::token::AccessToken;
 use super::workspace::Workspace;
-use crate::postgres::{Endpoint, runtime};
-use crate::theme::text;
+use crate::postgres::{Endpoint, Field, runtime};
+use crate::theme::space;
+use crate::ui::{icon, notice};
 
+mod dialogs;
 #[cfg(feature = "trace")]
 mod fixture;
 #[cfg(feature = "trace")]
@@ -52,17 +54,28 @@ pub enum SupabaseEvent {
     Added(String),
     /// An account was removed, and with it these saved projects.
     AccountRemoved(Vec<String>),
+    /// The user asked to see an account's projects: show this section.
+    ShowProjects,
 }
 
 impl EventEmitter<SupabaseEvent> for SupabasePane {}
 
 enum Mode {
-    /// Entering a token. `replacing` is the account whose token is being
-    /// replaced, or `None` for a new account.
-    SignIn {
-        replacing: Option<String>,
-    },
+    /// No account to browse: the section offers to add one.
+    SignIn,
     Browse,
+}
+
+/// Whether an account's token is in the keychain, found without any network
+/// request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Credential {
+    Checking,
+    Present,
+    /// Not in the keychain: it was deleted, or never saved.
+    Missing,
+    /// The keychain refused to answer.
+    Unreadable,
 }
 
 /// The saved token for the selected account.
@@ -87,6 +100,8 @@ struct AddProject {
     loading: Option<Task<()>>,
     saving: Option<Task<()>>,
     error: Option<String>,
+    /// Fields the form refused before saving anything.
+    field_errors: Vec<(Field, &'static str)>,
 }
 
 impl AddProject {
@@ -103,17 +118,14 @@ impl AddProject {
             loading: None,
             saving: None,
             error: None,
+            field_errors: Vec::new(),
         }
     }
 
-    fn endpoint(&self, cx: &App) -> Result<Endpoint, String> {
-        let port = self
-            .port
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .map_err(|_| "Enter a port from 1 to 65535.".to_string())?;
+    fn endpoint(&self, cx: &App) -> Result<Endpoint, Vec<(Field, &'static str)>> {
+        // Anything that is not a port is reported as port 0, which the
+        // endpoint check already names.
+        let port = self.port.read(cx).value().trim().parse().unwrap_or(0);
         let ca = self.ca_file.read(cx).value();
         let endpoint = Endpoint {
             host: self.host.read(cx).value().trim().to_owned(),
@@ -122,8 +134,23 @@ impl AddProject {
             user: self.user.read(cx).value().to_string(),
             ca_file: (!ca.trim().is_empty()).then(|| PathBuf::from(ca.trim())),
         };
-        endpoint.validate()?;
-        Ok(endpoint)
+        let problems = endpoint.problems();
+        if problems.is_empty() {
+            Ok(endpoint)
+        } else {
+            Err(problems)
+        }
+    }
+
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        match field {
+            Field::Host => &self.host,
+            Field::Port => &self.port,
+            Field::Database => &self.database,
+            Field::User => &self.user,
+            Field::Password => &self.password,
+            Field::CaFile => &self.ca_file,
+        }
     }
 }
 
@@ -144,12 +171,19 @@ pub struct SupabasePane {
     secrets: Rc<AppSecrets>,
     api_base: String,
     mode: Mode,
+    /// The account whose token the dialog is replacing, or `None` for a new
+    /// account.
+    token_target: Option<String>,
     account: Option<String>,
     tokens: HashMap<String, Arc<AccessToken>>,
     token_input: Entity<InputState>,
     search: Entity<InputState>,
     signin_error: Option<String>,
+    /// Checking a token with Supabase. Dismissing the dialog stops it.
     signing_in: Option<Task<()>>,
+    /// Adding the account and saving its token. Nothing dismisses this: the
+    /// account and its token are written together or not at all.
+    persisting: Option<Task<()>>,
     loading_token: Option<Task<()>>,
     refreshing: Option<Task<()>>,
     /// Set while an account is being removed; other account actions wait.
@@ -157,7 +191,17 @@ pub struct SupabasePane {
     add: Option<AddProject>,
     /// Something to tell the user about the last save.
     notice: Option<String>,
-    confirm_remove: bool,
+    /// The notice reports something that did not work.
+    notice_failed: bool,
+    /// Whether each account's token is in the keychain. Looked up when the
+    /// accounts dialog opens; never polled.
+    credentials: HashMap<String, Credential>,
+    checking: Vec<Task<()>>,
+    /// The account the removal dialog is about, and why the last try failed.
+    remove_target: Option<String>,
+    remove_error: Option<String>,
+    /// The dialog on screen, if any.
+    shown: Option<AnyWeakEntity>,
     token_subscription: Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -200,19 +244,26 @@ impl SupabasePane {
             workspace,
             secrets,
             api_base,
-            mode: Mode::SignIn { replacing: None },
+            mode: Mode::SignIn,
+            token_target: None,
             account: None,
             tokens: HashMap::new(),
             token_input,
             search,
             signin_error: None,
             signing_in: None,
+            persisting: None,
             loading_token: None,
             refreshing: None,
             removing: None,
             add: None,
             notice: None,
-            confirm_remove: false,
+            notice_failed: false,
+            credentials: HashMap::new(),
+            checking: Vec::new(),
+            remove_target: None,
+            remove_error: None,
+            shown: None,
             token_subscription,
             _subscriptions: subscriptions,
         };
@@ -267,7 +318,6 @@ impl SupabasePane {
         self.signin_error = None;
         self.add = None;
         self.notice = None;
-        self.confirm_remove = false;
         self.refreshing = None;
         if self.tokens.contains_key(&id) {
             self.refresh(false, cx);
@@ -297,22 +347,26 @@ impl SupabasePane {
         cx.notify();
     }
 
+    /// Shows the signed-out section, for when the last account is gone.
     fn start_sign_in(&mut self, replacing: Option<String>, cx: &mut Context<Self>) {
-        self.mode = Mode::SignIn { replacing };
+        self.mode = Mode::SignIn;
+        self.token_target = replacing;
         self.signin_error = None;
         self.add = None;
         cx.notify();
     }
 
+    /// Recreates the token field, so a token leaves its edit history.
+    pub(super) fn reset_token_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.token_input = cx.new(|cx| token_input(window, cx));
+        self.token_subscription = Self::watch_token_input(&self.token_input, window, cx);
+    }
+
     fn submit_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.signing_in.is_some() || self.removing.is_some() {
+        if self.signing_in.is_some() || self.persisting.is_some() || self.removing.is_some() {
             return;
         }
-        let replacing = match &self.mode {
-            Mode::SignIn { replacing } => replacing.clone(),
-            // A rejected or missing token for the open account.
-            Mode::Browse => self.account.clone(),
-        };
+        let replacing = self.token_target.clone();
         let token = match AccessToken::parse(&self.token_input.read(cx).value()) {
             Ok(token) => Arc::new(token),
             Err(error) => {
@@ -329,16 +383,10 @@ impl SupabasePane {
                 return;
             }
         };
-        // Recreate the field so the token leaves its edit history.
-        self.token_input = cx.new(|cx| token_input(window, cx));
-        self.token_subscription = Self::watch_token_input(&self.token_input, window, cx);
+        self.reset_token_input(window, cx);
         self.signin_error = None;
 
-        let (workspace, secrets, base) = (
-            self.workspace.clone(),
-            self.secrets.clone(),
-            self.api_base.clone(),
-        );
+        let base = self.api_base.clone();
         self.signing_in = Some(cx.spawn_in(window, async move |this, cx| {
             let worker = {
                 let (token, base) = (token.clone(), base.clone());
@@ -347,11 +395,40 @@ impl SupabasePane {
                 )
             };
             let discovered = worker.await.unwrap_or(Err(ApiError::Unreachable));
+            // The check is over. What follows writes the account and its
+            // token, and is handed to a task the dialog cannot cancel.
+            let _ = this.update_in(cx, |pane, window, cx| {
+                pane.signing_in = None;
+                match discovered {
+                    Ok(discovery) => pane.persist_token(discovery, token, replacing, window, cx),
+                    Err(error) => {
+                        let message = accounts::explain(&error);
+                        pane.signin_error = Some(format!("{} {}", message.what, message.next));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Adds the account, if it is new, and saves its token.
+    ///
+    /// The token is kept only if the keychain accepts it: an account that
+    /// cannot sign in again after a restart would be a trap. So a failed save
+    /// takes the new account back out. The dialog cannot be dismissed until
+    /// this settles, so neither half is ever left behind by a cancellation.
+    fn persist_token(
+        &mut self,
+        discovery: Discovery,
+        token: Arc<AccessToken>,
+        replacing: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
+        self.persisting = Some(cx.spawn_in(window, async move |this, cx| {
             let result: Result<String, String> = async {
-                let discovery = discovered.map_err(|error| {
-                    let message = accounts::explain(&error);
-                    format!("{} {}", message.what, message.next)
-                })?;
                 let (account_id, created) = match replacing {
                     Some(id) => (id, false),
                     None => {
@@ -362,8 +439,6 @@ impl SupabasePane {
                         (account.id, true)
                     }
                 };
-                // The token is kept only if the keychain accepts it. An account
-                // that cannot sign in again after a restart would be a trap.
                 if let Err(error) = TokenVault::new(secrets).save(&account_id, &token).await {
                     if created {
                         let _ = workspace
@@ -379,50 +454,48 @@ impl SupabasePane {
                 Ok(account_id)
             }
             .await;
-            let _ = this.update(cx, |pane, cx| {
-                pane.signing_in = None;
+            let _ = this.update_in(cx, |pane, window, cx| {
+                pane.persisting = None;
                 match result {
                     Ok(account_id) => {
                         pane.tokens.insert(account_id.clone(), token);
+                        pane.credentials
+                            .insert(account_id.clone(), Credential::Present);
                         pane.select_account(account_id, cx);
+                        pane.close_dialog(window, cx);
+                        cx.emit(SupabaseEvent::ShowProjects);
                     }
                     Err(message) => pane.signin_error = Some(message),
                 }
                 cx.notify();
             });
         }));
-        cx.notify();
     }
 
-    /// Removes the account, and with it the token saved for it.
+    /// Removes the account the removal dialog is about, and with it the
+    /// token saved for it.
     ///
     /// The token goes first. If the keychain refuses, the account stays, with
-    /// a message, and removing it again retries. The other order would leave a
-    /// token behind with no account to retry from.
-    fn remove_account(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.account.clone() else {
+    /// a message in the dialog, and confirming again retries. The other order
+    /// would leave a token behind with no account to retry from.
+    fn remove_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.remove_target.clone() else {
             return;
         };
         if self.removing.is_some() {
             return;
         }
-        if !self.confirm_remove {
-            self.confirm_remove = true;
-            cx.notify();
-            return;
-        }
         // Nothing started for this account may finish after it is gone: a
         // token read could put the token back, a sign-in could save one.
-        self.confirm_remove = false;
+        self.remove_error = None;
         self.notice = None;
-        self.add = None;
-        self.refreshing = None;
-        self.loading_token = None;
-        let signing_in_here = match &self.mode {
-            Mode::SignIn { replacing } => replacing.as_deref() == Some(id.as_str()),
-            Mode::Browse => true,
-        };
-        if signing_in_here {
+        if self.account.as_deref() == Some(id.as_str()) {
+            self.add = None;
+            self.refreshing = None;
+            self.loading_token = None;
+        }
+        self.checking.clear();
+        if self.token_target.as_deref() == Some(id.as_str()) {
             self.signing_in = None;
         }
         let (workspace, secrets) = (self.workspace.clone(), self.secrets.clone());
@@ -434,44 +507,49 @@ impl SupabasePane {
             .filter(|profile| profile.account_id.as_deref() == Some(id.as_str()))
             .map(|profile| profile.id.clone())
             .collect();
-        self.removing = Some(cx.spawn(async move |this, cx| {
+        self.removing = Some(cx.spawn_in(window, async move |this, cx| {
             let forgotten = TokenVault::new(secrets).forget(&id).await;
             let removed = match &forgotten {
                 Ok(()) => Some(workspace.update(cx, |workspace, _| workspace.remove_account(&id))),
                 Err(_) => None,
             };
-            let _ = this.update(cx, |pane, cx| {
+            let _ = this.update_in(cx, |pane, window, cx| {
                 pane.removing = None;
                 match (forgotten, removed) {
                     (Err(error), _) => {
-                        pane.select_account(id, cx);
-                        pane.notice = Some(format!(
+                        // Account and token both stay; the dialog says so.
+                        pane.remove_error = Some(format!(
                             "{error} The account was not removed and its token is still saved. \
-                             Remove it again to retry."
+                             Try again."
                         ));
                     }
                     (Ok(()), Some(Err(_))) => {
                         // The token is gone but the local record is not, so the
                         // account asks for a new token instead of failing quietly.
                         pane.tokens.remove(&id);
-                        pane.select_account(id, cx);
-                        pane.notice = Some(
+                        pane.credentials.insert(id.clone(), Credential::Missing);
+                        pane.remove_error = Some(
                             "The saved token was deleted, but the account could not be removed \
-                             from local storage. Remove it again to retry."
+                             from local storage. Try again."
                                 .into(),
                         );
                     }
                     (Ok(()), _) => {
                         pane.tokens.remove(&id);
-                        pane.account = None;
+                        pane.credentials.remove(&id);
+                        pane.remove_target = None;
+                        pane.close_dialog(window, cx);
+                        if pane.account.as_deref() == Some(id.as_str()) {
+                            pane.account = None;
+                        }
                         cx.emit(SupabaseEvent::AccountRemoved(projects));
-                        let next = pane
-                            .workspace
-                            .read(cx)
-                            .accounts()
-                            .first()
-                            .map(|account| account.id.clone());
-                        match next {
+                        match pane.account.clone().or_else(|| {
+                            pane.workspace
+                                .read(cx)
+                                .accounts()
+                                .first()
+                                .map(|account| account.id.clone())
+                        }) {
                             Some(next) => pane.select_account(next, cx),
                             None => pane.start_sign_in(None, cx),
                         }
@@ -621,6 +699,7 @@ impl SupabasePane {
             form.error = Some("The access token is not loaded. Enter the address by hand.".into());
         }
         self.add = Some(form);
+        self.open_add_dialog(window, cx);
         cx.notify();
     }
 
@@ -649,10 +728,16 @@ impl SupabasePane {
         if add.saving.is_some() {
             return;
         }
+        add.field_errors.clear();
         let endpoint = match add.endpoint(cx) {
             Ok(endpoint) => endpoint,
-            Err(message) => {
-                add.error = Some(message);
+            Err(problems) => {
+                let first = problems.first().map(|(field, _)| *field);
+                add.field_errors = problems;
+                if let Some(field) = first {
+                    let handle = add.input(field).read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -663,8 +748,12 @@ impl SupabasePane {
             .update(cx, |workspace, _| workspace.save_profile(&profile));
         let saved = match saved {
             Ok(saved) => saved,
-            Err(error) => {
-                add.error = Some(error.to_string());
+            Err(_) => {
+                add.error = Some(
+                    "RustBase could not save this connection to its local storage. Nothing \
+                     was changed. Try again."
+                        .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -679,13 +768,14 @@ impl SupabasePane {
         let user = endpoint.user.clone();
         let write = remember.then(|| cx.write_credentials(&key, &user, &password));
         drop(password);
-        add.saving = Some(cx.spawn(async move |this, cx| {
+        add.saving = Some(cx.spawn_in(window, async move |this, cx| {
             let stored = match write {
                 Some(write) => Some(write.await.is_ok()),
                 None => None,
             };
-            let _ = this.update(cx, |pane, cx| {
+            let _ = this.update_in(cx, |pane, window, cx| {
                 pane.add = None;
+                pane.close_dialog(window, cx);
                 pane.notice = Some(match stored {
                     Some(false) => format!(
                         "Saved {project_name}. The OS keychain could not store the password, so \
@@ -705,105 +795,35 @@ impl SupabasePane {
 
     // ----- drawing -------------------------------------------------------
 
-    fn render_sign_in(&self, replacing: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let busy = self.signing_in.is_some();
-        let has_accounts = !self.workspace.read(cx).accounts().is_empty();
-        let muted = theme.muted_foreground;
-        let (title, button) = if replacing {
-            ("Enter a new access token", "Save token")
-        } else {
-            ("Connect your Supabase account", "Connect")
-        };
-
-        v_flex()
-            .id("supabase-sign-in")
-            .size_full()
-            .overflow_y_scroll()
-            .items_center()
-            .p_8()
-            .child(
-                v_flex()
-                    .w(px(440.))
-                    .max_w_full()
-                    .gap_3()
-                    .child(div().text_size(px(text::DIALOG)).child(title))
-                    .child(div().text_sm().text_color(muted).child(
-                        "RustBase lists your organizations and projects with a personal \
-                             access token. It is kept in your OS keychain and sent only to \
-                             the Supabase API.",
-                    ))
-                    .child(
-                        Input::new(&self.token_input)
-                            .aria_label("Personal access token")
-                            .content_type(InputContentType::Password)
-                            .disabled(busy),
-                    )
-                    .children(
-                        self.signin_error
-                            .clone()
-                            .map(|error| Alert::error("supabase-sign-in-error", error).small()),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("supabase-connect")
-                                    .primary()
-                                    .label(if busy { "Checking…" } else { button })
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|pane, _, window, cx| {
-                                        pane.submit_token(window, cx)
-                                    })),
-                            )
-                            .when(busy, |row| row.child(Spinner::new().small()))
-                            .when(has_accounts || replacing, |row| {
-                                row.child(Button::new("supabase-cancel").label("Cancel").on_click(
-                                    cx.listener(|pane, _, _, cx| {
-                                        match pane.account.clone() {
-                                            Some(id) => pane.select_account(id, cx),
-                                            None => match pane
-                                                .workspace
-                                                .read(cx)
-                                                .accounts()
-                                                .first()
-                                                .map(|account| account.id.clone())
-                                            {
-                                                Some(id) => pane.select_account(id, cx),
-                                                None => cx.notify(),
-                                            },
-                                        }
-                                    }),
-                                ))
-                            }),
-                    )
-                    .child(div().text_xs().text_color(muted).child(
-                        "Create one in the Supabase dashboard under Account, Access Tokens.",
-                    ))
-                    .child(
-                        v_flex()
-                            .mt_4()
-                            .pt_4()
-                            .gap_2()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(div().text_sm().child("Self-hosted or not on Supabase?"))
-                            .child(div().text_xs().text_color(muted).child(
-                                "Connect to any PostgreSQL server directly. No account is needed.",
-                            ))
-                            .child(
-                                h_flex().child(
-                                    Button::new("supabase-open-postgres")
-                                        .small()
-                                        .icon(IconName::Database)
-                                        .label("Connect to PostgreSQL")
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(SupabaseEvent::OpenPostgres)
-                                        })),
-                                ),
-                            ),
-                    ),
-            )
+    /// What the section shows with no account: a way to add one, and the
+    /// way around it for a server that is not on Supabase. The token form
+    /// itself is a dialog.
+    fn render_signed_out(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        notice(
+            icon(IconName::Cloud).size(px(24.)).text_color(muted),
+            "Connect your Supabase account",
+            "A personal access token lets RustBase list your organizations and projects. \
+             Database passwords are entered separately for each project.",
+            None,
+            h_flex()
+                .gap(px(space::S))
+                .child(
+                    Button::new("supabase-connect-open")
+                        .primary()
+                        .label("Connect Supabase…")
+                        .on_click(cx.listener(|pane, _, window, cx| {
+                            pane.sign_in(None, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("supabase-open-postgres")
+                        .icon(IconName::Database)
+                        .label("Connect to PostgreSQL")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SupabaseEvent::OpenPostgres))),
+                ),
+            cx,
+        )
     }
 
     fn render_header(
@@ -854,7 +874,6 @@ impl SupabasePane {
                     )
             })
             .collect();
-        let confirming = self.confirm_remove;
 
         h_flex()
             .h(px(40.))
@@ -872,7 +891,7 @@ impl SupabasePane {
                     .ghost()
                     .icon(IconName::Plus)
                     .tooltip("Add another account")
-                    .on_click(cx.listener(|pane, _, _, cx| pane.start_sign_in(None, cx))),
+                    .on_click(cx.listener(|pane, _, window, cx| pane.sign_in(None, window, cx))),
             )
             .child(div().flex_1())
             .child(div().text_xs().text_color(muted).child(status))
@@ -889,13 +908,12 @@ impl SupabasePane {
                 Button::new("supabase-remove")
                     .small()
                     .ghost()
-                    .label(if confirming {
-                        "Click again to remove"
-                    } else {
-                        "Remove"
-                    })
-                    .when(confirming, |button| button.danger())
-                    .on_click(cx.listener(|pane, _, _, cx| pane.remove_account(cx))),
+                    .label("Remove…")
+                    .on_click(cx.listener(|pane, _, window, cx| {
+                        if let Some(id) = pane.account.clone() {
+                            pane.request_remove(id, window, cx);
+                        }
+                    })),
             )
     }
 
@@ -1105,126 +1123,6 @@ impl SupabasePane {
             )
     }
 
-    fn render_add(&self, add: &AddProject, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let busy = add.saving.is_some();
-        let field = |label: &'static str, input: Input| {
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(label),
-                )
-                .child(input.aria_label(label).small().disabled(busy))
-        };
-
-        v_flex()
-            .id("supabase-add")
-            .w(px(340.))
-            .flex_shrink_0()
-            .h_full()
-            .overflow_y_scroll()
-            .border_l_1()
-            .border_color(theme.border)
-            .p_3()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(add.project.name.clone()),
-                    )
-                    .child(
-                        Button::new("supabase-add-close")
-                            .small()
-                            .ghost()
-                            .icon(IconName::X)
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.add = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(add.project.project_ref.clone()),
-            )
-            .children(add.loading.is_some().then(|| {
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .child(Spinner::new().small())
-                    .child("Looking up the database address…")
-            }))
-            .children(
-                add.error
-                    .clone()
-                    .map(|error| Alert::warning("supabase-add-error", error).small()),
-            )
-            .child(field("Host", Input::new(&add.host)))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(80.)).child(field("Port", Input::new(&add.port))))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(field("Database", Input::new(&add.database))),
-                    ),
-            )
-            .child(field("User", Input::new(&add.user)))
-            .child(field(
-                "Password",
-                Input::new(&add.password).content_type(InputContentType::Password),
-            ))
-            .child(field(
-                "TLS CA certificate path (optional)",
-                Input::new(&add.ca_file),
-            ))
-            .child(
-                Checkbox::new("supabase-remember-password")
-                    .label("Save password in the OS keychain")
-                    .checked(add.remember)
-                    .disabled(busy)
-                    .on_click(cx.listener(|pane, checked: &bool, _, cx| {
-                        if let Some(add) = pane.add.as_mut() {
-                            add.remember = *checked;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("supabase-save-project")
-                            .primary()
-                            .small()
-                            .label(if busy { "Saving…" } else { "Save connection" })
-                            .disabled(busy)
-                            .on_click(cx.listener(|pane, _, window, cx| pane.save_add(window, cx))),
-                    )
-                    .child(
-                        Button::new("supabase-cancel-project")
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.add = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
     fn render_browse(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let Some(id) = self.account.clone() else {
             return div().into_any_element();
@@ -1235,7 +1133,12 @@ impl SupabasePane {
         let needs_token =
             view.problem == Some(Problem::NeedsToken) || self.token_state() == TokenState::Missing;
         let header = self.render_header(&view, cx);
-        let banner = self.render_banner(&view, cx);
+        // The card below says the same thing, so a rejected token has no banner.
+        let banner = if needs_token {
+            None
+        } else {
+            self.render_banner(&view, cx)
+        };
         let rows = self.render_rows(&view, &saved, cx);
 
         v_flex()
@@ -1244,12 +1147,16 @@ impl SupabasePane {
             .child(header)
             .children(banner)
             .children(self.notice.clone().map(|notice| {
-                Alert::success("supabase-notice", notice)
-                    .banner()
-                    .on_close(cx.listener(|pane, _, _, cx| {
-                        pane.notice = None;
-                        cx.notify();
-                    }))
+                if self.notice_failed {
+                    Alert::warning("supabase-notice", notice)
+                } else {
+                    Alert::success("supabase-notice", notice)
+                }
+                .banner()
+                .on_close(cx.listener(|pane, _, _, cx| {
+                    pane.notice = None;
+                    cx.notify();
+                }))
             }))
             .child(if needs_token {
                 self.render_replace_token(cx).into_any_element()
@@ -1278,56 +1185,46 @@ impl SupabasePane {
                             )
                             .child(div().flex_1().min_h_0().child(rows)),
                     )
-                    .children(self.add.as_ref().map(|add| self.render_add(add, cx)))
                     .into_any_element()
             })
             .into_any_element()
     }
 
+    /// The saved token was rejected or is gone. Browsing waits for a new one,
+    /// which is entered in a dialog; the saved list and saved projects stay.
     fn render_replace_token(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let busy = self.signing_in.is_some();
-        v_flex()
-            .p_6()
-            .gap_3()
-            .max_w(px(460.))
-            .child(
-                div()
-                    .text_size(px(text::DIALOG))
-                    .child("Enter a new access token"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("The saved list stays available. Saved connections still work."),
-            )
-            .child(
-                Input::new(&self.token_input)
-                    .aria_label("Personal access token")
-                    .content_type(InputContentType::Password)
-                    .disabled(busy),
-            )
-            .children(
-                self.signin_error
-                    .clone()
-                    .map(|error| Alert::error("supabase-replace-error", error).small()),
-            )
-            .child(
-                Button::new("supabase-replace-token")
-                    .primary()
-                    .label(if busy { "Checking…" } else { "Save token" })
-                    .disabled(busy)
-                    .on_click(cx.listener(|pane, _, window, cx| pane.submit_token(window, cx))),
-            )
+        let id = self.account.clone();
+        let muted = cx.theme().muted_foreground;
+        notice(
+            icon(IconName::TriangleAlert)
+                .size(px(24.))
+                .text_color(cx.theme().warning),
+            "This account needs a new access token",
+            "The saved token was rejected or is no longer in the keychain. The saved list and \
+             your saved connections still work.",
+            Some(
+                match self.token_state() {
+                    TokenState::Missing => "Nothing is saved for this account.",
+                    _ => "",
+                }
+                .into(),
+            ),
+            Button::new("supabase-replace-token")
+                .primary()
+                .label("Enter a new token…")
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    pane.sign_in(id.clone(), window, cx);
+                })),
+            cx,
+        )
+        .text_color(muted)
     }
 }
 
 impl Render for SupabasePane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.mode {
-            Mode::SignIn { replacing } => self
-                .render_sign_in(replacing.is_some(), cx)
-                .into_any_element(),
+            Mode::SignIn => self.render_signed_out(cx).into_any_element(),
             Mode::Browse => self.render_browse(cx).into_any_element(),
         };
         div()

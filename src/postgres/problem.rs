@@ -1,0 +1,301 @@
+//! What each PostgreSQL failure says to the user, apart from how it is drawn.
+//!
+//! Every problem answers three questions: what happened, what to do next, and
+//! whether trying again can help. It also names the form fields it is about,
+//! so the dialog can mark them. The decision about *which* problem it is was
+//! made earlier, from the error's structure (see `ConnectReason`); nothing here
+//! reads a message. Nothing here can carry a password, a connection string or
+//! raw server text, because every string is fixed.
+
+use super::connection::{ConnectReason, ReadKind};
+
+/// A field of the connection form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Host,
+    Port,
+    Database,
+    User,
+    Password,
+    CaFile,
+}
+
+impl Field {
+    /// The label the form shows, and the accessible name of its input.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Host => "Host",
+            Self::Port => "Port",
+            Self::Database => "Database",
+            Self::User => "User",
+            Self::Password => "Password",
+            Self::CaFile => "TLS CA certificate (optional)",
+        }
+    }
+}
+
+/// Whether trying again can help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advice {
+    /// The server or network may recover. The same settings can work later.
+    Retry,
+    /// Change something first. The same settings fail the same way.
+    Edit,
+    /// Either: a typo is as likely as an outage.
+    Either,
+}
+
+/// A connection failure in words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// What happened, as a short sentence ending in a full stop.
+    pub what: &'static str,
+    /// What to do about it.
+    pub next: &'static str,
+    /// The fields to mark, first one gets focus.
+    pub fields: &'static [Field],
+    pub advice: Advice,
+}
+
+pub fn connect_problem(reason: ConnectReason) -> Problem {
+    use Advice::*;
+    use ConnectReason::*;
+    use Field as F;
+    let (what, next, fields, advice): (_, _, &'static [Field], _) = match reason {
+        PasswordRejected => (
+            "Password rejected.",
+            "Check the user and password, then try again.",
+            &[F::Password, F::User],
+            Edit,
+        ),
+        AccessDenied => (
+            "Login refused.",
+            "The role may not exist, or the server's access rules may not allow this user, \
+             database or address. Check the user and database, or ask the server's administrator.",
+            &[F::User, F::Database],
+            Edit,
+        ),
+        PasswordNeeded => (
+            "Password needed.",
+            "Enter the password for this user.",
+            &[F::Password],
+            Edit,
+        ),
+        Credentials => (
+            "Saved password unavailable.",
+            "The OS keychain could not provide it for this user. Enter the password again.",
+            &[F::Password],
+            Edit,
+        ),
+        UnknownDatabase => (
+            "Database not found.",
+            "Check the database name.",
+            &[F::Database],
+            Edit,
+        ),
+        BadAddress => (
+            "Host not found.",
+            "Check the host name for typos and your network connection.",
+            &[F::Host],
+            Either,
+        ),
+        Unreachable => (
+            "Server unreachable.",
+            "Nothing answered at this host and port. Check the address, the port and your \
+             network, then try again.",
+            &[F::Host, F::Port],
+            Retry,
+        ),
+        TimedOut => (
+            "Connection timed out.",
+            "The server did not answer in time. Check the host and port, and that the server \
+             is running, then try again.",
+            &[F::Host, F::Port],
+            Retry,
+        ),
+        DiscoveryTimedOut => (
+            "Connected, but listing tables timed out.",
+            "The database was too slow to list its tables. Try again in a moment.",
+            &[],
+            Retry,
+        ),
+        Tls => (
+            "Server identity not verified.",
+            "The certificate did not verify for this host. Check that the host name matches \
+             the certificate, or choose the CA certificate that signed it.",
+            &[F::Host, F::CaFile],
+            Edit,
+        ),
+        CaFile => (
+            "Certificate file not usable.",
+            "Choose a readable PEM certificate file, or leave the field empty to use the \
+             system trust store.",
+            &[F::CaFile],
+            Edit,
+        ),
+        ServerUnavailable => (
+            "Server unavailable.",
+            "It may be starting, shutting down or out of connections. Wait a moment and try again.",
+            &[],
+            Retry,
+        ),
+        ServerRejected => (
+            "The server refused the connection.",
+            "PostgreSQL returned an error. Check the role's permissions on the server.",
+            &[],
+            Either,
+        ),
+        Internal => (
+            "Something stopped inside RustBase.",
+            "Try again. If it keeps happening, restart RustBase.",
+            &[],
+            Retry,
+        ),
+    };
+    Problem {
+        what,
+        next,
+        fields,
+        advice,
+    }
+}
+
+/// What the work area says when a read did not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadProblem {
+    pub title: &'static str,
+    pub detail: ReadDetail,
+    /// The label of the recovery action.
+    pub action: &'static str,
+}
+
+/// The second line, which for a timeout names the deadline that applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadDetail {
+    TimedOut { seconds: u64 },
+    Lost,
+    Rejected,
+}
+
+impl ReadDetail {
+    pub fn text(self) -> String {
+        match self {
+            Self::TimedOut { seconds } => format!(
+                "The read exceeded {seconds} seconds. Reconnect and retry when the database is ready."
+            ),
+            Self::Lost => "Showing saved table names. Reconnect to read current rows.".into(),
+            Self::Rejected => {
+                "The server refused this read. The connection is still open, so you can pick \
+                 another table or try again."
+                    .into()
+            }
+        }
+    }
+}
+
+pub fn read_problem(kind: ReadKind) -> ReadProblem {
+    match kind {
+        ReadKind::TimedOut { seconds } => ReadProblem {
+            title: "Read timed out",
+            detail: ReadDetail::TimedOut { seconds },
+            action: "Reconnect",
+        },
+        ReadKind::Lost => ReadProblem {
+            title: "Connection lost",
+            detail: ReadDetail::Lost,
+            action: "Reconnect",
+        },
+        ReadKind::Rejected => ReadProblem {
+            title: "Could not read this table",
+            detail: ReadDetail::Rejected,
+            action: "Try again",
+        },
+    }
+}
+
+/// Whether a failure ends the session by itself: only a rejected read leaves
+/// the connection open.
+pub fn read_ends_session(kind: ReadKind) -> bool {
+    !matches!(kind, ReadKind::Rejected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REASONS: [ConnectReason; 14] = [
+        ConnectReason::PasswordRejected,
+        ConnectReason::AccessDenied,
+        ConnectReason::PasswordNeeded,
+        ConnectReason::Credentials,
+        ConnectReason::UnknownDatabase,
+        ConnectReason::BadAddress,
+        ConnectReason::Unreachable,
+        ConnectReason::TimedOut,
+        ConnectReason::DiscoveryTimedOut,
+        ConnectReason::Tls,
+        ConnectReason::CaFile,
+        ConnectReason::ServerUnavailable,
+        ConnectReason::ServerRejected,
+        ConnectReason::Internal,
+    ];
+
+    #[test]
+    fn every_reason_says_what_happened_and_what_to_do() {
+        for reason in REASONS {
+            let problem = connect_problem(reason);
+            assert!(problem.what.ends_with('.'), "{reason:?}");
+            assert!(problem.next.len() > 10, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn credential_and_configuration_problems_never_invite_a_blind_retry() {
+        // Retrying a rejected password or a failed certificate check only
+        // risks locking the role. These must ask for an edit.
+        for reason in [
+            ConnectReason::PasswordRejected,
+            ConnectReason::AccessDenied,
+            ConnectReason::PasswordNeeded,
+            ConnectReason::Credentials,
+            ConnectReason::UnknownDatabase,
+            ConnectReason::Tls,
+            ConnectReason::CaFile,
+        ] {
+            let problem = connect_problem(reason);
+            assert_eq!(problem.advice, Advice::Edit, "{reason:?}");
+            assert!(!problem.fields.is_empty(), "{reason:?} names no field");
+        }
+    }
+
+    #[test]
+    fn retryable_problems_are_network_failures() {
+        for reason in [
+            ConnectReason::Unreachable,
+            ConnectReason::TimedOut,
+            ConnectReason::DiscoveryTimedOut,
+            ConnectReason::ServerUnavailable,
+        ] {
+            assert_eq!(connect_problem(reason).advice, Advice::Retry, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_timeout_is_not_reported_as_an_unreachable_server() {
+        let timeout = read_problem(ReadKind::TimedOut { seconds: 8 });
+        let lost = read_problem(ReadKind::Lost);
+        assert_eq!(timeout.title, "Read timed out");
+        assert!(timeout.detail.text().contains("8 seconds"));
+        assert!(!timeout.detail.text().to_lowercase().contains("reach"));
+        assert_ne!(timeout, lost);
+        assert_eq!(lost.title, "Connection lost");
+        assert!(lost.detail.text().contains("saved table names"));
+    }
+
+    #[test]
+    fn only_a_rejected_read_keeps_the_session() {
+        assert!(read_ends_session(ReadKind::TimedOut { seconds: 8 }));
+        assert!(read_ends_session(ReadKind::Lost));
+        assert!(!read_ends_session(ReadKind::Rejected));
+    }
+}

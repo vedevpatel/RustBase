@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use super::{Mode, SupabasePane, TokenState};
+use super::dialogs;
+use super::{Credential, Mode, SupabasePane, TokenState};
 use crate::app::RustBase;
 use crate::postgres::{Endpoint, PostgresPane};
 use crate::supabase::cache::Problem;
@@ -158,9 +159,302 @@ impl Fixture {
             pane.submit_token(window, cx);
         })?;
         self.wait_for(cx, "the token check to finish", |pane, _| {
-            pane.signing_in.is_none().then_some(())
+            (pane.signing_in.is_none() && pane.persisting.is_none()).then_some(())
         })
         .await
+    }
+
+    /// Enters a token through the dialog, as a person does, and presses
+    /// Connect. Opens the dialog first if it is not up.
+    fn submit_in_dialog(&self, cx: &mut AsyncApp, token: &str) -> Result<(), String> {
+        self.update(cx, |pane, window, cx| {
+            if !pane.dialog_open() {
+                pane.sign_in(None, window, cx);
+            }
+            pane.token_input
+                .update(cx, |input, cx| input.set_value(token, window, cx));
+            pane.submit_token(window, cx);
+        })
+    }
+
+    /// Cancellation while a token is being checked, and while the account and
+    /// token are being written. The first stops cleanly; the second waits.
+    async fn sign_in_cancellation(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let token = format!("sbp_{}", "e5".repeat(20));
+        self.api.set("/v1/organizations", organizations());
+
+        // Cancelled during discovery: nothing is added, even when the reply
+        // arrives afterwards. The typed token does not survive the dismissal.
+        self.api.set(
+            "/v1/organizations",
+            organizations().delayed(Duration::from_millis(700)),
+        );
+        self.submit_in_dialog(cx, &token)?;
+        self.wait_for(cx, "the check to start", |pane, _| {
+            pane.signing_in.is_some().then_some(())
+        })
+        .await?;
+        let before = self.update(cx, |pane, _, _| pane.token_input.entity_id())?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let (open, busy, field) = self.update(cx, |pane, _, cx| {
+            (
+                pane.dialog_open(),
+                pane.signing_in.is_some() || pane.persisting.is_some(),
+                (
+                    pane.token_input.entity_id(),
+                    pane.token_input.read(cx).value().to_string(),
+                ),
+            )
+        })?;
+        if open || busy {
+            return Err("Escape must cancel a check in flight and close the dialog.".into());
+        }
+        if field.0 == before || !field.1.is_empty() {
+            return Err("Dismissing the dialog must recreate an empty token field.".into());
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(900))
+            .await;
+        if self.accounts(cx)? != 0 || !self.update(cx, |pane, _, _| memory_keys(pane).is_empty())? {
+            return Err("A check cancelled during discovery still added an account.".into());
+        }
+        self.api.set("/v1/organizations", organizations());
+
+        // A keychain that is slow and then refuses: dismissing waits for it,
+        // and the account that was being added is taken back out.
+        set_hold(self, cx, true)?;
+        self.submit_in_dialog(cx, &token)?;
+        self.wait_for(cx, "the token to be written", |pane, _| {
+            pane.persisting.is_some().then_some(())
+        })
+        .await?;
+        self.refuse_dismissal(cx).await?;
+        set_unavailable(self, cx, true)?;
+        set_hold(self, cx, false)?;
+        self.wait_for(cx, "the write to fail", |pane, _| {
+            pane.persisting.is_none().then_some(())
+        })
+        .await?;
+        set_unavailable(self, cx, false)?;
+        let error = self.error(cx)?.ok_or("A refused write showed no error.")?;
+        if !error.contains("not saved")
+            || self.accounts(cx)? != 0
+            || !self.update(cx, |pane, _, _| memory_keys(pane).is_empty())?
+            || !self.dialog_open(cx)?
+        {
+            return Err(format!(
+                "A refused write left an account or closed the dialog: {error}"
+            ));
+        }
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if self.dialog_open(cx)? {
+            return Err("Escape must close the dialog once nothing is being written.".into());
+        }
+
+        // A keychain that is slow and then accepts: the dialog waits, then
+        // closes on the finished account, which has its token.
+        set_hold(self, cx, true)?;
+        self.submit_in_dialog(cx, &token)?;
+        self.wait_for(cx, "the token to be written", |pane, _| {
+            pane.persisting.is_some().then_some(())
+        })
+        .await?;
+        self.refuse_dismissal(cx).await?;
+        self.snap(cx, "14-token-saving").await?;
+        set_hold(self, cx, false)?;
+        self.wait_for(cx, "the account to finish", |pane, _| {
+            pane.persisting.is_none().then_some(())
+        })
+        .await?;
+        self.settle(cx).await;
+        let keys = self.update(cx, |pane, _, _| memory_keys(pane).len())?;
+        if self.accounts(cx)? != 1 || keys != 1 || self.dialog_open(cx)? {
+            return Err(format!(
+                "A delayed write must end with one account and its token and a closed dialog: \
+                 accounts {}, tokens {keys}",
+                self.accounts(cx)?
+            ));
+        }
+        // The steps after this one sign in themselves.
+        self.remove_selected(cx)?;
+        self.wait_for(cx, "the account to be removed", |pane, cx| {
+            (pane.removing.is_none() && pane.workspace.read(cx).accounts().is_empty()).then_some(())
+        })
+        .await?;
+        self.settle(cx).await;
+        Ok(())
+    }
+
+    /// While the account and token are being written, neither Escape nor
+    /// Cancel may close the dialog or stop the write.
+    async fn refuse_dismissal(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let (accounts, keys) = (
+            self.accounts(cx)?,
+            self.update(cx, |pane, _, _| memory_keys(pane).len())?,
+        );
+        if accounts != 1 || keys != 0 {
+            return Err(format!(
+                "While writing, expected the account and no token yet: {accounts}, {keys}."
+            ));
+        }
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let refused = self.update(cx, |pane, window, cx| {
+            !pane.cancel_sign_in(window, cx) && pane.persisting.is_some() && pane.dialog_open()
+        })?;
+        if !refused || !self.dialog_open(cx)? {
+            return Err("Dismissing the dialog stopped a write in flight.".into());
+        }
+        Ok(())
+    }
+
+    /// Saves screenshots of this window (and only this window) at both sizes,
+    /// when `RUSTBASE_GALLERY_DIR` is set. Otherwise does nothing.
+    async fn snap(&self, cx: &mut AsyncApp, name: &str) -> Result<(), String> {
+        let Ok(dir) = std::env::var("RUSTBASE_GALLERY_DIR") else {
+            return Ok(());
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for (width, height, tag) in [(1280., 800., "1280"), (900., 600., "900")] {
+            cx.update_window(self.window, |_, window, _| {
+                window.resize(size(px(width), px(height)));
+            })
+            .map_err(|_| "The window closed.".to_string())?;
+            for _ in 0..4 {
+                cx.update_window(self.window, |_, window, _| window.refresh())
+                    .map_err(|_| "The window closed.".to_string())?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+            crate::app::capture_window(&dir.join(format!("{tag}-{name}.png")))?;
+        }
+        cx.update_window(self.window, |_, window, _| {
+            window.resize(size(px(1280.), px(800.)));
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    fn dialog_open(&self, cx: &mut AsyncApp) -> Result<bool, String> {
+        cx.update_window(self.window, |_, window, cx| {
+            crate::dialog::is_open(window, cx)
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    fn press(&self, cx: &mut AsyncApp, key: &'static str) -> Result<(), String> {
+        let keystroke = Keystroke::parse(key).map_err(|e| e.to_string())?;
+        cx.update_window(self.window, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        })
+        .map_err(|_| "The window closed.".to_string())
+    }
+
+    async fn settle(&self, cx: &mut AsyncApp) {
+        cx.background_executor()
+            .timer(Duration::from_millis(250))
+            .await;
+    }
+
+    /// The account dialogs while the saved token is being rejected by the
+    /// server: what each says, that asking never deletes, and that backing
+    /// out leaves everything as it was.
+    async fn dialogs_while_expired(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        // The screenshot is of the project list, whatever was showing before.
+        self.update(cx, |_, _, cx| cx.emit(super::SupabaseEvent::ShowProjects))?;
+        self.settle(cx).await;
+        self.snap(cx, "09-expired-token").await?;
+        // The account list says what is wrong, with no request of its own.
+        let requests = self.api.requests().len();
+        self.update(cx, |pane, window, cx| pane.open_accounts(window, cx))?;
+        self.settle(cx).await;
+        if !self.dialog_open(cx)? {
+            return Err("The accounts dialog did not open.".into());
+        }
+        let standing = self.update(cx, |pane, _, cx| {
+            let id = pane.account.clone().unwrap();
+            (
+                pane.credential(&id),
+                dialogs::standing(&pane.cache(cx).view::<Discovery>(&id)),
+            )
+        })?;
+        if standing.0 != Credential::Present
+            || !standing
+                .1
+                .as_ref()
+                .is_some_and(|(text, bad)| *bad && text.contains("rejected"))
+        {
+            return Err(format!(
+                "The account list misreported an expired token: {standing:?}"
+            ));
+        }
+        self.snap(cx, "10-accounts").await?;
+        self.settle(cx).await;
+        if self.api.requests().len() != requests {
+            return Err("Opening the account list made a network request.".into());
+        }
+
+        // Asking to remove deletes nothing; Cancel is where focus starts, so
+        // Enter backs out and brings the list back.
+        let id = self.update(cx, |pane, _, _| pane.account.clone().unwrap())?;
+        self.update(cx, |pane, window, cx| pane.request_remove(id, window, cx))?;
+        self.settle(cx).await;
+        self.snap(cx, "11-remove-confirmation").await?;
+        self.press(cx, "enter")?;
+        self.settle(cx).await;
+        let after = self.update(cx, |pane, _, cx| {
+            (
+                pane.workspace.read(cx).accounts().len(),
+                memory_keys(pane).len(),
+                pane.remove_target.is_some(),
+                pane.removing.is_some(),
+                pane.dialog_open(),
+            )
+        })?;
+        if after != (1, 1, false, false, true) {
+            return Err(format!(
+                "Enter on the removal dialog did not back out: {after:?}"
+            ));
+        }
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if self.dialog_open(cx)? {
+            return Err("Escape did not close the accounts dialog.".into());
+        }
+
+        // The token dialog: nothing is added by dismissing it.
+        self.update(cx, |pane, window, cx| pane.sign_in(None, window, cx))?;
+        self.settle(cx).await;
+        self.snap(cx, "12-connect-supabase").await?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        let (open, accounts) = (self.dialog_open(cx)?, self.accounts(cx)?);
+        if open || accounts != 1 || self.update(cx, |pane, _, _| pane.signing_in.is_some())? {
+            return Err("Dismissing the token dialog changed something.".into());
+        }
+        Ok(())
+    }
+
+    /// Removes the open account the way a person does: ask, then confirm.
+    /// Nothing is deleted until the confirmation, which this checks.
+    fn remove_selected(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let before = self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone().expect("an account is open");
+            pane.request_remove(id, window, cx);
+            (
+                pane.workspace.read(cx).accounts().len(),
+                memory_keys(pane).len(),
+                pane.removing.is_some(),
+                pane.dialog_open(),
+            )
+        })?;
+        if before.2 || !before.3 {
+            return Err(format!("Asking to remove started a removal: {before:?}"));
+        }
+        self.update(cx, |pane, window, cx| pane.remove_account(window, cx))
     }
 
     fn error(&self, cx: &mut AsyncApp) -> Result<Option<String>, String> {
@@ -189,7 +483,7 @@ impl Fixture {
         let good = format!("sbp_{}", "c3".repeat(20));
 
         // A new install starts at sign-in.
-        if !self.update(cx, |pane, _, _| matches!(pane.mode, Mode::SignIn { .. }))? {
+        if !self.update(cx, |pane, _, _| matches!(pane.mode, Mode::SignIn))? {
             return Err("A fresh install did not start at sign-in.".into());
         }
 
@@ -221,6 +515,10 @@ impl Fixture {
             return Err("A failed sign-in stored a token.".into());
         }
 
+        // Dismissing sign-in is safe while a token is checked, and waits while
+        // the account and token are written.
+        self.sign_in_cancellation(cx).await?;
+
         // A good token creates the account and shows the list.
         self.api.set("/v1/organizations", organizations());
         self.submit(cx, &good).await?;
@@ -233,6 +531,7 @@ impl Fixture {
             (projects == 3 && matches!(pane.mode, Mode::Browse)).then_some(())
         })
         .await?;
+        self.snap(cx, "08-project-discovery").await?;
         let sent = self
             .api
             .requests()
@@ -285,6 +584,45 @@ impl Fixture {
             (add.loading.is_none() && add.host.read(cx).value() == "localhost").then_some(())
         })
         .await?;
+        // Dismissing the add dialog drops what was typed, the password
+        // included, and the next one starts from a new field.
+        let typed = self.update(cx, |pane, window, cx| {
+            let add = pane.add.as_ref().unwrap();
+            add.password
+                .update(cx, |input, cx| input.set_value("pw-typed", window, cx));
+            add.password.entity_id()
+        })?;
+        self.press(cx, "escape")?;
+        self.settle(cx).await;
+        if self.update(cx, |pane, _, _| pane.add.is_some())? || self.dialog_open(cx)? {
+            return Err("Escape must close the add dialog and drop its form.".into());
+        }
+        self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone().unwrap();
+            let discovery = pane.cache(cx).view::<Discovery>(&id).value.unwrap();
+            let project = discovery
+                .projects
+                .iter()
+                .find(|project| project.project_ref == CCC)
+                .cloned()
+                .unwrap();
+            pane.open_add(project, window, cx);
+        })?;
+        self.wait_for(cx, "the database address", |pane, cx| {
+            let add = pane.add.as_ref()?;
+            (add.loading.is_none() && add.host.read(cx).value() == "localhost").then_some(())
+        })
+        .await?;
+        let (fresh, text) = self.update(cx, |pane, _, cx| {
+            let add = pane.add.as_ref().unwrap();
+            (
+                add.password.entity_id(),
+                add.password.read(cx).value().to_string(),
+            )
+        })?;
+        if fresh == typed || !text.is_empty() {
+            return Err("A reopened add dialog must have a new, empty password field.".into());
+        }
         // For taking screenshots: keep the window as it is for a while.
         if let Some(seconds) = std::env::var("RUSTBASE_FIXTURE_HOLD")
             .ok()
@@ -351,8 +689,14 @@ impl Fixture {
             (view.problem == Some(Problem::NeedsToken) && view.value.is_some()).then_some(())
         })
         .await?;
+        self.dialogs_while_expired(cx).await?;
         self.api.set("/v1/organizations", organizations());
         let renewed = format!("sbp_{}", "d4".repeat(20));
+        // The replacement goes through the dialog, for the open account.
+        self.update(cx, |pane, window, cx| {
+            let id = pane.account.clone();
+            pane.sign_in(id, window, cx);
+        })?;
         self.submit(cx, &renewed).await?;
         self.wait_for(cx, "the renewed token", |pane, cx| {
             let id = pane.account.clone()?;
@@ -382,17 +726,16 @@ impl Fixture {
         // A keychain that refuses to delete the token keeps the account, says
         // why, and removing again retries.
         set_fail_delete(self, cx, true)?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         let notice = self
             .wait_for(cx, "the keychain failure notice", |pane, _| {
                 pane.removing
                     .is_none()
-                    .then(|| pane.notice.clone())
+                    .then(|| pane.remove_error.clone())
                     .flatten()
             })
             .await?;
+        self.snap(cx, "13-removal-keychain-failure").await?;
         let kept = self.update(cx, |pane, _, cx| {
             (
                 pane.workspace.read(cx).accounts().len(),
@@ -407,16 +750,14 @@ impl Fixture {
             ));
         }
         set_fail_delete(self, cx, false)?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         self.wait_for(cx, "the account to be removed", |pane, cx| {
             let workspace = pane.workspace.read(cx);
             (workspace.accounts().is_empty()
                 && workspace.profiles().is_empty()
                 && memory_keys(pane).is_empty()
                 && pane.notice.is_none()
-                && matches!(pane.mode, Mode::SignIn { .. }))
+                && matches!(pane.mode, Mode::SignIn))
             .then_some(())
         })
         .await?;
@@ -439,14 +780,12 @@ impl Fixture {
             pane.refreshing.is_some().then_some(())
         })
         .await?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         self.wait_for(cx, "the removal during a refresh", |pane, cx| {
             let workspace = pane.workspace.read(cx);
             (workspace.accounts().is_empty()
                 && memory_keys(pane).is_empty()
-                && matches!(pane.mode, Mode::SignIn { .. }))
+                && matches!(pane.mode, Mode::SignIn))
             .then_some(())
         })
         .await?;
@@ -515,7 +854,7 @@ impl Fixture {
         // Two accounts.
         let mut accounts = Vec::new();
         for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.start_sign_in(None, cx))?;
+            self.update(cx, |pane, window, cx| pane.sign_in(None, window, cx))?;
             self.submit(cx, good).await?;
             let id = self
                 .wait_for(cx, "a signed-in account", |pane, _| {
@@ -572,9 +911,7 @@ impl Fixture {
         self.update(cx, |pane, _, cx| {
             pane.select_account(first.clone(), cx);
         })?;
-        for _ in 0..2 {
-            self.update(cx, |pane, _, cx| pane.remove_account(cx))?;
-        }
+        self.remove_selected(cx)?;
         self.wait_for(cx, "the first account to be removed", |pane, cx| {
             let workspace = pane.workspace.read(cx);
             (workspace
@@ -665,6 +1002,26 @@ fn set_fail_delete(fixture: &Fixture, cx: &mut AsyncApp, fail: bool) -> Result<(
             memory
                 .fail_delete
                 .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+}
+
+fn set_hold(fixture: &Fixture, cx: &mut AsyncApp, hold: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .hold_write
+                .store(hold, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+}
+
+fn set_unavailable(fixture: &Fixture, cx: &mut AsyncApp, unavailable: bool) -> Result<(), String> {
+    fixture.update(cx, |pane, _, _| {
+        if let AppSecrets::Memory(memory) = &*pane.secrets {
+            memory
+                .unavailable
+                .store(unavailable, std::sync::atomic::Ordering::SeqCst);
         }
     })
 }

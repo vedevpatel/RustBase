@@ -15,7 +15,7 @@ use gpui_kit::*;
 use crate::grid::{GridConfig, GridPane};
 use crate::launch::{Launch, LaunchEvent};
 use crate::layout::{Mode, SidebarState};
-use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane, bind_catalog_keys};
+use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane, bind_catalog_keys, stop_label};
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
 use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
@@ -23,6 +23,7 @@ use crate::supabase::management::Discovery;
 use crate::supabase::pane::{SupabaseEvent, SupabasePane};
 use crate::supabase::store::{Profile, Store};
 use crate::supabase::switcher::entries;
+use crate::supabase::workspace::Link;
 use crate::supabase::workspace::{OpenProjects, Workspace};
 use crate::switcher::{Switcher, SwitcherEvent};
 use crate::theme::{Tone, size, space, text};
@@ -33,8 +34,11 @@ mod fixture;
 #[cfg(feature = "trace")]
 pub use fixture::{
     run as run_shell_fixture, run_bench as run_catalog_bench, run_catalog as run_catalog_fixture,
-    run_gallery as run_catalog_gallery,
+    run_connection as run_connection_fixture, run_gallery as run_catalog_gallery,
 };
+
+#[cfg(feature = "trace")]
+pub(crate) use fixture::capture_window;
 
 const CONTEXT: &str = "RustBase";
 /// The key context of the sidebar drawer, so Escape closes it.
@@ -276,10 +280,8 @@ impl RustBase {
                 window,
                 |this, _, event: &LaunchEvent, window, cx| match event {
                     LaunchEvent::Open(id) => this.switch_project(id, window, cx),
-                    LaunchEvent::ConnectSupabase => this.show_supabase(cx),
-                    LaunchEvent::ConnectPostgres => {
-                        this.show_postgres(window, cx);
-                    }
+                    LaunchEvent::ConnectSupabase => this.connect_supabase(window, cx),
+                    LaunchEvent::ConnectPostgres => this.connect_postgres(window, cx),
                 },
             )
             .detach();
@@ -345,6 +347,38 @@ impl RustBase {
         self.show(Screen::Supabase, cx);
     }
 
+    /// "Connect Supabase": the project list for a known account, or the
+    /// token dialog for a first one.
+    fn connect_supabase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_supabase(cx);
+        self.ensure_supabase(window, cx);
+        if self.workspace.read(cx).accounts().is_empty()
+            && let Some(pane) = self.supabase.clone()
+        {
+            pane.update(cx, |pane, cx| pane.sign_in(None, window, cx));
+        }
+    }
+
+    /// The account list, over whatever is on screen.
+    fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_supabase(window, cx);
+        if let Some(pane) = self.supabase.clone() {
+            pane.update(cx, |pane, cx| pane.open_accounts(window, cx));
+        }
+    }
+
+    /// Opens the PostgreSQL connection dialog over whatever is on screen. A
+    /// manual connection that is already live is shown instead.
+    fn connect_postgres(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.ensure_postgres(window, cx);
+        if pane.read(cx).is_connected() {
+            self.show(Screen::Postgres, cx);
+        } else {
+            pane.update(cx, |pane, cx| pane.open_connect_dialog(window, cx));
+        }
+    }
+
+    #[cfg(feature = "trace")]
     fn show_postgres(
         &mut self,
         window: &mut Window,
@@ -374,6 +408,8 @@ impl RustBase {
                 }
                 PaneEvent::PageSettled(grid) => this.page_settled(pane, grid, window, cx),
                 PaneEvent::CatalogDismissed => this.catalog_dismissed(window, cx),
+                // The connection the dialog was opened for is up: show it.
+                PaneEvent::Link(Link::Online) => this.show(Screen::Postgres, cx),
                 _ => {}
             },
         )
@@ -391,15 +427,45 @@ impl RustBase {
 
     /// Keeps a manual connection as a project without an account, so
     /// self-hosted servers appear in the switcher beside Supabase projects.
-    fn save_manual_connection(&mut self, endpoint: &Endpoint, cx: &mut Context<Self>) {
+    fn save_manual_connection(
+        &mut self,
+        endpoint: &Endpoint,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let profile = Profile::new(None, None, &endpoint.host, endpoint);
-        if let Err(error) = self
+        match self
             .workspace
             .update(cx, |workspace, _| workspace.save_profile(&profile))
         {
-            self.notice = Some(format!("Could not save the connection: {error}"));
-            cx.notify();
+            Ok(saved) => {
+                self.sync_link(&saved.id, cx);
+                Some(saved.id)
+            }
+            Err(error) => {
+                self.notice = Some(format!("Could not save the connection: {error}"));
+                cx.notify();
+                None
+            }
         }
+    }
+
+    /// Saving a connection that is already a project updates that project,
+    /// and the workspace starts its link over. If the project is open, its
+    /// pane still holds the real state (a session, or a password it is
+    /// waiting for), so the header must follow the pane, not the reset.
+    fn sync_link(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let Some(link) = self
+            .project_pane(profile_id)
+            .map(|pane| pane.read(cx).link())
+        else {
+            return;
+        };
+        self.workspace.update(cx, |workspace, _| {
+            if let Some(slot) = workspace.link_mut(profile_id) {
+                *slot = link;
+            }
+        });
+        cx.notify();
     }
 
     fn ensure_supabase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -420,10 +486,12 @@ impl RustBase {
             &pane,
             window,
             |this, _, event: &SupabaseEvent, window, cx| match event {
-                SupabaseEvent::OpenPostgres => {
-                    this.show_postgres(window, cx);
+                SupabaseEvent::OpenPostgres => this.connect_postgres(window, cx),
+                SupabaseEvent::ShowProjects => this.show_supabase(cx),
+                SupabaseEvent::Added(profile_id) => {
+                    this.sync_link(profile_id, cx);
+                    this.switch_project(profile_id, window, cx)
                 }
-                SupabaseEvent::Added(profile_id) => this.switch_project(profile_id, window, cx),
                 SupabaseEvent::AccountRemoved(profiles) => this.remove_projects(profiles, cx),
             },
         )
@@ -961,7 +1029,7 @@ impl RustBase {
             .ghost()
             .px(px(space::S))
             .accessibility_label("Accounts")
-            .on_click(cx.listener(|this, _, _, cx| this.show_supabase(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_accounts(window, cx)))
             .child(
                 h_flex()
                     .gap(px(space::S))
@@ -1160,12 +1228,9 @@ impl RustBase {
             .when(status.can_disconnect, |bar| {
                 let pane = pane.clone();
                 bar.child(
-                    action(
-                        "disconnect-postgres",
-                        if status.busy { "Cancel" } else { "Disconnect" },
-                        true,
-                    )
-                    .on_click(move |_, _, cx| pane.update(cx, |pane, cx| pane.close_session(cx))),
+                    action("disconnect-postgres", stop_label(status.connecting), true).on_click(
+                        move |_, _, cx| pane.update(cx, |pane, cx| pane.close_session(cx)),
+                    ),
                 )
             })
             .child(refresh)
@@ -1338,25 +1403,40 @@ impl Render for RustBase {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                if this.browser_pane(cx).is_some() {
+                if !crate::dialog::is_open(window, cx) && this.browser_pane(cx).is_some() {
                     this.toggle_sidebar(window, cx);
                 }
             }))
+            // Behind a dialog nothing reacts to shortcuts: typing in a field
+            // must never open the switcher or change project.
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
-                this.open_switcher(window, cx);
+                if !crate::dialog::is_open(window, cx) {
+                    this.open_switcher(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusCatalogSearch, window, cx| {
-                this.focus_catalog_search(window, cx);
+                if !crate::dialog::is_open(window, cx) {
+                    this.focus_catalog_search(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| {
+                if crate::dialog::is_open(window, cx) {
+                    return;
+                }
                 let next = this.workspace.read(cx).next_after_active();
                 if let Some(id) = next {
                     this.switch_project(&id, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ConnectSupabase, _, cx| this.show_supabase(cx)))
+            .on_action(cx.listener(|this, _: &ConnectSupabase, window, cx| {
+                if !crate::dialog::is_open(window, cx) {
+                    this.connect_supabase(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ConnectPostgres, window, cx| {
-                this.show_postgres(window, cx);
+                if !crate::dialog::is_open(window, cx) {
+                    this.connect_postgres(window, cx);
+                }
             }))
             .size_full()
             .bg(theme.background)

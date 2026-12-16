@@ -114,6 +114,28 @@ pub mod memory {
         pub unavailable: std::sync::atomic::AtomicBool,
         /// Only deletion fails, as when the keychain refuses to remove an item.
         pub fail_delete: std::sync::atomic::AtomicBool,
+        /// Writes wait while this is set, as a slow keychain does. A write
+        /// that resumes afterwards still sees `unavailable`.
+        pub hold_write: std::sync::atomic::AtomicBool,
+    }
+
+    /// Gives other tasks a turn, and asks to be polled again.
+    struct Yield(bool);
+
+    impl std::future::Future for Yield {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.0 {
+                return std::task::Poll::Ready(());
+            }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
     }
 
     impl MemorySecrets {
@@ -142,6 +164,9 @@ pub mod memory {
         }
 
         async fn write(&self, key: &str, owner: &str, secret: &[u8]) -> Result<(), SecretError> {
+            while self.hold_write.load(std::sync::atomic::Ordering::SeqCst) {
+                Yield(false).await;
+            }
             self.check()?;
             self.entries
                 .lock()
