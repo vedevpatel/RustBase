@@ -593,8 +593,15 @@ impl ReadConnection {
         .await;
         match supervised {
             Supervised::Ran(result) => {
-                guard.cancel_on_drop = false;
-                guard.keep = !result.as_ref().is_err_and(|error| error.reconnect);
+                let closed = result.as_ref().is_err_and(|error| error.reconnect);
+                // A read that ended with an answer from the server, rows or
+                // error, has no statement left running. One that failed
+                // because the connection closed under it (as when the
+                // session is dropped before its read is) may still be
+                // running on the server, which never saw the close: it keeps
+                // its one teardown cancel.
+                guard.cancel_on_drop = closed;
+                guard.keep = !closed;
                 result
             }
             Supervised::Stopped {
