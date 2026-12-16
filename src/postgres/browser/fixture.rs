@@ -106,7 +106,7 @@ impl Fixture {
             pane.connect(window, cx);
         })?;
 
-        let (generation, payloads, wide) = self
+        let (payloads, wide) = self
             .wait_for(cx, "the first catalog", |pane, _| {
                 let session = pane.session.as_ref()?;
                 let payloads = session
@@ -117,7 +117,7 @@ impl Fixture {
                     .tables
                     .iter()
                     .position(|table| table.label() == "Demo Space.Wide")?;
-                Some((pane.generation, payloads, wide))
+                Some((payloads, wide))
             })
             .await?;
         sample_footprint("postgres footprint catalog");
@@ -169,13 +169,14 @@ impl Fixture {
         .map_err(|_| "Fixture read worker stopped.")?
         .map_err(|error| error.message)?;
 
-        let cleared = self.update(cx, |pane, window, cx| {
+        let (first_read, cleared) = self.update(cx, |pane, window, cx| {
             pane.load_page(wide, 50, window, cx);
+            let first_read = pane.reads.active();
             pane.disconnect(cx);
             let cleared = pane.session.is_none()
                 && pane.page.is_none()
                 && pane.selected_table.is_none()
-                && pane.pending.is_none();
+                && !pane.busy();
             pane.form
                 .user
                 .update(cx, |state, cx| state.set_value(other, window, cx));
@@ -183,14 +184,19 @@ impl Fixture {
                 .password
                 .update(cx, |state, cx| state.set_value(password, window, cx));
             pane.connect(window, cx);
-            pane.finish_page(
-                generation,
-                Err(ReadError::disconnected("stale error")),
-                window,
-                cx,
-            );
-            cleared && pane.pending.is_some() && pane.error.is_none()
+            (first_read, cleared)
         })?;
+        let first_read = first_read.ok_or("A page read did not start.")?;
+        let cleared = cleared
+            && self.update(cx, |pane, window, cx| {
+                pane.complete_read(
+                    first_read,
+                    Err(ReadError::disconnected("stale error")),
+                    window,
+                    cx,
+                );
+                pane.connecting.is_some() && pane.error.is_none()
+            })?;
         if !cleared {
             return Err("A disconnected session affected the next connection attempt.".into());
         }
@@ -207,7 +213,7 @@ impl Fixture {
         self.wait_for_cell(cx, 0, 1, "second role only").await?;
         let unchanged = self.update(cx, |pane, window, cx| {
             let previous = pane.page.as_ref().map(|page| page.grid.entity_id());
-            pane.finish_page(generation, Ok(stale), window, cx);
+            pane.complete_read(first_read, Ok(stale), window, cx);
             previous == pane.page.as_ref().map(|page| page.grid.entity_id()) && pane.error.is_none()
         })?;
         if !unchanged {
@@ -397,7 +403,7 @@ impl Fixture {
     ) -> Result<(), String> {
         self.wait_for(cx, "the requested page", |pane, _| {
             let page = pane.page.as_ref()?;
-            (pane.pending.is_none() && page.offset == offset && page.rows == rows).then_some(())
+            (!pane.busy() && page.offset == offset && page.rows == rows).then_some(())
         })
         .await
     }
@@ -506,8 +512,7 @@ impl Fixture {
             })?;
             let started = Instant::now();
             loop {
-                let (pending, link) =
-                    self.update(cx, |pane, _, _| (pane.pending.is_some(), pane.link))?;
+                let (pending, link) = self.update(cx, |pane, _, _| (pane.busy(), pane.link))?;
                 if !pending {
                     let matches = match expected {
                         "needs password" => link == Link::NeedsPassword,
@@ -611,7 +616,7 @@ impl Fixture {
                 loop {
                     let state = cx.update(|cx| {
                         let pane = pane.read(cx);
-                        (pane.pending.is_some(), pane.link)
+                        (pane.busy(), pane.link)
                     });
                     if !state.0 && !matches!(state.1, Link::Idle | Link::Connecting { .. }) {
                         return Ok(state.1);
@@ -762,7 +767,7 @@ impl Fixture {
     ) -> Result<(), String> {
         self.wait_for(cx, "the requested row to draw", |pane, cx| {
             let page = pane.page.as_ref()?;
-            if pane.pending.is_some() || page.offset != offset {
+            if pane.busy() || page.offset != offset {
                 return None;
             }
             match page.grid.read(cx).first_rendered_cell(column, cx) {

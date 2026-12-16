@@ -177,7 +177,7 @@ impl PostgresPane {
     /// sure its schema is open so the table stays visible once the search is
     /// cleared.
     fn open_source(&mut self, source: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.catalog_live() || self.pending.is_some() {
+        if !self.catalog_live() || self.busy() {
             return;
         }
         if let Some(entry) = self.sidebar.view.catalog().entry_for_source(source) {

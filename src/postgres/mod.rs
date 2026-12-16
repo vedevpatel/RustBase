@@ -1,5 +1,6 @@
 mod browser;
 mod connection;
+mod page_read;
 mod problem;
 #[cfg(test)]
 mod workloads;

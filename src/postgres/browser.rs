@@ -21,6 +21,7 @@ use super::connection::{
     self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, ReadError, ReadKind,
     Session, TablePage,
 };
+use super::page_read::{PageReads, PageRequest, ReadId};
 use super::problem::{self, Field, Problem};
 use crate::supabase::cache::{CachedTable, CatalogSnapshot};
 use crate::supabase::credentials::SecretStore as _;
@@ -146,7 +147,15 @@ impl EventEmitter<PaneEvent> for PostgresPane {}
 pub struct PostgresPane {
     form: ConnectionForm,
     session: Option<Session>,
-    pending: Option<Task<()>>,
+    /// The attempt to open a session. Starts in `connect` while nothing is in
+    /// flight and there is no session; ends when its result arrives, or is
+    /// dropped by `disconnect` and `release`, which also move `generation`
+    /// on so that a result already on its way is ignored.
+    connecting: Option<Task<()>>,
+    /// The page read of the live session. Starts in `load_page` while
+    /// nothing is in flight; ends in `complete_read`, or is dropped by
+    /// `disconnect` and `release`. See `page_read::PageReads`.
+    reads: PageReads,
     connection_watch: Option<Task<()>>,
     generation: u64,
     selected_table: Option<usize>,
@@ -187,7 +196,8 @@ impl PostgresPane {
         Self {
             form: ConnectionForm::new(window, cx),
             session: None,
-            pending: None,
+            connecting: None,
+            reads: PageReads::default(),
             connection_watch: None,
             generation: 0,
             selected_table: None,
@@ -267,13 +277,19 @@ impl PostgresPane {
         if self.profile_id.is_some()
             && self.active
             && self.session.is_none()
-            && self.pending.is_none()
+            && !self.busy()
             && self.link.due(now())
         {
             self.connect(window, cx);
         } else if self.active && matches!(self.link, Link::Offline { .. }) {
             self.start_ticker(window, cx);
         }
+    }
+
+    /// A connection attempt or a page read is in flight. The two never run
+    /// together: each starts only while the pane is not busy.
+    fn busy(&self) -> bool {
+        self.connecting.is_some() || self.reads.is_pending()
     }
 
     fn publish(&self, cx: &mut Context<Self>) {
@@ -293,11 +309,7 @@ impl PostgresPane {
                     let Link::Offline { retry_at, .. } = pane.link else {
                         return false;
                     };
-                    if pane.active
-                        && pane.session.is_none()
-                        && pane.pending.is_none()
-                        && now() >= retry_at
-                    {
+                    if pane.active && pane.session.is_none() && !pane.busy() && now() >= retry_at {
                         pane.connect(window, cx);
                     }
                     cx.notify();
@@ -332,7 +344,7 @@ impl PostgresPane {
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.session.is_some() {
+        if self.busy() || self.session.is_some() {
             return;
         }
         self.field_errors.clear();
@@ -369,7 +381,7 @@ impl PostgresPane {
         self.publish(cx);
         let generation = self.generation;
         crate::metrics::mark("postgres connect requested");
-        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
+        self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let password = if password.is_empty() {
                     match secrets.read(&key).await {
@@ -434,7 +446,7 @@ impl PostgresPane {
                 if pane.generation != generation {
                     return;
                 }
-                pane.pending = None;
+                pane.connecting = None;
                 match result {
                     Ok((session, ended, status)) => {
                         #[cfg(feature = "trace")]
@@ -497,7 +509,7 @@ impl PostgresPane {
 
     #[cfg(feature = "trace")]
     pub fn fixture_has_work(&self) -> bool {
-        self.ticker.is_some() || self.pending.is_some() || self.session.is_some()
+        self.ticker.is_some() || self.busy() || self.session.is_some()
     }
 
     /// Reports a state as if this pane had just reached it, for checking that
@@ -512,7 +524,8 @@ impl PostgresPane {
     pub fn release(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.active = false;
-        self.pending = None;
+        self.connecting = None;
+        self.reads.stop();
         self.connection_watch = None;
         self.session = None;
         self.ticker = None;
@@ -521,7 +534,8 @@ impl PostgresPane {
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
-        self.pending = None;
+        self.connecting = None;
+        self.reads.stop();
         self.connection_watch = None;
         self.session = None;
         self.selected_table = None;
@@ -622,7 +636,7 @@ impl PostgresPane {
         self.form.password = cx.new(|cx| password_input(window, cx));
         self.field_errors.clear();
         self.dialog = None;
-        if self.pending.is_some() {
+        if self.busy() {
             self.disconnect(cx);
         }
         cx.notify();
@@ -635,10 +649,12 @@ impl PostgresPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.as_ref().filter(|_| self.pending.is_none()) else {
+        if self.busy() {
             return;
-        };
-        let Some(table) = session.tables.get(index).cloned() else {
+        }
+        let Some(request) =
+            (self.session.as_ref()).and_then(|session| PageRequest::new(session, index, offset))
+        else {
             return;
         };
         let runtime = match connection::runtime() {
@@ -650,29 +666,22 @@ impl PostgresPane {
                 return;
             }
         };
-        let reader = session.reader.clone();
-        let generation = self.generation;
         crate::metrics::mark("postgres page requested");
         self.error = None;
         if self.selected_table != Some(index) {
             self.page = None;
         }
         self.selected_table = Some(index);
-        self.pending = Some(cx.spawn_in(window, async move |this, cx| {
-            let worker = AbortOnDropHandle::new(
-                runtime.spawn(async move { reader.load_page(&table, offset).await }),
-            );
-            let result = worker.await.unwrap_or_else(|_| {
-                Err(ReadError::disconnected(
-                    "The PostgreSQL read worker stopped.",
-                ))
-            });
-            let _ = cx.update(|window, cx| {
-                let _ = this.update(cx, |pane, cx| {
-                    pane.finish_page(generation, result, window, cx);
+        self.reads.start(|id| {
+            cx.spawn_in(window, async move |this, cx| {
+                let result = request.execute(runtime).await;
+                let _ = cx.update(|window, cx| {
+                    let _ = this.update(cx, |pane, cx| {
+                        pane.complete_read(id, result, window, cx);
+                    });
                 });
-            });
-        }));
+            })
+        });
         cx.notify();
     }
 
@@ -708,8 +717,7 @@ impl PostgresPane {
     /// arrived, so a test decides exactly when that happens.
     #[cfg(feature = "trace")]
     pub fn fixture_deliver_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let generation = self.generation;
-        self.finish_page(generation, Ok(TablePage::synthetic()), window, cx);
+        self.apply_page(Ok(TablePage::synthetic()), window, cx);
     }
 
     /// The open table's grid handle, for checking where focus went.
@@ -720,16 +728,29 @@ impl PostgresPane {
             .map(|page| page.grid.read(cx).focus_handle(cx))
     }
 
-    fn finish_page(
+    /// The result of read `id` arrived. Only the read in flight is applied:
+    /// one that was stopped, by a disconnect, an eviction or the end of its
+    /// session, is late and changes nothing.
+    fn complete_read(
         &mut self,
-        generation: u64,
+        id: ReadId,
         result: Result<TablePage, ReadError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.generation != generation {
-            return;
+        if self.reads.finish(id) {
+            self.apply_page(result, window, cx);
         }
+    }
+
+    /// Shows a read's rows in the grid, keeping its selection, focus and
+    /// column widths, or says why there are none.
+    fn apply_page(
+        &mut self,
+        result: Result<TablePage, ReadError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(page) => {
                 crate::metrics::mark("postgres page ready");
@@ -771,7 +792,6 @@ impl PostgresPane {
                 }
             }
         }
-        self.pending = None;
         cx.notify();
     }
 
@@ -983,7 +1003,7 @@ impl PostgresPane {
                     None,
                     Button::new("refresh-empty")
                         .label("Refresh")
-                        .disabled(self.pending.is_some())
+                        .disabled(self.busy())
                         .on_click(cx.listener(|pane, _, window, cx| pane.refresh(window, cx))),
                     cx,
                 )
@@ -996,7 +1016,7 @@ impl PostgresPane {
                 .min_w_0()
                 .child(page.grid.clone())
                 .into_any_element(),
-            None if self.pending.is_some() => notice(
+            None if self.busy() => notice(
                 Spinner::new(),
                 "Loading rows…",
                 "Waiting for PostgreSQL to return the first page.",
@@ -1077,7 +1097,7 @@ impl PostgresPane {
         FixtureState {
             failure: self.failure,
             field_errors: self.field_errors.iter().map(|(field, _)| *field).collect(),
-            busy: self.pending.is_some(),
+            busy: self.busy(),
             connecting: self.status().connecting,
             link: self.link,
             dialog: self.dialog_open(),
@@ -1196,7 +1216,7 @@ impl PostgresPane {
             .session
             .as_ref()
             .map(|session| format!("Verified TLS · {}", session.role));
-        let busy = self.pending.is_some();
+        let busy = self.busy();
         let pages = self.page.as_ref().map(|page| {
             let label = match (page.rows, page.ordered) {
                 (0, _) => "No visible rows".into(),
@@ -1219,7 +1239,7 @@ impl PostgresPane {
             },
             connection,
             busy,
-            connecting: busy && self.session.is_none(),
+            connecting: self.connecting.is_some(),
             pages,
             can_refresh: self.session.is_some() && !busy && self.selected_table.is_some(),
             can_save: self.session.is_some() && self.profile_id.is_none(),

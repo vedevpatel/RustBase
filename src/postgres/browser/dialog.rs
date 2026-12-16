@@ -95,7 +95,7 @@ impl Render for ConnectDialog {
         }
         let pane = pane_entity.read(cx);
         let theme = cx.theme().clone();
-        let busy = pane.pending.is_some();
+        let busy = pane.busy();
         let failure = pane.failure;
         let remember = pane.form.remember_password;
         let saved_project = pane.profile_id.is_some();
