@@ -587,11 +587,7 @@ impl RustBase {
                                 let (id, snapshot) = (id.clone(), snapshot.clone());
                                 cx.background_executor()
                                     .spawn(async move {
-                                        if let Some(refresh) =
-                                            cache.begin_refresh::<CatalogSnapshot>(&id, true)
-                                        {
-                                            refresh.finish(Ok(snapshot));
-                                        }
+                                        cache.record(&id, snapshot);
                                     })
                                     .detach();
                             }

@@ -309,8 +309,22 @@ impl Cache {
         }
     }
 
+    /// Stores a value fetched outside a refresh, such as a catalog read over a
+    /// live connection, for this owner only. Returns whether it was stored:
+    /// `false` while another refresh for the owner is in flight.
+    ///
+    /// Writes to SQLite. Call it from a background task where it can run
+    /// often; see `store` for the UI-thread rule.
+    pub fn record<T: Cacheable>(self: &Arc<Self>, owner: &str, value: T) -> bool {
+        self.begin_refresh::<T>(owner, true)
+            .is_some_and(|refresh| refresh.finish(Ok(value)))
+    }
+
     /// Drops one owner's cached value of this kind, in memory and on disk, and
-    /// abandons any refresh in flight for it.
+    /// abandons any refresh in flight for it. Only tests use it: they race it
+    /// against `Refresh::finish` to check owner isolation. The app removes
+    /// owners with `remove_account`.
+    #[cfg(test)]
     pub fn invalidate<T: Cacheable>(&self, owner: &str) -> Result<(), StoreError> {
         self.forget((T::TABLE, owner.to_owned()));
         self.store.conn().execute(
@@ -338,12 +352,6 @@ impl Cache {
         Ok(removed)
     }
 
-    pub fn remove_profile(&self, profile_id: &str) -> Result<bool, StoreError> {
-        let removed = self.store.remove_profile(profile_id)?;
-        self.forget((CatalogSnapshot::TABLE, profile_id.to_owned()));
-        Ok(removed)
-    }
-
     fn owns(&self, key: &Key, token: u64) -> bool {
         self.state().flights.get(key) == Some(&token)
     }
@@ -368,10 +376,6 @@ pub struct Refresh<T> {
 }
 
 impl<T: Cacheable> Refresh<T> {
-    pub fn owner(&self) -> &str {
-        &self.key.1
-    }
-
     /// Records the outcome. Returns whether it was applied: `false` when the
     /// owner was removed or invalidated while the request was in flight.
     pub fn finish(mut self, result: Result<T, ApiError>) -> bool {
@@ -676,7 +680,6 @@ mod tests {
             .cache
             .begin_refresh::<CatalogSnapshot>(&a.id, false)
             .unwrap();
-        assert_eq!(slow.owner(), a.id);
         let during = f.cache.view::<CatalogSnapshot>(&b.id);
         assert!(!during.refreshing);
         assert!(slow.finish(Ok(catalog(&["alpha_late"]))));

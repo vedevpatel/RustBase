@@ -52,26 +52,6 @@ pub enum ApiError {
     Invalid(&'static str),
 }
 
-impl ApiError {
-    /// The API could not be reached. Cached data may still be shown.
-    pub fn is_offline(&self) -> bool {
-        matches!(self, Self::Timeout | Self::Unreachable)
-    }
-
-    /// The same request may succeed later without any user action.
-    pub fn is_transient(&self) -> bool {
-        matches!(
-            self,
-            Self::Timeout | Self::Unreachable | Self::RateLimited { .. } | Self::Server(500..)
-        )
-    }
-
-    /// The saved token should be replaced.
-    pub fn needs_new_token(&self) -> bool {
-        matches!(self, Self::Unauthorized)
-    }
-}
-
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -105,12 +85,6 @@ pub struct Project {
     pub region: String,
     pub status: String,
     pub is_branch: bool,
-}
-
-impl Project {
-    pub fn is_active(&self) -> bool {
-        self.status == "ACTIVE_HEALTHY"
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,10 +161,6 @@ pub struct ManagementClient {
 }
 
 impl ManagementClient {
-    pub fn new(token: AccessToken) -> Result<Self, ApiError> {
-        Self::with_base(DEFAULT_BASE, token)
-    }
-
     pub fn with_base(base: &str, token: AccessToken) -> Result<Self, ApiError> {
         let base = Url::parse(base).map_err(|_| ApiError::Invalid("Invalid API address."))?;
         let loopback = match base.host() {
@@ -217,7 +187,9 @@ impl ManagementClient {
         })
     }
 
-    /// Deadline for one request, including reading the body.
+    /// Deadline for one request, including reading the body. Only tests
+    /// shorten it; the app always uses `REQUEST_TIMEOUT`.
+    #[cfg(test)]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -408,6 +380,8 @@ pub fn valid_ref(project_ref: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supabase::accounts::status_note;
+    use crate::supabase::cache::Problem;
     use crate::supabase::mock::{MockApi, Reply};
 
     fn token() -> AccessToken {
@@ -462,7 +436,7 @@ mod tests {
         assert_eq!(discovery.organizations.len(), 2);
         assert_eq!(discovery.projects.len(), 2);
         assert_eq!(discovery.projects[1].organization_slug, "zeta-co");
-        assert!(discovery.projects[0].is_active());
+        assert_eq!(status_note(&discovery.projects[0]), None);
         assert!(discovery.inaccessible.is_empty() && !discovery.truncated);
 
         // Every request carried the token and nothing else identifying.
@@ -546,11 +520,11 @@ mod tests {
             client.project(REF_A).await.unwrap_err(),
             ApiError::Unauthorized
         );
-        assert!(ApiError::Unauthorized.needs_new_token());
+        assert_eq!(Problem::from(&ApiError::Unauthorized), Problem::NeedsToken);
         assert_eq!(client.project(REF_B).await.unwrap_err(), ApiError::NotFound);
         let error = client.organizations().await.unwrap_err();
         assert_eq!(error, ApiError::Server(503));
-        assert!(error.is_transient() && !error.is_offline());
+        assert_eq!(Problem::from(&error), Problem::Other);
         assert_eq!(
             client.projects("acme").await.unwrap_err(),
             ApiError::Malformed
@@ -680,8 +654,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, ApiError::Unreachable);
-        assert!(error.is_offline() && error.is_transient());
-        assert!(ApiError::Timeout.is_offline());
+        assert_eq!(Problem::from(&error), Problem::Offline);
+        assert_eq!(Problem::from(&ApiError::Timeout), Problem::Offline);
     }
 
     #[tokio::test]
@@ -697,7 +671,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, ApiError::Timeout);
-        assert!(error.is_offline());
+        assert_eq!(Problem::from(&error), Problem::Offline);
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl SecretStore for AppSecrets {
 #[cfg(feature = "trace")]
 pub fn run_fixture(cx: &mut App) {
     #[derive(Debug)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the fields are only printed, through Debug")]
     enum Failed {
         Check(&'static str),
         Keychain(SecretError),

@@ -119,11 +119,6 @@ impl Link {
         matches!(self, Self::Online)
     }
 
-    /// Cached data may be shown, marked as possibly out of date.
-    pub fn shows_cached(&self) -> bool {
-        !self.is_online()
-    }
-
     pub fn connecting(&mut self) {
         *self = Self::Connecting {
             attempts: self.attempts(),
@@ -153,17 +148,6 @@ impl Link {
     /// A live session ended without the user asking for it.
     pub fn lost(&mut self, now: i64) {
         *self = Self::offline(1, now);
-    }
-
-    /// The user asked to reconnect, or the OS reported the network is back.
-    /// Skips any wait. A rejected password is only retried by `reset`.
-    pub fn retry_now(&mut self, now: i64) {
-        if let Self::Offline { attempts, .. } = self {
-            *self = Self::Offline {
-                attempts: *attempts,
-                retry_at: now,
-            };
-        }
     }
 
     /// The session behind this state was closed to make room. Anything that
@@ -293,41 +277,20 @@ impl Workspace {
         self.profiles.get(next).map(|profile| profile.id.clone())
     }
 
-    /// Cycles to the next project in list order, starting from the first.
-    pub fn next_project(&mut self) -> Option<Switched> {
-        let next = match self.active.as_deref() {
-            Some(id) => {
-                let index = self.profiles.iter().position(|profile| profile.id == id);
-                (index.map_or(0, |index| index + 1)) % self.profiles.len().max(1)
-            }
-            None => 0,
-        };
-        let id = self.profiles.get(next)?.id.clone();
-        self.switch_to(&id)
-    }
-
-    /// The projects to reconnect right now. Only the active project connects
-    /// by itself: background projects wait until they are switched to, so
-    /// switching away never leaves connections retrying unseen.
-    pub fn due_reconnects(&self, now: i64) -> Option<&Profile> {
-        let profile = self.active()?;
-        self.link(&profile.id).due(now).then_some(profile)
-    }
-
     /// Stores the organizations and projects an account's token can see.
     /// Applies only to that account, and only while it still exists.
     pub fn record_discovery(&self, account_id: &str, discovery: Discovery) -> bool {
-        self.cache
-            .begin_refresh::<Discovery>(account_id, true)
-            .is_some_and(|refresh| refresh.finish(Ok(discovery)))
+        self.cache.record(account_id, discovery)
     }
 
     /// Stores the tables seen over a live connection for the next launch and
-    /// for offline use. Applies only to this profile.
+    /// for offline use. Applies only to this profile. Fixtures and tests seed
+    /// catalogs here. The app writes from a background task through
+    /// `Cache::record` instead, because this needs the workspace and so the
+    /// UI thread.
+    #[cfg(any(test, feature = "trace"))]
     pub fn record_catalog(&self, profile_id: &str, snapshot: CatalogSnapshot) -> bool {
-        self.cache
-            .begin_refresh::<CatalogSnapshot>(profile_id, true)
-            .is_some_and(|refresh| refresh.finish(Ok(snapshot)))
+        self.cache.record(profile_id, snapshot)
     }
 
     pub fn save_profile(&mut self, profile: &Profile) -> Result<Profile, StoreError> {
@@ -347,12 +310,6 @@ impl Workspace {
             link.reset();
         }
         Ok(saved)
-    }
-
-    pub fn remove_profile(&mut self, profile_id: &str) -> Result<bool, StoreError> {
-        let removed = self.cache.remove_profile(profile_id)?;
-        self.forget_profile(profile_id);
-        Ok(removed)
     }
 
     /// Removes an account with its profiles and cached data. The caller
@@ -501,13 +458,17 @@ mod tests {
     #[test]
     fn next_project_cycles_in_list_order_and_wraps() {
         let mut ws = workspace();
-        assert!(ws.next_project().is_none());
+        assert!(ws.next_after_active().is_none());
         let ids: Vec<_> = ["a", "b", "c"]
             .iter()
             .map(|n| add(&mut ws, None, n).id)
             .collect();
+        // What Cmd-Shift-P does: find the next project, then switch to it.
         let order: Vec<_> = (0..4)
-            .map(|_| ws.next_project().unwrap().profile.id)
+            .map(|_| {
+                let next = ws.next_after_active().unwrap();
+                ws.switch_to(&next).unwrap().profile.id
+            })
             .collect();
         assert_eq!(
             order,
@@ -569,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_session_retries_soon_and_the_user_can_skip_the_wait() {
+    fn a_lost_session_retries_soon_and_keeps_backing_off() {
         let mut link = Link::Online;
         link.lost(500);
         assert_eq!(
@@ -581,9 +542,13 @@ mod tests {
         );
         link.connecting();
         link.failed(Failure::Network, 502);
-        link.retry_now(503);
-        assert!(link.due(503));
-        assert!(matches!(link, Link::Offline { attempts: 2, .. }));
+        assert_eq!(
+            link,
+            Link::Offline {
+                attempts: 2,
+                retry_at: 506
+            }
+        );
     }
 
     #[test]
@@ -597,27 +562,10 @@ mod tests {
             link.failed(failure, 0);
             assert_eq!(link, expected);
             assert!(!link.due(1_000_000));
-            link.retry_now(1_000_000); // "network is back" does not retry a bad password
-            assert_eq!(link, expected);
-            assert!(link.shows_cached());
+            assert!(!link.is_online());
             link.reset();
             assert!(link.due(0));
         }
-    }
-
-    #[test]
-    fn only_the_active_project_reconnects_automatically() {
-        let mut ws = workspace();
-        let a = add(&mut ws, None, "alpha");
-        let b = add(&mut ws, None, "beta");
-        assert!(ws.due_reconnects(0).is_none());
-        ws.switch_to(&a.id).unwrap();
-        ws.link_mut(&a.id).unwrap().lost(0);
-        ws.link_mut(&b.id).unwrap().lost(0);
-        assert!(ws.due_reconnects(1).is_none());
-        assert_eq!(ws.due_reconnects(2).unwrap().id, a.id);
-        ws.switch_to(&b.id).unwrap();
-        assert_eq!(ws.due_reconnects(2).unwrap().id, b.id);
     }
 
     #[test]
@@ -634,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_project_or_account_clears_state_and_cache() {
+    fn removing_an_account_clears_state_and_cache() {
         let mut ws = workspace();
         let acct = ws.add_account("Work").unwrap();
         let a = add(&mut ws, Some(&acct), "alpha");
@@ -649,10 +597,6 @@ mod tests {
         assert_eq!(ws.profiles().len(), 1);
         assert!(ws.switch_to(&a.id).is_none());
         assert!(ws.switch_to(&b.id).unwrap().catalog.value.is_some());
-
-        assert!(ws.remove_profile(&b.id).unwrap());
-        assert!(ws.profiles().is_empty() && ws.active().is_none());
-        assert!(!ws.remove_profile(&b.id).unwrap());
     }
 
     /// The claim behind "instant": the switching path never waits on SQLite.
@@ -684,9 +628,10 @@ mod tests {
                 let switched = ws.switch_to(id).unwrap();
                 assert_eq!(switched.catalog.value.is_some(), index < 4);
             }
-            ws.next_project().unwrap();
+            let next = ws.next_after_active().unwrap();
+            ws.switch_to(&next).unwrap();
             ws.link_mut(&ids[0]).unwrap().lost(0);
-            assert!(ws.due_reconnects(100).is_some() || ws.active().is_some());
+            assert!(ws.link(&ids[0]).due(100));
             let _ = done.send(());
         });
         finished

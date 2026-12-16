@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use super::accounts::{self, Group, Row};
 use super::cache::{Problem, View};
-use super::credentials::TokenVault;
+use super::credentials::{SecretError, TokenVault};
 use super::keychain::AppSecrets;
 use super::management::{ApiError, Discovery, ManagementClient, Project};
 use super::store::{Account, now};
@@ -38,6 +38,7 @@ use crate::postgres::{Endpoint, Field, runtime};
 use crate::theme::space;
 use crate::ui::{icon, notice};
 
+mod checks;
 mod dialogs;
 #[cfg(feature = "trace")]
 mod fixture;
@@ -184,7 +185,6 @@ pub struct SupabasePane {
     /// Adding the account and saving its token. Nothing dismisses this: the
     /// account and its token are written together or not at all.
     persisting: Option<Task<()>>,
-    loading_token: Option<Task<()>>,
     refreshing: Option<Task<()>>,
     /// Set while an account is being removed; other account actions wait.
     removing: Option<Task<()>>,
@@ -196,7 +196,9 @@ pub struct SupabasePane {
     /// Whether each account's token is in the keychain. Looked up when the
     /// accounts dialog opens; never polled.
     credentials: HashMap<String, Credential>,
-    checking: Vec<Task<()>>,
+    /// Keychain reads of account tokens while they run, from selecting an
+    /// account or from the account list: at most one per account.
+    checks: checks::Checks<Task<()>>,
     /// The account the removal dialog is about, and why the last try failed.
     remove_target: Option<String>,
     remove_error: Option<String>,
@@ -253,14 +255,13 @@ impl SupabasePane {
             signin_error: None,
             signing_in: None,
             persisting: None,
-            loading_token: None,
             refreshing: None,
             removing: None,
             add: None,
             notice: None,
             notice_failed: false,
             credentials: HashMap::new(),
-            checking: Vec::new(),
+            checks: Default::default(),
             remove_target: None,
             remove_error: None,
             shown: None,
@@ -302,7 +303,7 @@ impl SupabasePane {
     fn token_state(&self) -> TokenState {
         match &self.account {
             Some(id) if self.tokens.contains_key(id) => TokenState::Ready,
-            Some(_) if self.loading_token.is_some() => TokenState::Loading,
+            Some(id) if self.checks.running(id) => TokenState::Loading,
             _ => TokenState::Missing,
         }
     }
@@ -322,27 +323,61 @@ impl SupabasePane {
         if self.tokens.contains_key(&id) {
             self.refresh(false, cx);
         } else {
-            let secrets = self.secrets.clone();
-            self.loading_token = Some(cx.spawn(async move |this, cx| {
+            self.read_token(&id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads an account's token from the keychain, unless a read for it is
+    /// already running: that one answers for this caller too. Selecting an
+    /// account and opening the account list both come here, so an account is
+    /// read at most once at a time.
+    pub(super) fn read_token(&mut self, id: &str, cx: &mut Context<Self>) {
+        let secrets = self.secrets.clone();
+        self.checks.start(id, |ticket| {
+            let id = id.to_owned();
+            cx.spawn(async move |this, cx| {
                 let loaded = TokenVault::new(secrets).load(&id).await;
                 let _ = this.update(cx, |pane, cx| {
-                    pane.loading_token = None;
-                    // The account may have been removed while the keychain read ran.
-                    let exists = pane
-                        .workspace
-                        .read(cx)
-                        .accounts()
-                        .iter()
-                        .any(|account| account.id == id);
-                    if let (true, Ok(Some(token))) = (exists, loaded) {
-                        pane.tokens.insert(id.clone(), Arc::new(token));
-                        if pane.account.as_deref() == Some(id.as_str()) {
-                            pane.refresh(false, cx);
-                        }
+                    // Only the account's current read may answer: one that was
+                    // cancelled, because the account was removed or its token
+                    // replaced, has nothing to say and must not refresh.
+                    if pane.checks.finish(&id, ticket) {
+                        pane.token_read(id, loaded, cx);
                     }
-                    cx.notify();
                 });
-            }));
+            })
+        });
+    }
+
+    /// The keychain answered for an account: keep its token and say whether
+    /// it is saved. The selected account's projects load once its token does.
+    fn token_read(
+        &mut self,
+        id: String,
+        loaded: Result<Option<AccessToken>, SecretError>,
+        cx: &mut Context<Self>,
+    ) {
+        let exists = self
+            .workspace
+            .read(cx)
+            .accounts()
+            .iter()
+            .any(|account| account.id == id);
+        if !exists {
+            return;
+        }
+        let status = match loaded {
+            Ok(Some(token)) => {
+                self.tokens.insert(id.clone(), Arc::new(token));
+                Credential::Present
+            }
+            Ok(None) => Credential::Missing,
+            Err(_) => Credential::Unreadable,
+        };
+        self.credentials.insert(id.clone(), status);
+        if status == Credential::Present && self.account.as_deref() == Some(id.as_str()) {
+            self.refresh(false, cx);
         }
         cx.notify();
     }
@@ -458,6 +493,12 @@ impl SupabasePane {
                 pane.persisting = None;
                 match result {
                     Ok(account_id) => {
+                        // A keychain read that started before the new token
+                        // was saved, from selecting the account or from the
+                        // account list, would answer with the old one: drop
+                        // it. A failed replacement leaves it running, since
+                        // the old token is still the saved one.
+                        pane.checks.cancel(&account_id);
                         pane.tokens.insert(account_id.clone(), token);
                         pane.credentials
                             .insert(account_id.clone(), Credential::Present);
@@ -492,9 +533,10 @@ impl SupabasePane {
         if self.account.as_deref() == Some(id.as_str()) {
             self.add = None;
             self.refreshing = None;
-            self.loading_token = None;
         }
-        self.checking.clear();
+        // Only this account's keychain read stops; the others' answers
+        // still apply.
+        self.checks.cancel(&id);
         if self.token_target.as_deref() == Some(id.as_str()) {
             self.signing_in = None;
         }

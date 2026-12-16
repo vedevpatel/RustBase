@@ -2,8 +2,16 @@
 //! migrations, the metadata cache.
 //!
 //! It holds no secrets. Tokens and passwords live in the OS keychain
-//! (see `credentials`). Calls are synchronous and short; run them from a
-//! blocking task, not from the UI thread.
+//! (see `credentials`).
+//!
+//! **Threads.** Calls are synchronous and share one connection behind a lock.
+//! Opening the store and loading the workspace at startup, and single writes
+//! for a user action (saving a project, adding or removing an account,
+//! recording discovery after sign-in), run on the UI thread: each is about a
+//! millisecond (PR #25 measured open 0.8 ms, load 0.03–0.12 ms). Anything
+//! repeated or bulk runs on a background thread: warming the cache and
+//! persisting a catalog read over a live connection. Keep new frequent work
+//! off the UI thread, since a background write holds the same lock.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -11,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Row, params};
+use rusqlite::{Connection, ErrorCode, Row, params};
 
 use super::management::valid_ref;
 use crate::postgres::Endpoint;
@@ -87,6 +95,18 @@ impl fmt::Display for StoreError {
                 f.write_str("The local database was created by a newer version of RustBase.")
             }
             Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+/// The underlying SQLite or I/O error stays reachable for diagnostics; the
+/// message shown to the user does not include it.
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::NewerSchema | Self::Invalid(_) => None,
         }
     }
 }
@@ -308,6 +328,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn schema_version(&self) -> Result<i64, StoreError> {
         Ok(self
             .conn()
@@ -397,7 +418,11 @@ impl Store {
         Ok(stored)
     }
 
+    /// One profile by id. The app reads all profiles once at startup; only
+    /// tests look one up.
+    #[cfg(test)]
     pub fn profile(&self, id: &str) -> Result<Option<Profile>, StoreError> {
+        use rusqlite::OptionalExtension as _;
         Ok(self
             .conn()
             .query_row(
@@ -413,13 +438,6 @@ impl Store {
         let mut statement = conn.prepare(&format!("{PROFILE_SELECT} ORDER BY name, id"))?;
         let rows = statement.query_map([], read_profile)?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    pub fn remove_profile(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(self
-            .conn()
-            .execute("DELETE FROM profiles WHERE id = ?1", [id])?
-            > 0)
     }
 }
 

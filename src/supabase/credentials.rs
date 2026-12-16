@@ -100,7 +100,10 @@ impl<S: SecretStore> TokenVault<S> {
 }
 
 #[cfg(any(test, feature = "trace"))]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared by unit tests and the native fixtures; each uses a different part"
+)]
 pub mod memory {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -117,6 +120,12 @@ pub mod memory {
         /// Writes wait while this is set, as a slow keychain does. A write
         /// that resumes afterwards still sees `unavailable`.
         pub hold_write: std::sync::atomic::AtomicBool,
+        /// Reads wait while this is set, then answer with what was stored when
+        /// they started, as a slow keychain does: a write made meanwhile is
+        /// not in the answer.
+        pub hold_read: std::sync::atomic::AtomicBool,
+        /// How many times each key was read.
+        reads: Mutex<HashMap<String, usize>>,
     }
 
     /// Gives other tasks a turn, and asks to be polled again.
@@ -139,6 +148,12 @@ pub mod memory {
     }
 
     impl MemorySecrets {
+        /// How many times an account's token has been read.
+        pub fn token_reads(&self, account_id: &str) -> usize {
+            let key = token_key(account_id);
+            self.reads.lock().unwrap().get(&key).copied().unwrap_or(0)
+        }
+
         pub fn keys(&self) -> Vec<String> {
             self.entries.lock().unwrap().keys().cloned().collect()
         }
@@ -154,13 +169,23 @@ pub mod memory {
 
     impl SecretStore for MemorySecrets {
         async fn read(&self, key: &str) -> Result<Option<(String, Secret)>, SecretError> {
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_default() += 1;
             self.check()?;
-            Ok(self
+            let found = self
                 .entries
                 .lock()
                 .unwrap()
                 .get(key)
-                .map(|(owner, secret)| (owner.clone(), Secret::new(secret.clone()))))
+                .map(|(owner, secret)| (owner.clone(), Secret::new(secret.clone())));
+            while self.hold_read.load(std::sync::atomic::Ordering::SeqCst) {
+                Yield(false).await;
+            }
+            Ok(found)
         }
 
         async fn write(&self, key: &str, owner: &str, secret: &[u8]) -> Result<(), SecretError> {

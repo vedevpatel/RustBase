@@ -140,32 +140,10 @@ impl SupabasePane {
             .filter(|id| !self.tokens.contains_key(id))
             .collect();
         for id in unknown {
-            self.credentials.insert(id.clone(), Credential::Checking);
-            let secrets = self.secrets.clone();
-            self.checking.push(cx.spawn(async move |this, cx| {
-                let loaded = TokenVault::new(secrets).load(&id).await;
-                let _ = this.update(cx, |pane, cx| {
-                    let exists = pane
-                        .workspace
-                        .read(cx)
-                        .accounts()
-                        .iter()
-                        .any(|account| account.id == id);
-                    if !exists {
-                        return;
-                    }
-                    let status = match loaded {
-                        Ok(Some(token)) => {
-                            pane.tokens.insert(id.clone(), Arc::new(token));
-                            Credential::Present
-                        }
-                        Ok(None) => Credential::Missing,
-                        Err(_) => Credential::Unreadable,
-                    };
-                    pane.credentials.insert(id, status);
-                    cx.notify();
-                });
-            }));
+            // A read already running for this account, from this dialog or
+            // from selecting the account, answers for this opening too.
+            self.read_token(&id, cx);
+            self.credentials.insert(id, Credential::Checking);
         }
     }
 
