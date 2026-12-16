@@ -82,8 +82,10 @@ pub struct Launch {
 #[cfg(feature = "trace")]
 #[derive(Default)]
 pub struct Probe {
-    /// Rows built since the fixture last reset this, counting the one GPUI
-    /// lays out to learn the row height.
+    /// How many times the screen has been rendered.
+    pub renders: usize,
+    /// Rows built since the last render, that is for the latest frame,
+    /// counting the one GPUI lays out to learn the row height.
     pub built: usize,
     /// The rows the last call built, in order: the ones on screen.
     pub shown: Range<usize>,
@@ -260,6 +262,13 @@ impl Render for Launch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.workspace.read(cx).profiles().len();
         crate::metrics::list_drawn();
+        #[cfg(feature = "trace")]
+        {
+            self.probe.renders += 1;
+            self.probe.built = 0;
+            self.probe.shown = 0..0;
+            self.probe.rows.clear();
+        }
         let theme = cx.theme().clone();
 
         let heading = v_flex()

@@ -94,7 +94,7 @@ fn seeded(count: usize) -> Workspace {
 /// What the list looked like after one frame.
 #[derive(Debug)]
 struct Seen {
-    /// Rows built during the frame, including the one GPUI measures.
+    /// Rows built for the latest frame, including the one GPUI measures.
     built: usize,
     shown: Range<usize>,
     rows: Vec<(String, Link)>,
@@ -162,15 +162,14 @@ impl Fixture {
     /// Lets one frame draw and reports what the list built for it.
     async fn seen(&self, cx: &mut AsyncApp) -> Result<Seen, String> {
         let launch = self.launch_view(cx)?;
-        cx.update(|cx| {
-            launch.update(cx, |launch, _| {
-                let probe = launch.probe();
-                probe.built = 0;
-                probe.shown = 0..0;
-                probe.rows.clear();
-            })
-        });
-        self.frame(cx).await;
+        // Wait for a new render; the probe then holds that frame's rows.
+        let renders = cx.update(|cx| launch.update(cx, |launch, _| launch.probe().renders));
+        for _ in 0..30 {
+            self.frame(cx).await;
+            if cx.update(|cx| launch.update(cx, |launch, _| launch.probe().renders)) > renders {
+                break;
+            }
+        }
         let count = self.read(cx, |view, _, cx| view.workspace.read(cx).profiles().len())?;
         let viewport = self.read(cx, |_, window, _| window.viewport_size())?;
         Ok(cx.update(|cx| {
