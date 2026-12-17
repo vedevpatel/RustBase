@@ -17,4 +17,6 @@
 //!    traffic, and may differ for pipelined or asynchronous messages.
 //! 3. Theoretical: counted from the source, in the PR and Notion.
 
+#[cfg(all(test, feature = "trace"))]
+mod bench;
 pub(crate) mod relay;

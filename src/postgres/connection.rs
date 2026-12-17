@@ -1049,6 +1049,10 @@ pub(super) struct TablePage {
     pub has_more: bool,
     pub ordered: bool,
     pub preview_limit_reached: bool,
+    /// How long turning the server's rows into cells took, after the last
+    /// response arrived. Measured for the latency harness only.
+    #[cfg(all(test, feature = "trace"))]
+    pub decode_time: Duration,
 }
 
 impl TablePage {
@@ -1068,6 +1072,8 @@ impl TablePage {
             has_more: false,
             ordered: true,
             preview_limit_reached: false,
+            #[cfg(test)]
+            decode_time: Duration::ZERO,
         }
     }
 
@@ -1177,6 +1183,8 @@ impl TablePage {
             .commit()
             .await
             .map_err(|err| ReadError::postgres("Could not finish reading rows", err))?;
+        #[cfg(all(test, feature = "trace"))]
+        let decoding = std::time::Instant::now();
         let more_rows = ordered && result.len() > page_rows;
         let preview_limit_reached = more_rows && offset + page_rows == MAX_PREVIEW_ROWS;
         let has_more = more_rows && !preview_limit_reached;
@@ -1200,6 +1208,8 @@ impl TablePage {
             has_more,
             ordered,
             preview_limit_reached,
+            #[cfg(all(test, feature = "trace"))]
+            decode_time: decoding.elapsed(),
         })
     }
 }
