@@ -88,7 +88,8 @@ impl Plan {
             trips += 14;
         }
         if self.pages {
-            trips += 6 * 6;
+            // Cold first and switch, warm next, previous, refresh, reopen.
+            trips += 2 + 1 + 1 + 1 + 2 + 1;
         }
         trips
     }
@@ -345,12 +346,23 @@ impl Block<'_> {
                 ("page.switch", &other, 0),
                 ("page.reopen", &paged, 0),
             ] {
+                let before = reader.cache_stats();
                 self.time(op, reader.load_page(table, offset), |page, _, took| {
+                    let after = reader.cache_stats();
                     json!({
                         "decode_ms": ms(page.decode_time),
                         "db_ms": ms(took.saturating_sub(page.decode_time)),
                         "rows": page.row_count(),
                         "columns": page.column_count(),
+                        "flights": page.flights,
+                        "cache": {
+                            "hits": after.hits - before.hits,
+                            "misses": after.misses - before.misses,
+                            "invalidations": after.invalidations - before.invalidations,
+                            "evictions": after.evictions - before.evictions,
+                            "entries": after.entries,
+                            "bytes": after.bytes,
+                        },
                     })
                 })
                 .await;
