@@ -3,6 +3,7 @@ mod cancel;
 mod connection;
 #[cfg(test)]
 mod latency;
+mod metadata;
 mod page_read;
 mod problem;
 #[cfg(test)]

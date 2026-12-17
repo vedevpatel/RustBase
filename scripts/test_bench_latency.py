@@ -87,6 +87,26 @@ class Analysis(unittest.TestCase):
         self.assertIn("indicative only", report)
         self.assertIn("a\\|b", report)
 
+    def test_cache_counts_are_summed_per_operation(self):
+        data = records({"page.first": 2, "page.reopen": 1})
+        for record in data:
+            if record.get("op") == "page.first":
+                record.update(flights=2, cache={"hits": 0, "misses": 1, "invalidations": 0,
+                                                "evictions": 0, "entries": 1, "bytes": 900})
+            elif record.get("op") == "page.reopen":
+                record.update(flights=1, cache={"hits": 1, "misses": 0, "invalidations": 0,
+                                                "evictions": 0, "entries": 2, "bytes": 1800})
+        summary = bl.summarise(data)
+        self.assertEqual(summary["cache"]["page.first"]["misses"], 6)
+        self.assertEqual(summary["cache"]["page.reopen"]["hits"], 6)
+        self.assertEqual(summary["cache"]["page.reopen"]["max_bytes"], 1800)
+        self.assertEqual(summary["table"]["page.reopen"]["0"]["flights"], 1)
+        run = {"commit": "abc", "dirty": False, "binary_sha256": "0" * 64, "machine": "m",
+               "os": "15", "power": "AC", "low_power_mode": "off"}
+        report = bl.markdown(summary, run)
+        self.assertIn("## Metadata cache", report)
+        self.assertIn("| page.reopen | 6 | 6 | 0 | 0 | 0 | 1 | 2 | 1800 |", report)
+
 
 if __name__ == "__main__":
     unittest.main()

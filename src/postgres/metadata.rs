@@ -1,0 +1,633 @@
+//! Column metadata of the tables a session reads, kept per session (P2.1a).
+//!
+//! A page read needs the table's readable columns, their types and its
+//! primary key to build the row query. They used to be read before every
+//! page, in a round trip of their own. Now each session keeps them, with the
+//! row query built from them, for the tables it has read. They are never
+//! trusted without a check: every page read reads them again *in the same
+//! flight* as its rows, after the row statement (see `TablePage::load`), and
+//! a read whose metadata no longer matches what built its query is
+//! discarded and read again with the new metadata.
+//!
+//! - A change that committed before the row statement took its table lock
+//!   (ALTER TABLE, DROP, a type change, GRANT or REVOKE on a column, a new
+//!   primary key) is visible to the metadata statement that follows it, so
+//!   the read is repeated. A change that lands between the two statements
+//!   costs one extra read, never a stale page.
+//! - The metadata is the table's, by oid, but the row query names the table.
+//!   So the rows' own transaction also reads the name the table's oid has
+//!   now, while the rows still hold their lock ([`TABLE_NAME_SQL`]): a table
+//!   renamed and replaced under its old name, however alike, is not read as
+//!   the original.
+//! - Comparing is exact and allocates nothing (see [`TableMeta::matches`]).
+//! - The cache belongs to the session's `ReadConnection`, so a reconnect, a
+//!   replaced session, another database or another role starts empty. It is
+//!   bounded ([`MAX_ENTRIES`], [`MAX_BYTES`]) and lives in memory only.
+
+use std::sync::Arc;
+
+use tokio_postgres::SimpleQueryRow;
+
+use super::connection::{ReadError, ReadKind, TableRef};
+use crate::grid::CellKind;
+
+/// One row per readable column of table `oid`, in column order. Sent as text
+/// in a simple query, with the reads' other statements (see
+/// `connection::read_only`), so the oid is written into it.
+pub(super) fn columns_sql(oid: u32) -> String {
+    format!(
+        "
+    WITH primary_key AS (
+        SELECT array_agg(k.attnum ORDER BY k.position) AS columns
+        FROM pg_index i
+        CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
+        WHERE i.indrelid = {oid}::oid AND i.indisprimary AND i.indisvalid
+          AND k.position <= i.indnkeyatts
+    )
+    SELECT a.attname::text, coalesce(base.typcategory, t.typcategory) = 'N',
+           array_position(primary_key.columns, a.attnum),
+           coalesce(cardinality(primary_key.columns), 0),
+           CASE WHEN t.typnamespace = 'pg_catalog'::regnamespace
+                          AND t.typcategory <> 'A' AND a.atttypmod = -1
+                THEN t.typname::text
+                ELSE format_type(a.atttypid, a.atttypmod)
+           END,
+           CASE WHEN coalesce(base.typnamespace, t.typnamespace) = 'pg_catalog'::regnamespace
+                THEN coalesce(base.typname, t.typname)::text
+           END
+    FROM pg_attribute a
+    JOIN pg_type t ON t.oid = a.atttypid
+    LEFT JOIN LATERAL (
+        WITH RECURSIVE bases AS (
+            SELECT p.* FROM pg_type p WHERE p.oid = t.typbasetype
+            UNION ALL
+            SELECT p.* FROM pg_type p JOIN bases b ON p.oid = b.typbasetype
+        )
+        SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
+    ) base ON t.typtype = 'd'
+    CROSS JOIN primary_key
+    WHERE a.attrelid = {oid}::oid AND a.attnum > 0 AND NOT a.attisdropped
+      AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
+    ORDER BY a.attnum
+"
+    )
+}
+
+/// The schema and name table `oid` has now: no row once it is dropped.
+pub(super) fn table_name_sql(oid: u32) -> String {
+    format!(
+        "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = {oid}::oid"
+    )
+}
+
+/// Whether `rows`, from [`table_name_sql`], name `table` as the session
+/// lists it: the table the row query read, by name, is the table whose oid
+/// the metadata is for. Names are unique within a schema, so a table that
+/// still has the name is the one the name finds.
+pub(super) fn same_table(rows: &[SimpleQueryRow], table: &TableRef) -> bool {
+    match rows {
+        [row] => row.get(0) == Some(table.schema()) && row.get(1) == Some(table.name()),
+        _ => false,
+    }
+}
+
+/// Tables a session keeps metadata for.
+pub(super) const MAX_ENTRIES: usize = 64;
+/// Bytes a session's metadata may hold, by [`TableMeta::bytes`]. One table
+/// larger than this is still kept, alone.
+pub(super) const MAX_BYTES: usize = 1 << 20;
+
+/// What the catalog says about one column, as [`columns_sql`] returns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ColumnInfo<'a> {
+    pub name: &'a str,
+    pub type_name: &'a str,
+    /// The base type's name when it is a system type, through domains.
+    pub base_type: Option<&'a str>,
+    pub numeric: bool,
+    /// 1-based position in the primary key.
+    pub key_position: Option<i32>,
+}
+
+impl<'a> ColumnInfo<'a> {
+    /// A row of [`columns_sql`], in the simple query protocol's text form.
+    fn from_row(row: &'a SimpleQueryRow) -> Self {
+        Self {
+            name: row.get(0).unwrap_or_default(),
+            numeric: row.get(1) == Some("t"),
+            key_position: row.get(2).and_then(|position| position.parse().ok()),
+            type_name: row.get(4).unwrap_or_default(),
+            base_type: row.get(5),
+        }
+    }
+}
+
+/// How many columns the primary key has, from [`columns_sql`]'s rows.
+fn key_len(rows: &[SimpleQueryRow]) -> i32 {
+    rows.first()
+        .and_then(|row| row.get(3))
+        .and_then(|len| len.parse().ok())
+        .unwrap_or(0)
+}
+
+pub(super) struct Column {
+    pub name: String,
+    pub type_name: String,
+    pub kind: CellKind,
+    pub primary_key: bool,
+    /// The rest of what the catalog said, to compare with later reads.
+    base_type: Option<Box<str>>,
+    numeric: bool,
+    key_position: Option<i32>,
+}
+
+impl Column {
+    fn new(info: ColumnInfo<'_>) -> Self {
+        Self {
+            name: info.name.into(),
+            type_name: info.type_name.into(),
+            kind: CellKind::postgres(info.base_type, info.numeric),
+            primary_key: info.key_position.is_some(),
+            base_type: info.base_type.map(Into::into),
+            numeric: info.numeric,
+            key_position: info.key_position,
+        }
+    }
+
+    fn info(&self) -> ColumnInfo<'_> {
+        ColumnInfo {
+            name: &self.name,
+            type_name: &self.type_name,
+            base_type: self.base_type.as_deref(),
+            numeric: self.numeric,
+            key_position: self.key_position,
+        }
+    }
+
+    /// `character(n)`, directly or through domains: read through its output
+    /// function so the padding survives (see `preview_expression`).
+    fn blank_padded(&self) -> bool {
+        self.base_type.as_deref() == Some("bpchar")
+    }
+}
+
+/// A table's readable columns and the row query built from them.
+pub(super) struct TableMeta {
+    pub columns: Box<[Column]>,
+    /// How many columns the primary key has, readable or not.
+    key_len: i32,
+    /// Rows come in primary key order, so OFFSET pages are stable.
+    pub ordered: bool,
+    /// Rows per page.
+    pub limit: usize,
+    /// The row query, around its LIMIT and OFFSET (see [`Self::select`]).
+    select_head: Box<str>,
+    select_tail: Box<str>,
+    /// The table the query names, as the session's catalog listed it.
+    schema: Box<str>,
+    name: Box<str>,
+}
+
+impl TableMeta {
+    /// Metadata from [`columns_sql`]'s rows for `table`.
+    pub fn new(table: &TableRef, rows: &[SimpleQueryRow]) -> Result<Self, ReadError> {
+        Self::build(
+            table.schema(),
+            table.name(),
+            rows.iter()
+                .map(ColumnInfo::from_row)
+                .map(Column::new)
+                .collect(),
+            key_len(rows),
+        )
+    }
+
+    pub(super) fn build(
+        schema: &str,
+        name: &str,
+        columns: Box<[Column]>,
+        key_len: i32,
+    ) -> Result<Self, ReadError> {
+        if columns.is_empty() {
+            return Err(ReadError {
+                message: "This table has no readable columns.".into(),
+                reconnect: false,
+                kind: ReadKind::Rejected,
+            });
+        }
+        let mut key: Vec<_> = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| column.key_position.map(|position| (position, index)))
+            .collect();
+        key.sort_unstable();
+        let ordered = key_len > 0 && key.len() == key_len as usize;
+        // Bound the number of cells as well as the per-cell preview. Regular
+        // tables get 100 rows; very wide tables get smaller pages.
+        let limit = (6_400 / columns.len()).clamp(1, 100);
+        let names: Vec<_> = columns
+            .iter()
+            .map(|column| super::connection::identifier(&column.name))
+            .collect();
+        let previews = names
+            .iter()
+            .zip(columns.iter())
+            .map(|(name, column)| {
+                super::connection::preview_expression(name, column.blank_padded())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let order = if ordered {
+            let keys = key
+                .into_iter()
+                .map(|(_, index)| format!("source.{}", names[index]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" ORDER BY {keys}")
+        } else {
+            String::new()
+        };
+        // Apply the page boundary before formatting large values, so rows
+        // skipped by OFFSET never pass through the text preview conversion.
+        let readable_columns = names.join(", ");
+        let select_head = format!(
+            "SELECT {previews} FROM (
+                SELECT {readable_columns} FROM {}.{} AS source{order}",
+            super::connection::identifier(schema),
+            super::connection::identifier(name),
+        );
+        Ok(Self {
+            columns,
+            key_len,
+            ordered,
+            limit,
+            select_head: select_head.into(),
+            select_tail: format!("\n             ) AS source{order}").into(),
+            schema: schema.into(),
+            name: name.into(),
+        })
+    }
+
+    /// The row query for `fetch` rows from `offset`. The bounds are written
+    /// into it, as the simple query protocol takes no parameters; they are
+    /// integers, so nothing a server or a user named reaches the SQL text
+    /// but through [`identifier`](super::connection::identifier).
+    pub fn select(&self, fetch: usize, offset: usize) -> String {
+        format!(
+            "{} LIMIT {fetch} OFFSET {offset}{}",
+            self.select_head, self.select_tail
+        )
+    }
+
+    /// Whether `rows`, from [`columns_sql`], describe exactly these columns:
+    /// the same names, types, base types and primary key, in the same order.
+    /// Anything else, a column added, dropped, renamed, retyped, granted or
+    /// revoked, or a key changed, would change the query or what the page
+    /// shows. Borrows the rows' text, so a match allocates nothing.
+    pub fn matches(&self, rows: &[SimpleQueryRow]) -> bool {
+        self.matches_infos(key_len(rows), rows.iter().map(ColumnInfo::from_row))
+    }
+
+    fn matches_infos<'a>(
+        &self,
+        key_len: i32,
+        infos: impl ExactSizeIterator<Item = ColumnInfo<'a>>,
+    ) -> bool {
+        key_len == self.key_len
+            && infos.len() == self.columns.len()
+            && infos
+                .zip(self.columns.iter())
+                .all(|(info, column)| info == column.info())
+    }
+
+    /// Whether the row query names `table` as the session lists it.
+    fn names(&self, table: &TableRef) -> bool {
+        *self.schema == *table.schema() && *self.name == *table.name()
+    }
+
+    /// Heap bytes held, approximately: what the cache's byte bound counts.
+    pub fn bytes(&self) -> usize {
+        let columns: usize = self
+            .columns
+            .iter()
+            .map(|column| {
+                std::mem::size_of::<Column>()
+                    + column.name.capacity()
+                    + column.type_name.capacity()
+                    + column.base_type.as_ref().map_or(0, |base| base.len())
+            })
+            .sum();
+        std::mem::size_of::<Self>()
+            + columns
+            + self.select_head.len()
+            + self.select_tail.len()
+            + self.schema.len()
+            + self.name.len()
+    }
+
+    /// One `int8` primary key column, for the shell fixture's page.
+    #[cfg(feature = "trace")]
+    pub fn synthetic() -> Self {
+        let id = Column::new(ColumnInfo {
+            name: "id",
+            type_name: "int8",
+            base_type: Some("int8"),
+            numeric: true,
+            key_position: Some(1),
+        });
+        Self::build("public", "synthetic", Box::new([id]), 1).expect("one column")
+    }
+}
+
+/// What a session's metadata cache has done, for tests and the benchmark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct CacheStats {
+    /// Reads that found the table's metadata.
+    pub hits: u64,
+    /// Reads that had to read it first.
+    pub misses: u64,
+    /// Entries dropped because a read found them changed, or failed.
+    pub invalidations: u64,
+    /// Entries dropped to stay within the bounds.
+    pub evictions: u64,
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+struct Entry {
+    oid: u32,
+    meta: Arc<TableMeta>,
+    bytes: usize,
+    used: u64,
+}
+
+/// A session's table metadata, least recently used first out. Used under
+/// the session's client lock, so reads never race on it.
+#[derive(Default)]
+pub(super) struct MetadataCache {
+    entries: Vec<Entry>,
+    clock: u64,
+    bytes: usize,
+    /// Read by tests and the latency benchmark only.
+    #[cfg_attr(not(test), allow(dead_code))]
+    stats: CacheStats,
+}
+
+impl MetadataCache {
+    /// The metadata of `table`, counted as a hit or a miss.
+    pub fn get(&mut self, table: &TableRef) -> Option<Arc<TableMeta>> {
+        self.clock += 1;
+        let clock = self.clock;
+        match self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.oid == table.oid() && entry.meta.names(table))
+        {
+            Some(entry) => {
+                entry.used = clock;
+                self.stats.hits += 1;
+                Some(entry.meta.clone())
+            }
+            None => {
+                self.stats.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// Keeps `meta` for table `oid`, replacing what was kept, then drops the
+    /// least recently used others until within the bounds.
+    pub fn insert(&mut self, oid: u32, meta: Arc<TableMeta>) {
+        self.clock += 1;
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.oid == oid)
+            && Arc::ptr_eq(&entry.meta, &meta)
+        {
+            entry.used = self.clock;
+            return;
+        }
+        self.remove(oid);
+        let bytes = meta.bytes();
+        self.bytes += bytes;
+        self.entries.push(Entry {
+            oid,
+            meta,
+            bytes,
+            used: self.clock,
+        });
+        while self.entries.len() > MAX_ENTRIES || (self.bytes > MAX_BYTES && self.entries.len() > 1)
+        {
+            // The newest entry has the latest clock, so it is never chosen.
+            let (oldest, _) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.used)
+                .expect("more than one entry");
+            let entry = self.entries.swap_remove(oldest);
+            self.bytes -= entry.bytes;
+            self.stats.evictions += 1;
+        }
+    }
+
+    /// Drops the metadata of table `oid`, if any was kept.
+    pub fn invalidate(&mut self, oid: u32) {
+        if self.remove(oid) {
+            self.stats.invalidations += 1;
+        }
+    }
+
+    fn remove(&mut self, oid: u32) -> bool {
+        match self.entries.iter().position(|entry| entry.oid == oid) {
+            Some(index) => {
+                let entry = self.entries.swap_remove(index);
+                self.bytes -= entry.bytes;
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            entries: self.entries.len(),
+            bytes: self.bytes,
+            ..self.stats
+        }
+    }
+
+    /// Forgets every entry, keeping the counts: the negative control for
+    /// the round-trip checks.
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info<'a>(name: &'a str, type_name: &'a str, key: Option<i32>) -> ColumnInfo<'a> {
+        ColumnInfo {
+            name,
+            type_name,
+            base_type: Some(type_name),
+            numeric: type_name == "int4",
+            key_position: key,
+        }
+    }
+
+    fn table_meta(schema: &str, name: &str, infos: &[ColumnInfo<'_>], key_len: i32) -> TableMeta {
+        TableMeta::build(
+            schema,
+            name,
+            infos.iter().copied().map(Column::new).collect(),
+            key_len,
+        )
+        .unwrap()
+    }
+
+    fn orders() -> [ColumnInfo<'static>; 3] {
+        [
+            info("id", "int4", Some(1)),
+            info("label", "text", None),
+            info("code", "bpchar", None),
+        ]
+    }
+
+    #[test]
+    fn builds_the_row_query_with_its_bounds_written_in() {
+        let meta = table_meta("Demo Space", "a\"b", &orders(), 1);
+        assert!(meta.ordered);
+        assert_eq!(meta.limit, 100);
+        // The query main sent, with `$1` and `$2` replaced by the bounds.
+        assert_eq!(
+            meta.select(101, 200),
+            "SELECT left(source.\"id\"::text, 513), left(source.\"label\"::text, 513), \
+             left(CASE WHEN source.\"code\" IS NULL THEN NULL ELSE format('%s', source.\"code\") \
+             END, 513) FROM (
+                SELECT \"id\", \"label\", \"code\" FROM \"Demo Space\".\"a\"\"b\" AS source \
+             ORDER BY source.\"id\" LIMIT 101 OFFSET 200
+             ) AS source ORDER BY source.\"id\""
+        );
+        // A key that is not fully readable leaves the table unordered.
+        let partial = table_meta("s", "t", &orders(), 2);
+        assert!(!partial.ordered && !partial.select(1, 0).contains("ORDER BY"));
+        // Wide tables get smaller pages.
+        let names: Vec<String> = (0..128).map(|n| format!("c{n}")).collect();
+        let wide: Vec<_> = names.iter().map(|n| info(n, "text", None)).collect();
+        assert_eq!(table_meta("s", "t", &wide, 0).limit, 50);
+        let empty = TableMeta::build("s", "t", Box::new([]), 0);
+        assert!(matches!(empty, Err(error) if error.kind == ReadKind::Rejected));
+    }
+
+    #[test]
+    fn any_change_to_the_columns_is_a_mismatch() {
+        let cached = table_meta("s", "t", &orders(), 1);
+        let same = orders();
+        assert!(cached.matches_infos(1, same.iter().copied()));
+
+        let mut changes: Vec<(&str, Vec<ColumnInfo<'_>>, i32)> = Vec::new();
+        let mut added = orders().to_vec();
+        added.push(info("extra", "text", None));
+        changes.push(("column added", added, 1));
+        changes.push(("column dropped or revoked", orders()[..2].to_vec(), 1));
+        let mut renamed = orders();
+        renamed[1].name = "title";
+        changes.push(("column renamed", renamed.to_vec(), 1));
+        let mut retyped = orders();
+        retyped[1].type_name = "character(8)";
+        changes.push(("type changed", retyped.to_vec(), 1));
+        let mut rebased = orders();
+        rebased[2].base_type = Some("text");
+        changes.push(("base type changed (padding)", rebased.to_vec(), 1));
+        let mut numeric = orders();
+        numeric[1].numeric = true;
+        changes.push(("category changed", numeric.to_vec(), 1));
+        let mut rekeyed = orders();
+        rekeyed[0].key_position = None;
+        rekeyed[1].key_position = Some(1);
+        changes.push(("primary key moved", rekeyed.to_vec(), 1));
+        changes.push(("key widened", orders().to_vec(), 2));
+        let mut swapped = orders();
+        swapped.swap(0, 1);
+        changes.push(("columns reordered", swapped.to_vec(), 1));
+        for (what, infos, key_len) in changes {
+            assert!(
+                !cached.matches_infos(key_len, infos.iter().copied()),
+                "{what} was not noticed"
+            );
+        }
+    }
+
+    fn table(oid: u32, name: &str) -> TableRef {
+        TableRef::for_test(oid, "s", name)
+    }
+
+    #[test]
+    fn counts_hits_misses_and_invalidations() {
+        let mut cache = MetadataCache::default();
+        let t = table(1, "t");
+        assert!(cache.get(&t).is_none());
+        let kept = Arc::new(table_meta("s", "t", &orders(), 1));
+        cache.insert(1, kept.clone());
+        assert!(Arc::ptr_eq(&cache.get(&t).unwrap(), &kept));
+        // The same entry again changes nothing.
+        cache.insert(1, kept.clone());
+        assert_eq!(cache.stats().entries, 1);
+        // The same oid under another name is not this entry.
+        assert!(cache.get(&table(1, "renamed")).is_none());
+        cache.invalidate(1);
+        cache.invalidate(1);
+        assert!(cache.get(&t).is_none());
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 1,
+                misses: 3,
+                invalidations: 1,
+                evictions: 0,
+                entries: 0,
+                bytes: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn stays_within_its_bounds_dropping_the_least_recently_used() {
+        let mut cache = MetadataCache::default();
+        let small = || Arc::new(table_meta("s", "t", &orders(), 1));
+        for oid in 0..MAX_ENTRIES as u32 {
+            cache.insert(oid, small());
+        }
+        // Reading table 0 makes table 1 the least recently used.
+        assert!(cache.get(&table(0, "t")).is_some());
+        cache.insert(1_000, small());
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.evictions), (MAX_ENTRIES, 1));
+        assert!(cache.get(&table(1, "t")).is_none());
+        assert!(cache.get(&table(0, "t")).is_some());
+        assert!(cache.get(&table(1_000, "t")).is_some());
+
+        // Large tables: the byte bound holds, and the newest is kept even
+        // when it alone exceeds it.
+        let names: Vec<String> = (0..1_600).map(|n| format!("{n:0>60}")).collect();
+        let wide: Vec<_> = names.iter().map(|n| info(n, "text", None)).collect();
+        let large = Arc::new(table_meta("s", "t", &wide, 0));
+        assert!(large.bytes() > MAX_BYTES / 4, "{}", large.bytes());
+        for oid in 2_000..2_010 {
+            cache.insert(oid, large.clone());
+            assert!(cache.stats().bytes <= MAX_BYTES.max(large.bytes()));
+        }
+        assert!(cache.get(&table(2_009, "t")).is_some());
+        let alone = Arc::new(table_meta("s", "t", &wide.repeat(4), 0));
+        assert!(alone.bytes() > MAX_BYTES);
+        cache.insert(3_000, alone.clone());
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().bytes, alone.bytes());
+    }
+}

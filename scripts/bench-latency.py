@@ -37,12 +37,15 @@ THEORETICAL = {
     "calibrate.pipelined5": 1,
     "calibrate.large": 1,
     "connect": 14,  # 7 to log in, then settings, BEGIN, 2 × (prepare, run), COMMIT
-    "page.first": 6,  # BEGIN, prepare+run columns, prepare+run rows, COMMIT
-    "page.next": 6,
-    "page.previous": 6,
-    "page.refresh": 6,
-    "page.switch": 6,
-    "page.reopen": 6,
+    # P2.1a: a read with the table's metadata cached is one flight (BEGIN,
+    # rows, COMMIT and the metadata check, pipelined); a first visit reads
+    # the metadata first. Before P2.1a every read took 6.
+    "page.first": 2,
+    "page.next": 1,
+    "page.previous": 1,
+    "page.refresh": 1,
+    "page.switch": 2,
+    "page.reopen": 1,
 }
 # Operations whose round trips are known exactly: they calibrate the relay.
 CALIBRATION = ("calibrate.query", "calibrate.sequential5", "calibrate.pipelined5", "calibrate.large")
@@ -116,6 +119,7 @@ def summarise(records):
             "exchanges": median_of(rows, "exchanges"),
             "turnaround_ms": median_of(rows, "turnaround_ms"),
             "bytes_down": median_of(rows, "bytes_down"),
+            "flights": median_of(rows, "flights"),
         }
 
     # Measured round trips: the slope of latency against the added RTT,
@@ -153,9 +157,24 @@ def summarise(records):
         if "direct" in cells_for_op and "0" in cells_for_op:
             relay_overhead[op] = cells_for_op["0"]["p50_ms"] - cells_for_op["direct"]["p50_ms"]
 
+    # The metadata cache, summed over every read of each operation.
+    cache = {}
+    for record in good:
+        if "cache" not in record:
+            continue
+        totals = cache.setdefault(record["op"], {
+            "reads": 0, "hits": 0, "misses": 0, "invalidations": 0, "evictions": 0,
+            "max_entries": 0, "max_bytes": 0})
+        totals["reads"] += 1
+        for field in ("hits", "misses", "invalidations", "evictions"):
+            totals[field] += record["cache"][field]
+        totals["max_entries"] = max(totals["max_entries"], record["cache"]["entries"])
+        totals["max_bytes"] = max(totals["max_bytes"], record["cache"]["bytes"])
+
     return {
         "meta": meta,
         "end": end,
+        "cache": cache,
         "checks": checks,
         "errors": errors,
         "table": table,
@@ -249,6 +268,22 @@ def markdown(summary, run):
             lines.append(
                 f"| {op} | +{where} | {fmt(cell['p50_ms'])} | {fmt(cell['db_ms'])} | "
                 f"{fmt(cell['decode_ms'], 2)} | {fmt(cell['turnaround_ms'])} | {fmt(network)} |")
+    if summary.get("cache"):
+        lines += ["", "## Metadata cache", "",
+                  "Summed over every read of each operation, direct and relayed. Flights = "
+                  "groups of requests sent together, each waiting one round trip (p50).", "",
+                  "| Operation | Reads | Hits | Misses | Invalidations | Evictions | Flights | "
+                  "Entries (max) | Bytes (max) |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for op in ORDER:
+            totals = summary["cache"].get(op)
+            if not totals:
+                continue
+            flights = summary["table"].get(op, {}).get("0", {}).get("flights")
+            lines.append(
+                f"| {op} | {totals['reads']} | {totals['hits']} | {totals['misses']} | "
+                f"{totals['invalidations']} | {totals['evictions']} | {fmt(flights, 0)} | "
+                f"{totals['max_entries']} | {totals['max_bytes']} |")
     if summary["errors"]:
         lines += ["", "## Errors", ""]
         for error in summary["errors"][:20]:
