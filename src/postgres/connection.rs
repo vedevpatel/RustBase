@@ -1,13 +1,17 @@
 use super::cancel::{
     self, CancelTarget, Delivery, Dispatch, StopCause, StopOutcome, StopRequest, Supervised,
 };
+use super::metadata::{COLUMNS_SQL, MetadataCache, TableMeta};
 use super::problem::Field;
 use std::fs::File;
+use std::future::poll_fn;
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use native_tls::{Certificate, TlsConnector};
@@ -15,7 +19,8 @@ use postgres_native_tls::MakeTlsConnector;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::AbortHandle;
-use tokio_postgres::{Client, Config, config::SslMode};
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, Config, Row, config::SslMode};
 use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
@@ -41,41 +46,6 @@ const TABLES_SQL: &str = "
       AND (has_table_privilege(c.oid, 'SELECT') OR has_any_column_privilege(c.oid, 'SELECT'))
     ORDER BY n.nspname, c.relname
     LIMIT $1
-";
-
-const COLUMNS_SQL: &str = "
-    WITH primary_key AS (
-        SELECT array_agg(k.attnum ORDER BY k.position) AS columns
-        FROM pg_index i
-        CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
-        WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid
-          AND k.position <= i.indnkeyatts
-    )
-    SELECT a.attname::text, coalesce(base.typcategory, t.typcategory) = 'N',
-           array_position(primary_key.columns, a.attnum),
-           coalesce(cardinality(primary_key.columns), 0),
-           CASE WHEN t.typnamespace = 'pg_catalog'::regnamespace
-                          AND t.typcategory <> 'A' AND a.atttypmod = -1
-                THEN t.typname::text
-                ELSE format_type(a.atttypid, a.atttypmod)
-           END,
-           CASE WHEN coalesce(base.typnamespace, t.typnamespace) = 'pg_catalog'::regnamespace
-                THEN coalesce(base.typname, t.typname)::text
-           END
-    FROM pg_attribute a
-    JOIN pg_type t ON t.oid = a.atttypid
-    LEFT JOIN LATERAL (
-        WITH RECURSIVE bases AS (
-            SELECT p.* FROM pg_type p WHERE p.oid = t.typbasetype
-            UNION ALL
-            SELECT p.* FROM pg_type p JOIN bases b ON p.oid = b.typbasetype
-        )
-        SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
-    ) base ON t.typtype = 'd'
-    CROSS JOIN primary_key
-    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
-      AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
-    ORDER BY a.attnum
 ";
 
 /// Why a connection attempt failed, in terms of what to do next. Decided
@@ -301,6 +271,10 @@ pub(super) struct TableRef {
 }
 
 impl TableRef {
+    pub fn oid(&self) -> u32 {
+        self.oid
+    }
+
     pub fn schema(&self) -> &str {
         &self.schema
     }
@@ -312,6 +286,15 @@ impl TableRef {
     #[cfg(any(test, feature = "trace"))]
     pub fn label(&self) -> String {
         format!("{}.{}", self.schema, self.name)
+    }
+
+    #[cfg(test)]
+    pub fn for_test(oid: u32, schema: &str, name: &str) -> Self {
+        Self {
+            oid,
+            schema: schema.into(),
+            name: name.into(),
+        }
     }
 }
 
@@ -402,6 +385,7 @@ impl Session {
                 driver: driver.abort_handle(),
                 retired: AtomicBool::new(false),
                 cancel,
+                metadata: std::sync::Mutex::default(),
             }),
             role,
             tables,
@@ -422,6 +406,9 @@ pub(super) struct ReadConnection {
     retired: AtomicBool,
     /// How to cancel this session's running statement on the server.
     cancel: Option<Arc<CancelTarget>>,
+    /// The columns of the tables this session has read; see `metadata`.
+    /// Locked only between awaits, under the client lock.
+    metadata: std::sync::Mutex<MetadataCache>,
 }
 
 /// What a failed read means, apart from its message. A timeout is not a lost
@@ -576,10 +563,10 @@ impl ReadConnection {
             keep: false,
             cancel_on_drop: true,
         };
-        let mut client = self.client.lock().await;
+        let client = self.client.lock().await;
         let halt = AtomicBool::new(false);
         let supervised = cancel::supervise(
-            TablePage::load(&mut client, table, offset, &halt),
+            TablePage::load(&client, &self.metadata, table, offset, &halt),
             &halt,
             stop,
             deadline,
@@ -616,6 +603,12 @@ impl ReadConnection {
                 Err(ReadError::stopped(cause, outcome, deadline))
             }
         }
+    }
+
+    /// What this session's metadata cache has done so far.
+    #[cfg(test)]
+    pub fn cache_stats(&self) -> super::metadata::CacheStats {
+        lock(&self.metadata).stats()
     }
 
     /// Sends this read's one cancel request on its own task, so that it
@@ -706,11 +699,22 @@ pub(crate) mod observe {
         password: &[u8],
         database: &str,
     ) -> Result<Client, String> {
+        connect_as("rustbase_observer", port, ca, password, database).await
+    }
+
+    /// Connects as fixture role `user`, over the fixture's verified TLS.
+    pub async fn connect_as(
+        user: &str,
+        port: u16,
+        ca: &Path,
+        password: &[u8],
+        database: &str,
+    ) -> Result<Client, String> {
         let endpoint = Endpoint {
             host: "localhost".into(),
             port,
             database: database.into(),
-            user: "rustbase_observer".into(),
+            user: user.into(),
             ca_file: Some(ca.into()),
         };
         let tls = tls_connector(Some(ca))?;
@@ -1034,15 +1038,9 @@ fn query_error(action: &str, err: tokio_postgres::Error) -> String {
     }
 }
 
-struct PreviewColumn {
-    name: String,
-    type_name: String,
-    kind: CellKind,
-    primary_key: bool,
-}
-
 pub(super) struct TablePage {
-    columns: Vec<PreviewColumn>,
+    /// The columns, shared with the session's metadata cache.
+    meta: Arc<TableMeta>,
     rows: Vec<Vec<Cell>>,
     pub offset: usize,
     pub limit: usize,
@@ -1053,6 +1051,98 @@ pub(super) struct TablePage {
     /// response arrived. Measured for the latency harness only.
     #[cfg(all(test, feature = "trace"))]
     pub decode_time: Duration,
+    /// Flights the read took: groups of requests sent together, each
+    /// waiting for one round trip. Counted for the round-trip checks.
+    #[cfg(test)]
+    pub flights: u8,
+}
+
+/// The answers to one flight of a page read; see [`read_flight`].
+struct Flight {
+    begin: Result<(), tokio_postgres::Error>,
+    rows: Result<Vec<Row>, tokio_postgres::Error>,
+    commit: Result<(), tokio_postgres::Error>,
+    columns: Result<Vec<Row>, tokio_postgres::Error>,
+}
+
+/// Sends a page read's statements together and waits for all their answers:
+/// one round trip, however many statements (tokio-postgres writes a request
+/// when its future is first polled, and [`join4`] polls them in order).
+///
+/// 1. `START TRANSACTION READ ONLY`. The session is read-only by default,
+///    but that is session state, which a transaction pooler does not keep,
+///    so every read carries its own guarantee. Pipelined, it costs nothing.
+/// 2. The rows, as one unnamed statement (`query_typed`: parse, bind,
+///    execute in one message group, no prepared statement left behind).
+/// 3. `COMMIT`. If the rows failed, the server ends the transaction instead.
+/// 4. The column metadata, after the rows and in its own implicit
+///    transaction, so it runs even when the rows failed, and sees any
+///    schema change that committed before the rows statement took its lock.
+async fn read_flight(
+    client: &Client,
+    meta: &TableMeta,
+    oid: u32,
+    fetch: usize,
+    offset: usize,
+) -> Flight {
+    let (fetch, offset) = (fetch as i64, offset as i64);
+    let (begin, rows, commit, columns) = join4(
+        client.batch_execute("START TRANSACTION READ ONLY"),
+        client.query_typed(&meta.select, &[(&fetch, Type::INT8), (&offset, Type::INT8)]),
+        client.batch_execute("COMMIT"),
+        client.query_typed(COLUMNS_SQL, &[(&oid, Type::OID)]),
+    )
+    .await;
+    Flight {
+        begin,
+        rows,
+        commit,
+        columns,
+    }
+}
+
+/// Polls four futures until all have finished, polling each in order on
+/// every wake, so each is first polled in argument order. (Tokio's `join!`
+/// needs its `macros` feature, which this crate does not build.)
+async fn join4<A: Future, B: Future, C: Future, D: Future>(
+    a: A,
+    b: B,
+    c: C,
+    d: D,
+) -> (A::Output, B::Output, C::Output, D::Output) {
+    fn step<F: Future>(future: Pin<&mut F>, out: &mut Option<F::Output>, cx: &mut Context) -> bool {
+        if out.is_none()
+            && let Poll::Ready(value) = future.poll(cx)
+        {
+            *out = Some(value);
+        }
+        out.is_some()
+    }
+    let (mut a, mut b, mut c, mut d) = (pin!(a), pin!(b), pin!(c), pin!(d));
+    let (mut out_a, mut out_b, mut out_c, mut out_d) = (None, None, None, None);
+    poll_fn(|cx| {
+        // `&`, not `&&`: every future is polled on every wake.
+        let done = step(a.as_mut(), &mut out_a, cx)
+            & step(b.as_mut(), &mut out_b, cx)
+            & step(c.as_mut(), &mut out_c, cx)
+            & step(d.as_mut(), &mut out_d, cx);
+        if done { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    let finished = "every future has finished";
+    (
+        out_a.expect(finished),
+        out_b.expect(finished),
+        out_c.expect(finished),
+        out_d.expect(finished),
+    )
+}
+
+fn lock(cache: &std::sync::Mutex<MetadataCache>) -> std::sync::MutexGuard<'_, MetadataCache> {
+    // The cache holds no invariant a panic could break halfway.
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl TablePage {
@@ -1060,12 +1150,7 @@ impl TablePage {
     #[cfg(feature = "trace")]
     pub(super) fn synthetic() -> Self {
         Self {
-            columns: vec![PreviewColumn {
-                name: "id".into(),
-                type_name: "int8".into(),
-                kind: CellKind::Numeric,
-                primary_key: true,
-            }],
+            meta: Arc::new(TableMeta::synthetic()),
             rows: (1..=3).map(|n| vec![Cell::Text(n.to_string())]).collect(),
             offset: 0,
             limit: 100,
@@ -1074,14 +1159,20 @@ impl TablePage {
             preview_limit_reached: false,
             #[cfg(test)]
             decode_time: Duration::ZERO,
+            #[cfg(test)]
+            flights: 0,
         }
     }
 
-    /// Reads one page in a read-only transaction. Checks `halt` before each
-    /// statement, so a stopped read sends nothing more; the transaction is
-    /// then dropped, which rolls it back.
+    /// Reads one page: one flight when the session has the table's
+    /// metadata, two when it must read it first, and one more if the flight
+    /// finds the metadata changed (see `metadata`). Checks `halt` before
+    /// each flight, so a stopped read sends nothing more. Each flight ends
+    /// its own transaction; a read dropped mid-flight retires the connection
+    /// (`RetireOnDrop`).
     async fn load(
-        client: &mut Client,
+        client: &Client,
+        cache: &std::sync::Mutex<MetadataCache>,
         table: &TableRef,
         offset: usize,
         halt: &AtomicBool,
@@ -1093,106 +1184,101 @@ impl TablePage {
                 Ok(())
             }
         };
-        halted()?;
-        let transaction = client
-            .build_transaction()
-            .read_only(true)
-            .start()
-            .await
-            .map_err(|err| ReadError::postgres("Could not start a read-only transaction", err))?;
-        halted()?;
-        let metadata = transaction
-            .query(COLUMNS_SQL, &[&table.oid])
-            .await
-            .map_err(|err| ReadError::postgres("Could not list columns", err))?;
-        let mut key = Vec::new();
-        let mut blank_padded = Vec::new();
-        let columns: Vec<_> = metadata
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let position = row.get::<_, Option<i32>>(2);
-                if let Some(position) = position {
-                    key.push((position, index));
-                }
-                blank_padded.push(row.get::<_, Option<&str>>(5) == Some("bpchar"));
-                PreviewColumn {
-                    name: row.get(0),
-                    type_name: row.get(4),
-                    kind: CellKind::postgres(row.get(5), row.get(1)),
-                    primary_key: position.is_some(),
-                }
-            })
-            .collect();
-        if columns.is_empty() {
-            return Err(ReadError {
-                message: "This table has no readable columns.".into(),
-                reconnect: false,
-                kind: ReadKind::Rejected,
-            });
-        }
-        key.sort_unstable();
-        let key_len: i32 = metadata[0].get(3);
-        let ordered = key_len > 0 && key.len() == key_len as usize;
-        // Bound the number of cells as well as the per-cell preview. Regular
-        // tables get 100 rows; very wide tables get smaller pages.
-        let limit = (6_400 / columns.len()).clamp(1, 100);
-        let names: Vec<_> = columns
-            .iter()
-            .map(|column| identifier(&column.name))
-            .collect();
-        let previews = names
-            .iter()
-            .zip(&blank_padded)
-            .map(|(name, &padded)| preview_expression(name, padded))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let schema = identifier(&table.schema);
-        let name = identifier(&table.name);
-        let order = if ordered {
-            let keys = key
-                .into_iter()
-                .map(|(_, index)| format!("source.{}", names[index]))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(" ORDER BY {keys}")
-        } else {
-            String::new()
+        let fail = |error: ReadError| {
+            lock(cache).invalidate(table.oid);
+            Err(error)
         };
-        // Apply the page boundary before formatting large values, so rows
-        // skipped by OFFSET never pass through the text preview conversion.
-        let readable_columns = names.join(", ");
-        let select = format!(
-            "SELECT {previews} FROM (
-                SELECT {readable_columns} FROM {schema}.{name} AS source{order} LIMIT $1 OFFSET $2
-             ) AS source{order}"
-        );
-        let offset = if ordered {
-            offset.min(MAX_PREVIEW_ROWS - 1)
-        } else {
-            0
+        halted()?;
+        #[cfg(test)]
+        let mut flights = 0;
+        let cached = lock(cache).get(table);
+        let mut meta = match cached {
+            Some(meta) => meta,
+            None => {
+                #[cfg(test)]
+                {
+                    flights += 1;
+                }
+                let columns = client
+                    .query_typed(COLUMNS_SQL, &[(&table.oid, Type::OID)])
+                    .await
+                    .map_err(|err| ReadError::postgres("Could not list columns", err))?;
+                Arc::new(TableMeta::new(table, &columns)?)
+            }
         };
-        let page_rows = limit.min(MAX_PREVIEW_ROWS - offset);
-        halted()?;
-        let result = transaction
-            .query(&select, &[&((page_rows + 1) as i64), &(offset as i64)])
-            .await
-            .map_err(|err| ReadError::postgres("Could not load rows", err))?;
-        halted()?;
-        transaction
-            .commit()
-            .await
-            .map_err(|err| ReadError::postgres("Could not finish reading rows", err))?;
+        let mut reread = false;
+        let (result, offset, page_rows) = loop {
+            let offset = if meta.ordered {
+                offset.min(MAX_PREVIEW_ROWS - 1)
+            } else {
+                0
+            };
+            let page_rows = meta.limit.min(MAX_PREVIEW_ROWS - offset);
+            halted()?;
+            #[cfg(test)]
+            {
+                flights += 1;
+            }
+            let Flight {
+                begin,
+                rows,
+                commit,
+                columns,
+            } = read_flight(client, &meta, table.oid, page_rows + 1, offset).await;
+            if let Err(err) = begin {
+                return fail(ReadError::postgres(
+                    "Could not start a read-only transaction",
+                    err,
+                ));
+            }
+            if let Err(err) = commit {
+                return fail(ReadError::postgres("Could not finish reading rows", err));
+            }
+            // Without the columns the rows cannot be checked. The rows'
+            // own error, if they failed too, says more.
+            let (columns, rows) = match (columns, rows) {
+                (Ok(columns), rows) => (columns, rows),
+                (Err(_), Err(err)) => return fail(ReadError::postgres("Could not load rows", err)),
+                (Err(err), Ok(_)) => {
+                    return fail(ReadError::postgres("Could not list columns", err));
+                }
+            };
+            if !meta.matches(&columns) {
+                // The rows were read with a query built for other columns:
+                // whatever came back, it is not shown. Read once more with
+                // the columns as they are now.
+                lock(cache).invalidate(table.oid);
+                if reread {
+                    return Err(ReadError {
+                        message: "The table's columns changed while it was being read. \
+                                  Refresh to try again."
+                            .into(),
+                        reconnect: false,
+                        kind: ReadKind::Rejected,
+                    });
+                }
+                meta = Arc::new(TableMeta::new(table, &columns)?);
+                reread = true;
+                continue;
+            }
+            match rows {
+                Ok(rows) => break (rows, offset, page_rows),
+                Err(err) => return fail(ReadError::postgres("Could not load rows", err)),
+            }
+        };
+        lock(cache).insert(table.oid, meta.clone());
         #[cfg(all(test, feature = "trace"))]
         let decoding = std::time::Instant::now();
+        let ordered = meta.ordered;
         let more_rows = ordered && result.len() > page_rows;
         let preview_limit_reached = more_rows && offset + page_rows == MAX_PREVIEW_ROWS;
         let has_more = more_rows && !preview_limit_reached;
+        let width = meta.columns.len();
         let rows = result
             .iter()
             .take(page_rows)
             .map(|row| {
-                (0..columns.len())
+                (0..width)
                     .map(|index| match row.get::<_, Option<&str>>(index) {
                         Some(text) => preview(text),
                         None => Cell::Null,
@@ -1201,15 +1287,17 @@ impl TablePage {
             })
             .collect();
         Ok(Self {
-            columns,
+            limit: meta.limit,
+            meta,
             rows,
             offset,
-            limit,
             has_more,
             ordered,
             preview_limit_reached,
             #[cfg(all(test, feature = "trace"))]
             decode_time: decoding.elapsed(),
+            #[cfg(test)]
+            flights,
         })
     }
 }
@@ -1220,23 +1308,23 @@ impl GridSource for TablePage {
     }
 
     fn column_count(&self) -> usize {
-        self.columns.len()
+        self.meta.columns.len()
     }
 
     fn column_name(&self, col: usize) -> &str {
-        &self.columns[col].name
+        &self.meta.columns[col].name
     }
 
     fn column_type(&self, col: usize) -> &str {
-        &self.columns[col].type_name
+        &self.meta.columns[col].type_name
     }
 
     fn column_kind(&self, col: usize) -> CellKind {
-        self.columns[col].kind
+        self.meta.columns[col].kind
     }
 
     fn primary_key(&self, col: usize) -> bool {
-        self.columns[col].primary_key
+        self.meta.columns[col].primary_key
     }
 
     fn row_offset(&self) -> usize {
@@ -1244,7 +1332,7 @@ impl GridSource for TablePage {
     }
 
     fn column_width(&self, col: usize) -> f32 {
-        let column = &self.columns[col];
+        let column = &self.meta.columns[col];
         initial_width(
             column.kind,
             &column.name,
@@ -1263,7 +1351,7 @@ impl GridSource for TablePage {
     }
 }
 
-fn identifier(name: &str) -> String {
+pub(super) fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -1278,7 +1366,7 @@ fn identifier(name: &str) -> String {
 /// other type keeps the `::text` cast, because `format` changes some of
 /// their text (`boolean` would read `t`). The NULL test keeps SQL NULL apart
 /// from `format`'s empty string for NULL.
-fn preview_expression(name: &str, blank_padded: bool) -> String {
+pub(super) fn preview_expression(name: &str, blank_padded: bool) -> String {
     let limit = MAX_CELL_CHARS + 1;
     if blank_padded {
         format!(
@@ -1331,6 +1419,31 @@ mod tests {
             preview(&literal).clipboard_text().as_deref(),
             Some(literal.as_str())
         );
+    }
+
+    /// The single flight relies on this: each future is first polled in
+    /// argument order (that is when tokio-postgres writes its request), and
+    /// all of them are polled to the end, whichever finishes first.
+    #[test]
+    fn join4_polls_in_order_and_waits_for_all() {
+        use std::cell::RefCell;
+        let order = RefCell::new(Vec::new());
+        let step = |id: usize, yields: usize| {
+            let order = &order;
+            async move {
+                order.borrow_mut().push(id);
+                for _ in 0..yields {
+                    tokio::task::yield_now().await;
+                }
+                id
+            }
+        };
+        let outputs =
+            runtime()
+                .unwrap()
+                .block_on(join4(step(0, 3), step(1, 2), step(2, 1), step(3, 0)));
+        assert_eq!(outputs, (0, 1, 2, 3));
+        assert_eq!(order.into_inner(), [0, 1, 2, 3]);
     }
 
     fn fixture_endpoint() -> Endpoint {
@@ -2752,18 +2865,19 @@ mod tests {
                 .unwrap();
             let pid = backend_pid(&session).await;
 
-            // 1. On the real stop path, tokio-postgres's implicit rollback of
-            //    the dropped transaction has already ended it: the explicit
-            //    ROLLBACK is not what cleans up there.
+            // 1. On the real stop path, the COMMIT sent in the read's own
+            //    flight (which the server runs as a rollback once the rows
+            //    are cancelled) has already ended the transaction: the
+            //    explicit ROLLBACK is not what cleans up there.
             for _ in 0..5 {
                 let target = session.reader.cancel.clone().unwrap();
                 let table = table_named(&session, "sleepy").clone();
                 let stopped = {
-                    let mut client = session.reader.client.lock().await;
+                    let client = session.reader.client.lock().await;
                     let halt = AtomicBool::new(false);
                     let (stop, request) = oneshot::channel();
                     let supervised = cancel::supervise(
-                        TablePage::load(&mut client, &table, 0, &halt),
+                        TablePage::load(&client, &session.reader.metadata, &table, 0, &halt),
                         &halt,
                         Some(request),
                         QUERY_TIMEOUT,
@@ -3049,6 +3163,496 @@ mod tests {
                     "dropped {delay_us} µs after Stop, the read ran on for {stopped:?}"
                 );
             }
+        });
+    }
+
+    // ---- P2.1a: metadata cache and single-flight reads ----
+
+    fn schema_endpoint() -> Endpoint {
+        Endpoint {
+            database: "rustbase_schema".into(),
+            ..fixture_endpoint()
+        }
+    }
+
+    /// The owner of `rustbase_schema`'s tables, who changes them under the
+    /// reader.
+    async fn owner() -> Client {
+        let endpoint = fixture_endpoint();
+        observe::connect_as(
+            "rustbase_owner",
+            endpoint.port,
+            endpoint.ca_file.as_deref().unwrap(),
+            &fixture_password(),
+            "rustbase_schema",
+        )
+        .await
+        .unwrap()
+    }
+
+    fn columns_of(page: &TablePage) -> Vec<(String, String)> {
+        (0..page.column_count())
+            .map(|col| (page.column_name(col).into(), page.column_type(col).into()))
+            .collect()
+    }
+
+    fn cells_of(page: &TablePage) -> Vec<Vec<Cell>> {
+        (0..page.row_count())
+            .map(|row| {
+                (0..page.column_count())
+                    .map(|col| page.cell(row, col))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn named(columns: &[(&str, &str)]) -> Vec<(String, String)> {
+        columns
+            .iter()
+            .map(|(name, kind)| ((*name).into(), (*kind).into()))
+            .collect()
+    }
+
+    /// The round-trip targets, counted as flights: a first visit takes two
+    /// (columns, then rows), and every later read of the same table one,
+    /// with the same result a fresh read gives.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn reads_a_cached_table_in_one_flight() {
+        runtime().unwrap().block_on(async {
+            let (session, _ended) = Session::connect(&fixture_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let reader = &session.reader;
+            let events = table_named(&session, "Events \"archive\"").clone();
+            let composite = table_named(&session, "Composite").clone();
+
+            let first = reader.load_page(&events, 0).await.unwrap();
+            assert_eq!(first.flights, 2, "first visit");
+            let next = reader.load_page(&events, 100).await.unwrap();
+            assert_eq!(next.flights, 1, "next page");
+            assert_eq!(next.cell(0, 0), Cell::Text("101".into()));
+            let previous = reader.load_page(&events, 0).await.unwrap();
+            assert_eq!(previous.flights, 1, "previous page");
+            let refresh = reader.load_page(&events, 0).await.unwrap();
+            assert_eq!(refresh.flights, 1, "refresh");
+            let switch = reader.load_page(&composite, 0).await.unwrap();
+            assert_eq!(switch.flights, 2, "first visit to another table");
+            let reopen = reader.load_page(&events, 0).await.unwrap();
+            assert_eq!(reopen.flights, 1, "reopen");
+            for page in [&previous, &refresh, &reopen] {
+                assert_eq!(columns_of(page), columns_of(&first));
+                assert_eq!(cells_of(page), cells_of(&first));
+                assert_eq!(
+                    (page.ordered, page.has_more, page.limit),
+                    (first.ordered, first.has_more, first.limit)
+                );
+            }
+            let stats = reader.cache_stats();
+            assert_eq!(
+                (stats.hits, stats.misses, stats.invalidations, stats.entries),
+                (4, 2, 0, 2)
+            );
+            eprintln!("metadata kept for 2 tables: {} bytes", stats.bytes);
+
+            // Negative control: without the cache, every read is a first visit.
+            lock(&reader.metadata).clear();
+            let uncached = reader.load_page(&events, 0).await.unwrap();
+            assert_eq!(uncached.flights, 2);
+            assert_eq!(cells_of(&uncached), cells_of(&first));
+        });
+    }
+
+    /// A table changed by its owner while the reader has it cached: the
+    /// next read shows it as it is now, in one extra flight.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn the_next_read_follows_schema_changes() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE TABLE public.shifting (id integer PRIMARY KEY, label text, size integer);
+                     INSERT INTO public.shifting SELECT i, 'ab', i FROM generate_series(1, 130) i;
+                     GRANT SELECT ON public.shifting TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let (session, _ended) = Session::connect(&schema_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let reader = &session.reader;
+            let table = table_named(&session, "shifting").clone();
+            let page = reader.load_page(&table, 0).await.unwrap();
+            assert_eq!(
+                columns_of(&page),
+                named(&[("id", "int4"), ("label", "text"), ("size", "int4")])
+            );
+            let mut invalidations = 0;
+            // After `change`, the next read finds the cached columns changed
+            // and reads again; the one after that is a plain cached read.
+            let mut changed = async |change: &str| -> TablePage {
+                owner.batch_execute(change).await.unwrap();
+                let page = reader.load_page(&table, 0).await.unwrap();
+                invalidations += 1;
+                assert_eq!(page.flights, 2, "{change}");
+                assert_eq!(reader.cache_stats().invalidations, invalidations, "{change}");
+                let again = reader.load_page(&table, 0).await.unwrap();
+                assert_eq!(again.flights, 1, "{change}, then read again");
+                assert_eq!(cells_of(&again), cells_of(&page));
+                page
+            };
+
+            // Added: the old query still runs, but the page would miss it.
+            let page = changed("ALTER TABLE public.shifting ADD COLUMN extra text DEFAULT 'x'").await;
+            assert_eq!(page.column_count(), 4);
+            assert_eq!(page.cell(0, 3), Cell::Text("x".into()));
+            // Dropped and renamed: the old query fails (42703) and is replaced.
+            let page = changed("ALTER TABLE public.shifting DROP COLUMN size").await;
+            assert_eq!(
+                columns_of(&page),
+                named(&[("id", "int4"), ("label", "text"), ("extra", "text")])
+            );
+            let page = changed("ALTER TABLE public.shifting RENAME COLUMN label TO title").await;
+            assert_eq!(page.column_name(1), "title");
+
+            // Retyped to character(8): the old query still runs, through a
+            // cast that strips the padding. The page must keep it, so the
+            // clipboard holds what the server stores.
+            let stale = page.meta.clone();
+            let page =
+                changed("ALTER TABLE public.shifting ALTER COLUMN title TYPE character(8)").await;
+            assert_eq!(page.column_type(1), "character(8)");
+            assert_eq!(page.cell(0, 1).clipboard_text().as_deref(), Some("ab      "));
+            // Negative control: the cached query, unchecked, reads "ab".
+            let client = reader.client.lock().await;
+            let unchecked = client
+                .query_typed(&stale.select, &[(&2i64, Type::INT8), (&0i64, Type::INT8)])
+                .await
+                .unwrap();
+            assert_eq!(unchecked[0].get::<_, &str>(1), "ab");
+            drop(client);
+
+            // Two columns swap names: the old query still runs and returns
+            // rows, under the wrong headers and in another order.
+            let stale = page.meta.clone();
+            let page = changed(
+                "ALTER TABLE public.shifting RENAME COLUMN id TO swap;
+                 ALTER TABLE public.shifting RENAME COLUMN extra TO id;
+                 ALTER TABLE public.shifting RENAME COLUMN swap TO extra;",
+            )
+            .await;
+            assert_eq!(
+                columns_of(&page),
+                named(&[("extra", "int4"), ("title", "character(8)"), ("id", "text")])
+            );
+            assert!(page.primary_key(0) && !page.primary_key(2) && page.ordered);
+            assert_eq!(page.cell(0, 0), Cell::Text("1".into()));
+            assert_eq!(page.cell(99, 0), Cell::Text("100".into()));
+            // Negative control: unchecked, the cached query answers without
+            // an error, with `extra`'s values under the old `id` heading.
+            let client = reader.client.lock().await;
+            let unchecked = client
+                .query_typed(&stale.select, &[(&2i64, Type::INT8), (&0i64, Type::INT8)])
+                .await
+                .unwrap();
+            assert_eq!(unchecked[0].get::<_, &str>(0), "x");
+            drop(client);
+
+            // No primary key: the preview is unordered again.
+            let page = changed("ALTER TABLE public.shifting DROP CONSTRAINT shifting_pkey").await;
+            assert!(!page.ordered && !page.has_more && !page.primary_key(0));
+
+            // Dropped: an error the session survives, and nothing is kept.
+            owner.batch_execute("DROP TABLE public.shifting").await.unwrap();
+            let error = failed(reader.load_page(&table, 0).await);
+            assert_eq!(error.kind, ReadKind::Rejected, "{}", error.message);
+            assert!(!error.reconnect);
+            assert_eq!(reader.cache_stats().entries, 0);
+        });
+    }
+
+    /// Column and table privileges changed while the reader has the table
+    /// cached: the next read shows exactly what the role may now read.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn the_next_read_follows_permission_changes() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE TABLE public.guarded (id integer PRIMARY KEY, open text, secret text);
+                     INSERT INTO public.guarded VALUES (1, 'open', 'secret');
+                     CREATE TABLE public.bystander (id integer PRIMARY KEY);
+                     INSERT INTO public.bystander VALUES (1);
+                     GRANT SELECT ON public.guarded, public.bystander TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let (session, _ended) = Session::connect(&schema_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let reader = &session.reader;
+            let guarded = table_named(&session, "guarded").clone();
+            let bystander = table_named(&session, "bystander").clone();
+            assert_eq!(
+                reader.load_page(&guarded, 0).await.unwrap().column_count(),
+                3
+            );
+            assert_eq!(reader.load_page(&guarded, 0).await.unwrap().flights, 1);
+
+            // Narrowed to two columns: the cached query now fails (42501).
+            owner
+                .batch_execute(
+                    "REVOKE SELECT ON public.guarded FROM rustbase_reader;
+                     GRANT SELECT (id, open) ON public.guarded TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let page = reader.load_page(&guarded, 0).await.unwrap();
+            assert_eq!((page.column_count(), page.flights), (2, 2));
+            assert_eq!(page.cell(0, 1), Cell::Text("open".into()));
+
+            // Widened again: the cached query still runs, but would hide it.
+            owner
+                .batch_execute("GRANT SELECT (secret) ON public.guarded TO rustbase_reader")
+                .await
+                .unwrap();
+            let page = reader.load_page(&guarded, 0).await.unwrap();
+            assert_eq!((page.column_count(), page.flights), (3, 2));
+            assert_eq!(page.cell(0, 2), Cell::Text("secret".into()));
+
+            // Nothing readable: an error the session survives, nothing kept.
+            owner
+                .batch_execute("REVOKE SELECT ON public.guarded FROM rustbase_reader")
+                .await
+                .unwrap();
+            let error = failed(reader.load_page(&guarded, 0).await);
+            assert_eq!(
+                (error.kind, error.reconnect),
+                (ReadKind::Rejected, false),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.message, "This table has no readable columns.");
+            assert_eq!(
+                reader.load_page(&bystander, 0).await.unwrap().row_count(),
+                1
+            );
+            let misses = reader.cache_stats().misses;
+
+            // Granted back: read from scratch.
+            owner
+                .batch_execute("GRANT SELECT ON public.guarded TO rustbase_reader")
+                .await
+                .unwrap();
+            let page = reader.load_page(&guarded, 0).await.unwrap();
+            assert_eq!((page.column_count(), page.flights), (3, 2));
+            assert_eq!(reader.cache_stats().misses, misses + 1);
+        });
+    }
+
+    /// Every read runs in its own read-only transaction, so it stays
+    /// read-only when the session's read-only default is gone, as it is
+    /// through a transaction pooler. The table's row policy tries to write.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn reads_stay_read_only_without_session_settings() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE TABLE public.audit_log (n serial PRIMARY KEY);
+                     CREATE FUNCTION public.audit() RETURNS boolean LANGUAGE plpgsql VOLATILE
+                         SECURITY DEFINER SET search_path = public, pg_temp
+                         AS $$ BEGIN INSERT INTO public.audit_log DEFAULT VALUES; RETURN true; END $$;
+                     CREATE TABLE public.audited (id integer PRIMARY KEY, note text);
+                     INSERT INTO public.audited VALUES (1, 'one');
+                     ALTER TABLE public.audited ENABLE ROW LEVEL SECURITY;
+                     CREATE POLICY audited_reads ON public.audited FOR SELECT TO rustbase_reader
+                         USING (public.audit());
+                     GRANT SELECT ON public.audited TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let writes = async || -> i64 {
+                owner
+                    .query_one("SELECT count(*) FROM public.audit_log", &[])
+                    .await
+                    .unwrap()
+                    .get(0)
+            };
+            let (session, _ended) = Session::connect(&schema_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let reader = &session.reader;
+            let audited = table_named(&session, "audited").clone();
+            let refused = |result: Result<TablePage, ReadError>| {
+                let error = failed(result);
+                assert_eq!(error.kind, ReadKind::Rejected, "{}", error.message);
+                assert!(error.message.contains("25006"), "{}", error.message);
+            };
+            refused(reader.load_page(&audited, 0).await);
+
+            // The session's default is lost, as through a transaction pooler.
+            {
+                let client = reader.client.lock().await;
+                client
+                    .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+                    .await
+                    .unwrap();
+                let default: String = client
+                    .query_one("SHOW default_transaction_read_only", &[])
+                    .await
+                    .unwrap()
+                    .get(0);
+                assert_eq!(default, "off");
+            }
+            refused(reader.load_page(&audited, 0).await);
+            assert_eq!(writes().await, 0, "a read wrote");
+
+            // Negative control: the same table read without the explicit
+            // transaction, on this session, writes.
+            let client = reader.client.lock().await;
+            client
+                .query_typed("SELECT count(*) FROM public.audited", &[])
+                .await
+                .unwrap();
+            drop(client);
+            assert_eq!(writes().await, 1, "the control did not write");
+        });
+    }
+
+    /// Puts `name`'s metadata in the session's cache without reading it, for
+    /// tables whose reads never finish.
+    async fn prime(session: &Session, name: &str) {
+        let table = table_named(session, name);
+        let client = session.reader.client.lock().await;
+        let columns = client
+            .query_typed(COLUMNS_SQL, &[(&table.oid, Type::OID)])
+            .await
+            .unwrap();
+        let meta = Arc::new(TableMeta::new(table, &columns).unwrap());
+        lock(&session.reader.metadata).insert(table.oid, meta);
+    }
+
+    /// F1b holds for a read whose metadata was cached (its only flight is
+    /// the one that runs the rows): a Stop closes the connection once the
+    /// cancel is out, and a server-side timeout keeps the session.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_cached_read_stops_like_any_other() {
+        runtime().unwrap().block_on(async {
+            let observer = observer().await;
+            let (session, ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            prime(&session, "sleepy").await;
+            let pid = backend_pid(&session).await;
+            let (stop, request) = oneshot::channel();
+            let read = spawn_read(&session, "sleepy", Some(request));
+            await_backend(&observer, pid, "ran the read", running("sleepy")).await;
+            stop.send(()).unwrap();
+            let error = failed(read.await.unwrap());
+            assert_eq!(
+                error.kind,
+                ReadKind::StoppedAndClosed { timed_out: None },
+                "{}",
+                error.message
+            );
+            assert_eq!(
+                session.reader.cache_stats().hits,
+                1,
+                "the read was not cached"
+            );
+            assert_closed(&session, ended, &observer, pid).await;
+
+            let (session, _ended) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            prime(&session, "sleepy").await;
+            let pid = backend_pid(&session).await;
+            set_statement_timeout(&session, "200ms").await;
+            let error = failed(
+                session
+                    .reader
+                    .read_within(
+                        Duration::from_secs(5),
+                        table_named(&session, "sleepy"),
+                        0,
+                        None,
+                    )
+                    .await,
+            );
+            assert_eq!(error.kind, ReadKind::ServerCancelled, "{}", error.message);
+            assert!(!error.reconnect);
+            let stats = session.reader.cache_stats();
+            assert_eq!((stats.hits, stats.invalidations), (1, 1));
+            set_statement_timeout(&session, "10s").await;
+            assert_reusable(&session, &observer, pid).await;
+        });
+    }
+
+    /// Metadata belongs to one session: a new or replacement session, or
+    /// one on another database, starts with none, and each session finds a
+    /// change by itself.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn each_session_keeps_its_own_metadata() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE TABLE public.replaced (id integer PRIMARY KEY, a text);
+                     INSERT INTO public.replaced VALUES (1, 'a');
+                     GRANT SELECT ON public.replaced TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let connect = async || {
+                Session::connect(&schema_endpoint(), &fixture_password())
+                    .await
+                    .unwrap()
+                    .0
+            };
+            let first = connect().await;
+            let table = table_named(&first, "replaced").clone();
+            assert_eq!(first.reader.load_page(&table, 0).await.unwrap().flights, 2);
+            assert_eq!(first.reader.load_page(&table, 0).await.unwrap().flights, 1);
+
+            owner
+                .batch_execute("ALTER TABLE public.replaced ADD COLUMN b text DEFAULT 'b'")
+                .await
+                .unwrap();
+            let second = connect().await;
+            assert_eq!(second.reader.cache_stats(), Default::default());
+            let page = second.reader.load_page(&table, 0).await.unwrap();
+            assert_eq!((page.column_count(), page.flights), (3, 2));
+            let page = first.reader.load_page(&table, 0).await.unwrap();
+            assert_eq!((page.column_count(), page.flights), (3, 2));
+            assert_eq!(first.reader.cache_stats().invalidations, 1);
+            assert_eq!(second.reader.cache_stats().invalidations, 0);
+
+            // The session replaced, as after a reconnect.
+            drop(first);
+            let replacement = connect().await;
+            assert_eq!(replacement.reader.cache_stats(), Default::default());
+            assert_eq!(
+                replacement
+                    .reader
+                    .load_page(&table, 0)
+                    .await
+                    .unwrap()
+                    .flights,
+                2
+            );
+
+            // Another database: its own catalog and its own metadata.
+            let (other, _) = Session::connect(&cancel_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            assert_eq!(other.reader.cache_stats(), Default::default());
+            assert!(!other.tables.iter().any(|table| table.name == "replaced"));
         });
     }
 }

@@ -90,6 +90,9 @@ CREATE ROLE rustbase_other LOGIN PASSWORD :'fixture_password';
 -- Watches the other sessions (pg_stat_activity) and takes locks, for the
 -- cancellation checks. Never used by the app.
 CREATE ROLE rustbase_observer LOGIN PASSWORD :'fixture_password' IN ROLE pg_read_all_stats;
+-- Owns the tables in rustbase_schema and changes them under the reader, for
+-- the metadata cache checks. Never used by the app.
+CREATE ROLE rustbase_owner LOGIN PASSWORD :'fixture_password';
 CREATE SCHEMA "Demo Space";
 CREATE TABLE "Demo Space"."Events ""archive""" (id integer PRIMARY KEY, note text, extra jsonb);
 INSERT INTO "Demo Space"."Events ""archive"""
@@ -230,6 +233,12 @@ GRANT SELECT ON public.sleepy, public.timed, public.paged TO rustbase_reader;
 GRANT UPDATE ON public.paged TO rustbase_observer;
 SQL
 
+# A database whose owner creates, alters and grants tables while the reader
+# has them open, for the metadata cache checks. Each check makes its own tables.
+"${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE DATABASE rustbase_schema OWNER rustbase_owner;
+SQL
+
 # Invented tables for the catalog screenshots; see scripts/catalog-gallery.sh.
 if [[ -n "${RUSTBASE_FIXTURE_GALLERY:-}" ]]; then
     "${fixture_psql[@]}" -d postgres -v ON_ERROR_STOP=1 >/dev/null <scripts/fixtures/catalog-gallery.sql
@@ -245,7 +254,9 @@ else
         ambiguous_delivery_never_exposes_the_next_query normal_cancel_connections_close_or_reset \
         recovery_guarantees a_57014_from_another_source_never_lets_a_late_cancel_through a_withdrawn_cancel_is_never_sent a_read_whose_connection_closes_under_it_is_still_cancelled stale_cancels_reach_no_other_session \
         the_client_deadline_stops_the_read an_undeliverable_cancel_retires_the_connection \
-        an_abandoned_read_is_cancelled_on_the_server; do
+        an_abandoned_read_is_cancelled_on_the_server \
+        reads_a_cached_table_in_one_flight the_next_read_follows_schema_changes the_next_read_follows_permission_changes \
+        reads_stay_read_only_without_session_settings a_cached_read_stops_like_any_other each_session_keeps_its_own_metadata; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2
             exit 1
