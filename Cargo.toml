@@ -32,4 +32,4 @@ trace = ["dep:gpui-pre", "tokio/net", "tokio/io-util"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1", features = ["macros", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "net", "io-util", "test-util"] }

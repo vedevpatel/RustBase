@@ -1,6 +1,8 @@
 mod browser;
 mod cancel;
 mod connection;
+#[cfg(test)]
+mod latency;
 mod page_read;
 mod problem;
 #[cfg(test)]
