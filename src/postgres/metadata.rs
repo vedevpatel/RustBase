@@ -14,6 +14,11 @@
 //!   primary key) is visible to the metadata statement that follows it, so
 //!   the read is repeated. A change that lands between the two statements
 //!   costs one extra read, never a stale page.
+//! - The metadata is the table's, by oid, but the row query names the table.
+//!   So the rows' own transaction also reads the name the table's oid has
+//!   now, while the rows still hold their lock ([`TABLE_NAME_SQL`]): a table
+//!   renamed and replaced under its old name, however alike, is not read as
+//!   the original.
 //! - Comparing is exact and allocates nothing (see [`TableMeta::matches`]).
 //! - The cache belongs to the session's `ReadConnection`, so a reconnect, a
 //!   replaced session, another database or another role starts empty. It is
@@ -21,20 +26,22 @@
 
 use std::sync::Arc;
 
-use tokio_postgres::Row;
+use tokio_postgres::SimpleQueryRow;
 
 use super::connection::{ReadError, ReadKind, TableRef};
 use crate::grid::CellKind;
 
-/// One row per readable column, in column order. `$1` is the table's oid.
-/// Every result column has a built-in type (text, bool, int4), so the
-/// unnamed statements `query_typed` uses need no type lookup.
-pub(super) const COLUMNS_SQL: &str = "
+/// One row per readable column of table `oid`, in column order. Sent as text
+/// in a simple query, with the reads' other statements (see
+/// `connection::read_only`), so the oid is written into it.
+pub(super) fn columns_sql(oid: u32) -> String {
+    format!(
+        "
     WITH primary_key AS (
         SELECT array_agg(k.attnum ORDER BY k.position) AS columns
         FROM pg_index i
         CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
-        WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid
+        WHERE i.indrelid = {oid}::oid AND i.indisprimary AND i.indisvalid
           AND k.position <= i.indnkeyatts
     )
     SELECT a.attname::text, coalesce(base.typcategory, t.typcategory) = 'N',
@@ -59,10 +66,31 @@ pub(super) const COLUMNS_SQL: &str = "
         SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
     ) base ON t.typtype = 'd'
     CROSS JOIN primary_key
-    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+    WHERE a.attrelid = {oid}::oid AND a.attnum > 0 AND NOT a.attisdropped
       AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
     ORDER BY a.attnum
-";
+"
+    )
+}
+
+/// The schema and name table `oid` has now: no row once it is dropped.
+pub(super) fn table_name_sql(oid: u32) -> String {
+    format!(
+        "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = {oid}::oid"
+    )
+}
+
+/// Whether `rows`, from [`table_name_sql`], name `table` as the session
+/// lists it: the table the row query read, by name, is the table whose oid
+/// the metadata is for. Names are unique within a schema, so a table that
+/// still has the name is the one the name finds.
+pub(super) fn same_table(rows: &[SimpleQueryRow], table: &TableRef) -> bool {
+    match rows {
+        [row] => row.get(0) == Some(table.schema()) && row.get(1) == Some(table.name()),
+        _ => false,
+    }
+}
 
 /// Tables a session keeps metadata for.
 pub(super) const MAX_ENTRIES: usize = 64;
@@ -70,7 +98,7 @@ pub(super) const MAX_ENTRIES: usize = 64;
 /// larger than this is still kept, alone.
 pub(super) const MAX_BYTES: usize = 1 << 20;
 
-/// What the catalog says about one column, as `COLUMNS_SQL` returns it.
+/// What the catalog says about one column, as [`columns_sql`] returns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ColumnInfo<'a> {
     pub name: &'a str,
@@ -83,15 +111,24 @@ pub(super) struct ColumnInfo<'a> {
 }
 
 impl<'a> ColumnInfo<'a> {
-    fn from_row(row: &'a Row) -> Self {
+    /// A row of [`columns_sql`], in the simple query protocol's text form.
+    fn from_row(row: &'a SimpleQueryRow) -> Self {
         Self {
-            name: row.get(0),
-            numeric: row.get(1),
-            key_position: row.get(2),
-            type_name: row.get(4),
+            name: row.get(0).unwrap_or_default(),
+            numeric: row.get(1) == Some("t"),
+            key_position: row.get(2).and_then(|position| position.parse().ok()),
+            type_name: row.get(4).unwrap_or_default(),
             base_type: row.get(5),
         }
     }
+}
+
+/// How many columns the primary key has, from [`columns_sql`]'s rows.
+fn key_len(rows: &[SimpleQueryRow]) -> i32 {
+    rows.first()
+        .and_then(|row| row.get(3))
+        .and_then(|len| len.parse().ok())
+        .unwrap_or(0)
 }
 
 pub(super) struct Column {
@@ -144,17 +181,17 @@ pub(super) struct TableMeta {
     pub ordered: bool,
     /// Rows per page.
     pub limit: usize,
-    /// The row query: `$1` rows to fetch (int8), `$2` the offset (int8).
-    pub select: Box<str>,
+    /// The row query, around its LIMIT and OFFSET (see [`Self::select`]).
+    select_head: Box<str>,
+    select_tail: Box<str>,
     /// The table the query names, as the session's catalog listed it.
     schema: Box<str>,
     name: Box<str>,
 }
 
 impl TableMeta {
-    /// Metadata from `COLUMNS_SQL`'s rows for `table`.
-    pub fn new(table: &TableRef, rows: &[Row]) -> Result<Self, ReadError> {
-        let key_len = rows.first().map_or(0, |row| row.get(3));
+    /// Metadata from [`columns_sql`]'s rows for `table`.
+    pub fn new(table: &TableRef, rows: &[SimpleQueryRow]) -> Result<Self, ReadError> {
         Self::build(
             table.schema(),
             table.name(),
@@ -162,7 +199,7 @@ impl TableMeta {
                 .map(ColumnInfo::from_row)
                 .map(Column::new)
                 .collect(),
-            key_len,
+            key_len(rows),
         )
     }
 
@@ -214,10 +251,9 @@ impl TableMeta {
         // Apply the page boundary before formatting large values, so rows
         // skipped by OFFSET never pass through the text preview conversion.
         let readable_columns = names.join(", ");
-        let select = format!(
+        let select_head = format!(
             "SELECT {previews} FROM (
-                SELECT {readable_columns} FROM {}.{} AS source{order} LIMIT $1 OFFSET $2
-             ) AS source{order}",
+                SELECT {readable_columns} FROM {}.{} AS source{order}",
             super::connection::identifier(schema),
             super::connection::identifier(name),
         );
@@ -226,20 +262,31 @@ impl TableMeta {
             key_len,
             ordered,
             limit,
-            select: select.into(),
+            select_head: select_head.into(),
+            select_tail: format!("\n             ) AS source{order}").into(),
             schema: schema.into(),
             name: name.into(),
         })
     }
 
-    /// Whether `rows`, from `COLUMNS_SQL`, describe exactly these columns:
+    /// The row query for `fetch` rows from `offset`. The bounds are written
+    /// into it, as the simple query protocol takes no parameters; they are
+    /// integers, so nothing a server or a user named reaches the SQL text
+    /// but through [`identifier`](super::connection::identifier).
+    pub fn select(&self, fetch: usize, offset: usize) -> String {
+        format!(
+            "{} LIMIT {fetch} OFFSET {offset}{}",
+            self.select_head, self.select_tail
+        )
+    }
+
+    /// Whether `rows`, from [`columns_sql`], describe exactly these columns:
     /// the same names, types, base types and primary key, in the same order.
     /// Anything else, a column added, dropped, renamed, retyped, granted or
     /// revoked, or a key changed, would change the query or what the page
     /// shows. Borrows the rows' text, so a match allocates nothing.
-    pub fn matches(&self, rows: &[Row]) -> bool {
-        let key_len = rows.first().map_or(0, |row| row.get::<_, i32>(3));
-        self.matches_infos(key_len, rows.iter().map(ColumnInfo::from_row))
+    pub fn matches(&self, rows: &[SimpleQueryRow]) -> bool {
+        self.matches_infos(key_len(rows), rows.iter().map(ColumnInfo::from_row))
     }
 
     fn matches_infos<'a>(
@@ -273,7 +320,8 @@ impl TableMeta {
             .sum();
         std::mem::size_of::<Self>()
             + columns
-            + self.select.len()
+            + self.select_head.len()
+            + self.select_tail.len()
             + self.schema.len()
             + self.name.len()
     }
@@ -452,22 +500,23 @@ mod tests {
     }
 
     #[test]
-    fn builds_the_same_row_query_as_before() {
+    fn builds_the_row_query_with_its_bounds_written_in() {
         let meta = table_meta("Demo Space", "a\"b", &orders(), 1);
         assert!(meta.ordered);
         assert_eq!(meta.limit, 100);
+        // The query main sent, with `$1` and `$2` replaced by the bounds.
         assert_eq!(
-            &*meta.select,
+            meta.select(101, 200),
             "SELECT left(source.\"id\"::text, 513), left(source.\"label\"::text, 513), \
              left(CASE WHEN source.\"code\" IS NULL THEN NULL ELSE format('%s', source.\"code\") \
              END, 513) FROM (
                 SELECT \"id\", \"label\", \"code\" FROM \"Demo Space\".\"a\"\"b\" AS source \
-             ORDER BY source.\"id\" LIMIT $1 OFFSET $2
+             ORDER BY source.\"id\" LIMIT 101 OFFSET 200
              ) AS source ORDER BY source.\"id\""
         );
         // A key that is not fully readable leaves the table unordered.
         let partial = table_meta("s", "t", &orders(), 2);
-        assert!(!partial.ordered && !partial.select.contains("ORDER BY"));
+        assert!(!partial.ordered && !partial.select(1, 0).contains("ORDER BY"));
         // Wide tables get smaller pages.
         let names: Vec<String> = (0..128).map(|n| format!("c{n}")).collect();
         let wide: Vec<_> = names.iter().map(|n| info(n, "text", None)).collect();

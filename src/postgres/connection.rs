@@ -1,7 +1,7 @@
 use super::cancel::{
     self, CancelTarget, Delivery, Dispatch, StopCause, StopOutcome, StopRequest, Supervised,
 };
-use super::metadata::{COLUMNS_SQL, MetadataCache, TableMeta};
+use super::metadata::{MetadataCache, TableMeta, columns_sql, same_table, table_name_sql};
 use super::problem::Field;
 use std::fs::File;
 use std::future::poll_fn;
@@ -19,8 +19,7 @@ use postgres_native_tls::MakeTlsConnector;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::AbortHandle;
-use tokio_postgres::types::Type;
-use tokio_postgres::{Client, Config, Row, config::SslMode};
+use tokio_postgres::{Client, Config, SimpleQueryMessage, SimpleQueryRow, config::SslMode};
 use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
@@ -1067,59 +1066,101 @@ pub(super) struct TablePage {
     pub flights: u8,
 }
 
+/// Starts every read's transaction.
+const BEGIN: &str = "START TRANSACTION READ ONLY";
+
+/// `statements`, run in one read-only transaction by [`run_read_only`].
+///
+/// They go in the same simple query message as [`BEGIN`], never in a message
+/// of their own: when a statement of a simple query fails, the server skips
+/// the rest of that message, but it runs every later message. A START that
+/// fails (a cancel or a timeout that lands on it, a pooler's error) must not
+/// leave a pipelined row query to run on its own, outside any transaction,
+/// as the session's default allows: through a transaction pooler that
+/// default is read-write.
+fn read_only(statements: &str) -> String {
+    format!("{BEGIN}; {statements}")
+}
+
+/// Sends `batch`, from [`read_only`], and its COMMIT together, and returns
+/// the rows of each statement after the BEGIN. If any statement fails, the
+/// server skips the rest of the batch, and the COMMIT ends the transaction
+/// instead of committing it. Text results: the row query's columns are text
+/// already, and the catalog's are read as text (see `metadata`).
+async fn run_read_only(
+    client: &Client,
+    batch: &str,
+) -> Result<Vec<Vec<SimpleQueryRow>>, tokio_postgres::Error> {
+    let (answer, commit) = join(client.simple_query(batch), client.batch_execute("COMMIT")).await;
+    let mut statements = vec![Vec::new()];
+    for message in answer? {
+        match message {
+            SimpleQueryMessage::Row(row) => statements.last_mut().expect("never empty").push(row),
+            SimpleQueryMessage::CommandComplete(_) => statements.push(Vec::new()),
+            _ => {}
+        }
+    }
+    commit?;
+    // The BEGIN's, and the empty one after the last statement.
+    statements.pop();
+    statements.remove(0);
+    Ok(statements)
+}
+
 /// The answers to one flight of a page read; see [`read_flight`].
 struct Flight {
-    begin: Result<(), tokio_postgres::Error>,
-    rows: Result<Vec<Row>, tokio_postgres::Error>,
-    commit: Result<(), tokio_postgres::Error>,
-    columns: Result<Vec<Row>, tokio_postgres::Error>,
+    /// The rows, then the name the table's oid has (see [`same_table`]).
+    rows: Result<(Vec<SimpleQueryRow>, Vec<SimpleQueryRow>), tokio_postgres::Error>,
+    columns: Result<Vec<SimpleQueryRow>, tokio_postgres::Error>,
 }
 
-/// Sends a page read's statements together and waits for all their answers:
-/// one round trip, however many statements (tokio-postgres writes a request
-/// when its future is first polled, and [`join4`] polls them in order).
+/// The batch that reads a page's rows: the rows, then the name the table's
+/// oid has, in one read-only transaction (see [`read_only`]).
+fn rows_batch(meta: &TableMeta, oid: u32, fetch: usize, offset: usize) -> String {
+    read_only(&format!(
+        "{}; {}",
+        meta.select(fetch, offset),
+        table_name_sql(oid)
+    ))
+}
+
+/// Sends a page read's two transactions together and waits for all their
+/// answers: one round trip, however many statements (tokio-postgres writes
+/// a request when its future is first polled, and [`join`] polls them in
+/// order).
 ///
-/// 1. `START TRANSACTION READ ONLY`. The session is read-only by default,
-///    but that is session state, which a transaction pooler does not keep,
-///    so every read carries its own guarantee. Pipelined, it costs nothing.
-/// 2. The rows, as one unnamed statement (`query_typed`: parse, bind,
-///    execute in one message group, no prepared statement left behind).
-/// 3. `COMMIT`. If the rows failed, the server ends the transaction instead.
-/// 4. The column metadata, after the rows and in its own implicit
-///    transaction, so it runs even when the rows failed, and sees any
-///    schema change that committed before the rows statement took its lock.
-async fn read_flight(
-    client: &Client,
-    meta: &TableMeta,
-    oid: u32,
-    fetch: usize,
-    offset: usize,
-) -> Flight {
-    let (fetch, offset) = (fetch as i64, offset as i64);
-    let (begin, rows, commit, columns) = join4(
-        client.batch_execute("START TRANSACTION READ ONLY"),
-        client.query_typed(&meta.select, &[(&fetch, Type::INT8), (&offset, Type::INT8)]),
-        client.batch_execute("COMMIT"),
-        client.query_typed(COLUMNS_SQL, &[(&oid, Type::OID)]),
-    )
-    .await;
-    Flight {
-        begin,
-        rows,
-        commit,
-        columns,
-    }
+/// 1. `rows`, from [`rows_batch`], and its COMMIT. The name check runs while
+///    the row statement's lock on the table it read is held, so that table
+///    can be neither renamed nor dropped in between, and the oid checked
+///    has the name now only if it is the table read.
+/// 2. `columns`, the column metadata, and its COMMIT: a transaction of its
+///    own, so it is read even when the rows failed, and after them, so it
+///    sees any schema change that committed before the rows statement took
+///    its lock.
+async fn read_flight(client: &Client, rows: &str, columns: &str) -> Flight {
+    let (rows, columns) = join(run_read_only(client, rows), run_read_only(client, columns)).await;
+    let rows = rows.map(|mut statements| {
+        let table = statements.pop().unwrap_or_default();
+        (statements.pop().unwrap_or_default(), table)
+    });
+    let columns = columns.map(|mut statements| statements.pop().unwrap_or_default());
+    Flight { rows, columns }
 }
 
-/// Polls four futures until all have finished, polling each in order on
-/// every wake, so each is first polled in argument order. (Tokio's `join!`
-/// needs its `macros` feature, which this crate does not build.)
-async fn join4<A: Future, B: Future, C: Future, D: Future>(
-    a: A,
-    b: B,
-    c: C,
-    d: D,
-) -> (A::Output, B::Output, C::Output, D::Output) {
+/// Reads table `oid`'s column metadata in one flight.
+async fn read_columns(
+    client: &Client,
+    oid: u32,
+) -> Result<Vec<SimpleQueryRow>, tokio_postgres::Error> {
+    let mut statements = run_read_only(client, &read_only(&columns_sql(oid))).await?;
+    Ok(statements.pop().unwrap_or_default())
+}
+
+/// Polls two futures until both have finished, polling each in order on
+/// every wake, so `a`, and every future inside it, is first polled before
+/// `b`. Nested, it keeps any number in order. (Tokio's `join!` needs its
+/// `macros` feature, which this crate does not build.)
+async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     fn step<F: Future>(future: Pin<&mut F>, out: &mut Option<F::Output>, cx: &mut Context) -> bool {
         if out.is_none()
             && let Poll::Ready(value) = future.poll(cx)
@@ -1128,24 +1169,16 @@ async fn join4<A: Future, B: Future, C: Future, D: Future>(
         }
         out.is_some()
     }
-    let (mut a, mut b, mut c, mut d) = (pin!(a), pin!(b), pin!(c), pin!(d));
-    let (mut out_a, mut out_b, mut out_c, mut out_d) = (None, None, None, None);
+    let (mut a, mut b) = (pin!(a), pin!(b));
+    let (mut out_a, mut out_b) = (None, None);
     poll_fn(|cx| {
-        // `&`, not `&&`: every future is polled on every wake.
-        let done = step(a.as_mut(), &mut out_a, cx)
-            & step(b.as_mut(), &mut out_b, cx)
-            & step(c.as_mut(), &mut out_c, cx)
-            & step(d.as_mut(), &mut out_d, cx);
+        // `&`, not `&&`: both are polled on every wake.
+        let done = step(a.as_mut(), &mut out_a, cx) & step(b.as_mut(), &mut out_b, cx);
         if done { Poll::Ready(()) } else { Poll::Pending }
     })
     .await;
-    let finished = "every future has finished";
-    (
-        out_a.expect(finished),
-        out_b.expect(finished),
-        out_c.expect(finished),
-        out_d.expect(finished),
-    )
+    let finished = "both futures have finished";
+    (out_a.expect(finished), out_b.expect(finished))
 }
 
 fn lock(cache: &std::sync::Mutex<MetadataCache>) -> std::sync::MutexGuard<'_, MetadataCache> {
@@ -1209,8 +1242,7 @@ impl TablePage {
                 {
                     flights += 1;
                 }
-                let columns = client
-                    .query_typed(COLUMNS_SQL, &[(&table.oid, Type::OID)])
+                let columns = read_columns(client, table.oid)
                     .await
                     .map_err(|err| ReadError::postgres("Could not list columns", err))?;
                 Arc::new(TableMeta::new(table, &columns)?)
@@ -1229,21 +1261,12 @@ impl TablePage {
             {
                 flights += 1;
             }
-            let Flight {
-                begin,
-                rows,
-                commit,
-                columns,
-            } = read_flight(client, &meta, table.oid, page_rows + 1, offset).await;
-            if let Err(err) = begin {
-                return fail(ReadError::postgres(
-                    "Could not start a read-only transaction",
-                    err,
-                ));
-            }
-            if let Err(err) = commit {
-                return fail(ReadError::postgres("Could not finish reading rows", err));
-            }
+            let Flight { rows, columns } = read_flight(
+                client,
+                &rows_batch(&meta, table.oid, page_rows + 1, offset),
+                &read_only(&columns_sql(table.oid)),
+            )
+            .await;
             // Without the columns the rows cannot be checked. The rows'
             // own error, if they failed too, says more.
             let (columns, rows) = match (columns, rows) {
@@ -1253,6 +1276,20 @@ impl TablePage {
                     return fail(ReadError::postgres("Could not list columns", err));
                 }
             };
+            // Rows from whatever table has the name now, not the one the
+            // metadata is for: never shown, whatever its columns.
+            if let Ok((_, name)) = &rows
+                && !same_table(name, table)
+            {
+                lock(cache).invalidate(table.oid);
+                return Err(ReadError {
+                    message: "This table was renamed, moved or replaced after the table \
+                              list was read. Reconnect to list the tables again."
+                        .into(),
+                    reconnect: false,
+                    kind: ReadKind::Rejected,
+                });
+            }
             if !meta.matches(&columns) {
                 // The rows were read with a query built for other columns:
                 // whatever came back, it is not shown. Read once more with
@@ -1272,7 +1309,7 @@ impl TablePage {
                 continue;
             }
             match rows {
-                Ok(rows) => break (rows, offset, page_rows),
+                Ok((rows, _)) => break (rows, offset, page_rows),
                 Err(err) => return fail(ReadError::postgres("Could not load rows", err)),
             }
         };
@@ -1289,7 +1326,7 @@ impl TablePage {
             .take(page_rows)
             .map(|row| {
                 (0..width)
-                    .map(|index| match row.get::<_, Option<&str>>(index) {
+                    .map(|index| match row.get(index) {
                         Some(text) => preview(text),
                         None => Cell::Null,
                     })
@@ -1431,11 +1468,12 @@ mod tests {
         );
     }
 
-    /// The single flight relies on this: each future is first polled in
-    /// argument order (that is when tokio-postgres writes its request), and
-    /// all of them are polled to the end, whichever finishes first.
+    /// The single flight relies on this: each future, nested ones too, is
+    /// first polled in argument order (that is when tokio-postgres writes its
+    /// request), and all of them are polled to the end, whichever finishes
+    /// first.
     #[test]
-    fn join4_polls_in_order_and_waits_for_all() {
+    fn join_polls_in_order_and_waits_for_all() {
         use std::cell::RefCell;
         let order = RefCell::new(Vec::new());
         let step = |id: usize, yields: usize| {
@@ -1448,11 +1486,11 @@ mod tests {
                 id
             }
         };
-        let outputs =
-            runtime()
-                .unwrap()
-                .block_on(join4(step(0, 3), step(1, 2), step(2, 1), step(3, 0)));
-        assert_eq!(outputs, (0, 1, 2, 3));
+        let outputs = runtime().unwrap().block_on(join(
+            join(step(0, 3), step(1, 2)),
+            join(step(2, 1), step(3, 0)),
+        ));
+        assert_eq!(outputs, ((0, 1), (2, 3)));
         assert_eq!(order.into_inner(), [0, 1, 2, 3]);
     }
 
@@ -3336,10 +3374,7 @@ mod tests {
             assert_eq!(page.cell(0, 1).clipboard_text().as_deref(), Some("ab      "));
             // Negative control: the cached query, unchecked, reads "ab".
             let client = reader.client.lock().await;
-            let unchecked = client
-                .query_typed(&stale.select, &[(&2i64, Type::INT8), (&0i64, Type::INT8)])
-                .await
-                .unwrap();
+            let unchecked = client.query_typed(&stale.select(2, 0), &[]).await.unwrap();
             assert_eq!(unchecked[0].get::<_, &str>(1), "ab");
             drop(client);
 
@@ -3362,10 +3397,7 @@ mod tests {
             // Negative control: unchecked, the cached query answers without
             // an error, with `extra`'s values under the old `id` heading.
             let client = reader.client.lock().await;
-            let unchecked = client
-                .query_typed(&stale.select, &[(&2i64, Type::INT8), (&0i64, Type::INT8)])
-                .await
-                .unwrap();
+            let unchecked = client.query_typed(&stale.select(2, 0), &[]).await.unwrap();
             assert_eq!(unchecked[0].get::<_, &str>(0), "x");
             drop(client);
 
@@ -3538,10 +3570,7 @@ mod tests {
     async fn prime(session: &Session, name: &str) {
         let table = table_named(session, name);
         let client = session.reader.client.lock().await;
-        let columns = client
-            .query_typed(COLUMNS_SQL, &[(&table.oid, Type::OID)])
-            .await
-            .unwrap();
+        let columns = read_columns(&client, table.oid).await.unwrap();
         let meta = Arc::new(TableMeta::new(table, &columns).unwrap());
         lock(&session.reader.metadata).insert(table.oid, meta);
     }
@@ -3663,6 +3692,217 @@ mod tests {
                 .unwrap();
             assert_eq!(other.reader.cache_stats(), Default::default());
             assert!(!other.tables.iter().any(|table| table.name == "replaced"));
+        });
+    }
+
+    /// A START that fails runs nothing after it, with the session's default
+    /// read-write, as through a transaction pooler. The table's row policy
+    /// writes whenever it runs. The START fails as a cancel that lands on it
+    /// makes it fail: with 57014, while it executes.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_failed_start_runs_nothing_after_it() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE TABLE public.watch_log (n serial PRIMARY KEY);
+                     CREATE FUNCTION public.watch() RETURNS boolean LANGUAGE plpgsql VOLATILE
+                         SECURITY DEFINER SET search_path = public, pg_temp
+                         AS $$ BEGIN INSERT INTO public.watch_log DEFAULT VALUES; RETURN true; END $$;
+                     CREATE TABLE public.watched (id integer PRIMARY KEY, note text);
+                     INSERT INTO public.watched VALUES (1, 'one');
+                     ALTER TABLE public.watched ENABLE ROW LEVEL SECURITY;
+                     CREATE POLICY watched_reads ON public.watched FOR SELECT TO rustbase_reader
+                         USING (public.watch());
+                     GRANT SELECT ON public.watched TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let writes = async || -> i64 {
+                owner
+                    .query_one("SELECT count(*) FROM public.watch_log", &[])
+                    .await
+                    .unwrap()
+                    .get(0)
+            };
+            let (session, _ended) = Session::connect(&schema_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let table = table_named(&session, "watched").clone();
+            let client = session.reader.client.lock().await;
+            client
+                .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+                .await
+                .unwrap();
+            let meta = TableMeta::new(&table, &read_columns(&client, table.oid).await.unwrap())
+                .unwrap();
+            const CANCELLED: &str =
+                "SELECT pg_catalog.pg_cancel_backend(pg_catalog.pg_backend_pid()), pg_catalog.pg_sleep(5)";
+            let cancelled = |batch: String| {
+                assert!(batch.starts_with(BEGIN));
+                batch.replacen(BEGIN, CANCELLED, 1)
+            };
+            let cancelled_code = |error: &tokio_postgres::Error| {
+                error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
+            };
+
+            // The flight as it is sent, with its row transaction's START
+            // failing: the rows never run, and the session is left idle.
+            let Flight { rows, columns } = read_flight(
+                &client,
+                &cancelled(rows_batch(&meta, table.oid, 2, 0)),
+                &read_only(&columns_sql(table.oid)),
+            )
+            .await;
+            assert!(rows.as_ref().is_err_and(cancelled_code), "{:?}", rows.err());
+            assert!(meta.matches(&columns.unwrap()));
+            assert_eq!(writes().await, 0, "the rows ran without their transaction");
+            let state: String = client
+                .query_one("SELECT pg_catalog.current_setting('transaction_read_only')", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(state, "off", "the session's default is read-write");
+            // The same with the column metadata's START failing too.
+            let Flight { rows, columns } = read_flight(
+                &client,
+                &cancelled(rows_batch(&meta, table.oid, 2, 0)),
+                &cancelled(read_only(&columns_sql(table.oid))),
+            )
+            .await;
+            assert!(rows.is_err() && columns.as_ref().is_err_and(cancelled_code));
+            assert_eq!(writes().await, 0);
+
+            // Negative control: the previous flight's shape, START in a
+            // message of its own, failing the same way. The server goes on
+            // to the next message, and the rows run outside any transaction.
+            let (begin, (rows, commit)) = join(
+                client.batch_execute(CANCELLED),
+                join(
+                    client.query_typed(&meta.select(2, 0), &[]),
+                    client.batch_execute("COMMIT"),
+                ),
+            )
+            .await;
+            assert!(begin.as_ref().is_err_and(cancelled_code));
+            assert_eq!(rows.unwrap().len(), 1, "the rows ran");
+            commit.unwrap();
+            assert_eq!(writes().await, 1, "the control did not write");
+            drop(client);
+
+            // A read as the app makes it: refused inside its transaction.
+            let error = failed(session.reader.load_page(&table, 0).await);
+            assert!(error.message.contains("25006"), "{}", error.message);
+            assert_eq!(writes().await, 1);
+        });
+    }
+
+    /// A table renamed and replaced under its old name by one with the same
+    /// columns, types and primary key, but other rows. Reads through the
+    /// session's reference to the original, cached, fail: refresh, paging
+    /// and reopening never show the replacement's rows as the original's.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn a_replaced_table_is_never_read_as_the_original() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            let create = |label: &str| {
+                format!(
+                    "CREATE TABLE public.original (id integer PRIMARY KEY, label text);
+                     INSERT INTO public.original
+                         SELECT i, '{label} ' || i FROM generate_series(1, 130) i;
+                     GRANT SELECT ON public.original TO rustbase_reader;"
+                )
+            };
+            owner
+                .batch_execute(&format!(
+                    "{} CREATE TABLE public.neighbour (id integer PRIMARY KEY);
+                     GRANT SELECT ON public.neighbour TO rustbase_reader;",
+                    create("original")
+                ))
+                .await
+                .unwrap();
+            let (session, _ended) = Session::connect(&schema_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let reader = &session.reader;
+            let original = table_named(&session, "original").clone();
+            let neighbour = table_named(&session, "neighbour").clone();
+            assert_eq!(
+                reader.load_page(&original, 0).await.unwrap().cell(0, 1),
+                Cell::Text("original 1".into())
+            );
+            let page = reader.load_page(&original, 100).await.unwrap();
+            assert_eq!(page.flights, 1);
+            let stale = page.meta.clone();
+
+            owner
+                .batch_execute(&format!(
+                    "ALTER TABLE public.original RENAME TO retired; {}",
+                    create("replacement")
+                ))
+                .await
+                .unwrap();
+            let replaced = |result: Result<TablePage, ReadError>| {
+                let error = failed(result);
+                assert_eq!(
+                    (error.kind, error.reconnect),
+                    (ReadKind::Rejected, false),
+                    "{}",
+                    error.message
+                );
+                assert!(
+                    error.message.contains("renamed, moved or replaced"),
+                    "{}",
+                    error.message
+                );
+            };
+            replaced(reader.load_page(&original, 0).await); // refresh
+            assert_eq!(reader.cache_stats().invalidations, 1);
+            replaced(reader.load_page(&original, 100).await); // the next page
+            reader.load_page(&neighbour, 0).await.unwrap();
+            replaced(reader.load_page(&original, 0).await); // reopened
+            assert_eq!(
+                reader.cache_stats().entries,
+                1,
+                "only the neighbour is kept"
+            );
+
+            // Negative control: only the name check tells them apart. The
+            // original's metadata, by oid, matches what the catalog says of
+            // it now, and its query reads the replacement's rows.
+            let client = reader.client.lock().await;
+            assert!(stale.matches(&read_columns(&client, original.oid).await.unwrap()));
+            let unchecked = client.query_typed(&stale.select(2, 0), &[]).await.unwrap();
+            assert_eq!(unchecked[0].get::<_, &str>(1), "replacement 1");
+            drop(client);
+
+            // The replacement, listed again as after a reconnect, reads as
+            // itself.
+            let oid = async || -> u32 {
+                owner
+                    .query_one("SELECT 'public.original'::regclass::oid", &[])
+                    .await
+                    .unwrap()
+                    .get(0)
+            };
+            let current = TableRef::for_test(oid().await, "public", "original");
+            let page = reader.load_page(&current, 100).await.unwrap();
+            assert_eq!(page.cell(0, 1), Cell::Text("replacement 101".into()));
+
+            // Dropped and created again: the old oid names nothing now.
+            owner
+                .batch_execute(&format!(
+                    "DROP TABLE public.original; {}",
+                    create("recreated")
+                ))
+                .await
+                .unwrap();
+            replaced(reader.load_page(&current, 0).await);
+            let recreated = TableRef::for_test(oid().await, "public", "original");
+            let page = reader.load_page(&recreated, 0).await.unwrap();
+            assert_eq!(page.cell(0, 1), Cell::Text("recreated 1".into()));
         });
     }
 }
