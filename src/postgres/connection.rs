@@ -310,6 +310,16 @@ pub(super) struct Session {
     _driver: AbortOnDropHandle<()>,
 }
 
+impl Drop for Session {
+    /// Aborts the connection's driver before anything else is dropped.
+    /// Dropping the client first would let the driver end the connection
+    /// by itself, racing the abort, so what ending a session does would
+    /// depend on timing.
+    fn drop(&mut self) {
+        self._driver.abort();
+    }
+}
+
 impl Session {
     pub async fn connect(
         endpoint: &Endpoint,
