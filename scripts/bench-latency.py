@@ -272,7 +272,9 @@ def describe_run(binary):
     return {
         "commit": command("git", "-C", str(ROOT), "rev-parse", "HEAD"),
         "dirty": bool(command("git", "-C", str(ROOT), "status", "--porcelain").strip()),
-        "binary": str(binary),
+        # Relative to the checkout, so reports carry no home directory.
+        "binary": str(Path(binary).resolve().relative_to(ROOT))
+        if Path(binary).resolve().is_relative_to(ROOT) else Path(binary).name,
         "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
         "machine": " · ".join([
             command("sysctl", "-n", "hw.model"),
