@@ -383,7 +383,8 @@ fn keyset_against_offset() {
                     None => Seek::Last,
                 };
                 let first_select = keyset::page_query(&spec, &Seek::First);
-                let (declare, _) = meta.keyset_select(&sort, None, &first_select.order, PAGE + 1);
+                let (declare, _) =
+                    meta.keyset_select(&sort, None, &first_select.order, PAGE + 1, 0);
                 let keyset_shaped = declare.split_once(" CURSOR FOR ").unwrap().1.to_owned();
                 // OFFSET: the app's own statement in the default view; the
                 // same statement as keyset's, with an OFFSET, otherwise.
@@ -405,6 +406,7 @@ fn keyset_against_offset() {
                         query.predicate.as_deref(),
                         &query.order,
                         PAGE + 1,
+                        query.skip,
                     );
                     let select = declare.split_once(" CURSOR FOR ").unwrap().1.to_owned();
                     reads.push((label, select, Some(query)));
@@ -546,6 +548,7 @@ fn keyset_against_offset() {
                 query.predicate.as_deref(),
                 &query.order,
                 PAGE + 1,
+                query.skip,
             );
             length += sql.len() + query.params().len();
         }

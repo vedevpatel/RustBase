@@ -280,7 +280,7 @@ else
     # Keyset pagination (P2.1b.1).
     for test in keyset_travel_matches_the_order_by_oracle keyset_negative_controls_fail_the_oracle \
         keyset_reads_take_one_flight_when_warm keyset_pages_go_beyond_the_preview_limit \
-        ineligible_tables_keep_the_offset_preview oversized_cursors_fall_back_to_offset \
+        ineligible_tables_keep_the_offset_preview oversized_cursors_never_move_the_reader \
         keyset_follows_concurrent_changes keyset_plans_start_at_the_cursor; do
         if ! grep -Fqx "test postgres::connection::keyset_tests::$test ... ok" "$fixture/results"; then
             echo "Keyset pagination test did not pass: $test" >&2

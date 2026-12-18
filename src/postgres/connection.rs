@@ -1372,6 +1372,13 @@ impl TablePage {
                 Arc::new(TableMeta::new(table, &columns)?)
             }
         };
+        if let Target::Offset(offset) = ask.target {
+            // Never clamped or read in another order: a position past the
+            // preview, or in a sorted or filtered view, is refused.
+            if offset >= MAX_PREVIEW_ROWS || ask.view != ViewRequest::default() {
+                return Err(ReadError::position_refused());
+            }
+        }
         let mut reset = None;
         let mut plan = Plan::decide(connection, &meta, ask, &mut reset);
         let mut reread = false;
@@ -1383,11 +1390,9 @@ impl TablePage {
             flights = flights.saturating_add(1);
             let (rows, size_column) = match &plan {
                 Plan::Offset(asked) => {
-                    let offset = if meta.ordered {
-                        (*asked).min(MAX_PREVIEW_ROWS - 1)
-                    } else {
-                        0
-                    };
+                    // Below the preview limit: checked above, and a fallback
+                    // reads from 0.
+                    let offset = if meta.ordered { *asked } else { 0 };
                     let page_rows = meta.limit.min(MAX_PREVIEW_ROWS - offset);
                     let flight = read_flight(
                         client,
@@ -1425,6 +1430,7 @@ impl TablePage {
                         query.predicate.as_deref(),
                         &query.order,
                         page_rows + 1,
+                        query.skip,
                     );
                     let flight = keyset_flight(
                         client,
@@ -1461,14 +1467,23 @@ impl TablePage {
             let page_rows = ask.page_rows().unwrap_or(meta.limit);
             let backward = seek.backward();
             let more = rows.len() > page_rows;
-            // Nothing in a forward read's direction, though it did not start
-            // from the beginning: rows after the cursor were deleted. Show
-            // the last page instead of an empty one. A backward read that
-            // reached the start with less than a page shows the first page
-            // instead, so the first page is always whole.
+            // Nothing in the read's direction, though it did not start from
+            // an end: the rows that way were deleted. Show the page at that
+            // end instead of an empty one. A backward read that reaches the
+            // start with less than a page shows just those rows: the rows
+            // after them are the page the reader came from, and showing
+            // them again would repeat rows.
             let restart = match seek {
-                Seek::After(_) | Seek::AtOrAfter(_) if rows.is_empty() => Some(Seek::Last),
-                Seek::Before(_) if !more && rows.len() < page_rows => Some(Seek::First),
+                Seek::After(_) | Seek::AtOrAfter(_) | Seek::AfterSkipping(..)
+                    if rows.is_empty() =>
+                {
+                    Some(Seek::Last)
+                }
+                Seek::Before(_) | Seek::AtOrBefore(_) | Seek::BeforeSkipping(..)
+                    if rows.is_empty() =>
+                {
+                    Some(Seek::First)
+                }
                 _ => None,
             };
             if let Some(restart) = restart
@@ -1492,12 +1507,40 @@ impl TablePage {
                 (!matches!(seek, Seek::First), more)
             };
             let cursor = |row: &&SimpleQueryRow| view.cursor(row, size_column);
+            let first = page.first().map(cursor);
+            let last = page.last().map(cursor);
+            // The nearest cursor to each end. Usually the end row's own; a
+            // row whose sort values are over 8 KiB has none, and the search
+            // goes inward (bounded by the page).
+            let anchor = |index: usize, made: &Option<Result<_, _>>| {
+                made.as_ref()
+                    .and_then(|made: &Result<_, _>| made.as_ref().ok())
+                    .map(|cursor: &keyset::Cursor| (index, cursor.clone()))
+            };
+            let last_index = page.len().saturating_sub(1);
+            let front = anchor(0, &first).or_else(|| {
+                page.iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(index, row)| cursor(row).ok().map(|made| (index, made)))
+            });
+            let back = anchor(last_index, &last).or_else(|| {
+                page.iter()
+                    .enumerate()
+                    .rev()
+                    .skip(1)
+                    .find_map(|(index, row)| cursor(row).ok().map(|made| (index, made)))
+            });
             let keyset = KeysetPage {
                 landed: seek.landed(),
                 before,
                 after,
-                first: page.first().map(cursor),
-                last: page.last().map(cursor),
+                #[cfg(test)]
+                first,
+                #[cfg(test)]
+                last,
+                front,
+                back,
             };
             #[cfg(all(test, feature = "trace"))]
             let decoding = std::time::Instant::now();
@@ -1667,6 +1710,19 @@ fn checked(
     match rows {
         Ok((rows, _)) => Ok(Checked::Rows(rows)),
         Err(err) => fail(ReadError::postgres("Could not load rows", err)),
+    }
+}
+
+/// A read by position that would land somewhere other than asked: past
+/// the OFFSET preview's limit, or in a view whose order OFFSET would not
+/// keep. Nothing is read; the page on screen stays.
+impl ReadError {
+    fn position_refused() -> Self {
+        Self {
+            message: "Rows that far in are not read by position. Use First or Last.".into(),
+            reconnect: false,
+            kind: ReadKind::Rejected,
+        }
     }
 }
 

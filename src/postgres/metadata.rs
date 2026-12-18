@@ -516,7 +516,10 @@ impl TableMeta {
 
     /// The keyset page query (P2.1b.1), declared as [`PAGE_CURSOR`]: the
     /// rows of the table matching `predicate` (none: every row), in `order`,
-    /// at most `fetch`. Only for a table whose rows can be identified.
+    /// at most `fetch`, after passing over `skip` (a step across a page
+    /// boundary whose row has no cursor goes from the nearest row that has
+    /// one; `skip` is under a page). Only for a table whose rows can be
+    /// identified.
     ///
     /// Each row is laid out as [`Self::select`]'s, previews, `xmin` and the
     /// key's size, so pages read either way decode alike. `sort` lists the
@@ -535,6 +538,7 @@ impl TableMeta {
         predicate: Option<&str>,
         order: &str,
         fetch: usize,
+        skip: usize,
     ) -> (String, usize) {
         debug_assert!(self.read_only.is_none(), "keyset needs identified rows");
         let names: Vec<_> = self
@@ -601,10 +605,15 @@ impl TableMeta {
         let mut sql = format!(
             "DECLARE {PAGE_CURSOR} NO SCROLL CURSOR FOR SELECT {previews}, source.xmin::text, \
              key_size.bytes{} FROM (SELECT {readable_columns}, source.xmin FROM {relation} AS source\
-             {filter} ORDER BY {order} LIMIT {fetch}) AS source \
+             {filter} ORDER BY {order} LIMIT {fetch}{offset}) AS source \
              CROSS JOIN LATERAL (SELECT {key_texts}) AS key_text({key_parts}) \
              CROSS JOIN LATERAL (SELECT {key_size}) AS key_size(bytes)",
             if own_size { ", cursor_size.bytes" } else { "" },
+            offset = if skip > 0 {
+                format!(" OFFSET {skip}")
+            } else {
+                String::new()
+            },
         );
         if own_size {
             let texts = extra

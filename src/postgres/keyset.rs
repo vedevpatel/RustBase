@@ -18,7 +18,11 @@
 //!   connection or role, a replaced relation, changed metadata, another
 //!   ordering or filter) starts again from the first page.
 //! - [`Seek`]: First, Last, after or before a cursor, or from a cursor
-//!   inclusively (Refresh keeps the page anchored at its first row).
+//!   inclusively (Refresh keeps the page anchored at its first row, or at
+//!   its last when the first has no cursor). A row whose sort values are
+//!   over 8 KiB has no cursor; a step across it goes from the nearest row
+//!   that has one, passing over the rows between (`AfterSkipping`,
+//!   `BeforeSkipping`). Nothing in a keyset view is read by position.
 //! - [`page_query`]: the predicate and ORDER BY for a seek. Values are bound
 //!   parameters, never text in the SQL.
 //!
@@ -377,17 +381,43 @@ pub(super) enum Seek {
     AtOrAfter(Cursor),
     /// The page that ends just before a row.
     Before(Cursor),
+    /// The page that ends at a row, that row included: Refresh when the
+    /// page's first row has no cursor (over 8 KiB) but its last row has.
+    AtOrBefore(Cursor),
+    /// The page after a row, once `skip` rows after it are passed: Next
+    /// when the page's last rows have no cursor, from the nearest row
+    /// before them that has one. `skip` is under a page.
+    AfterSkipping(Cursor, usize),
+    /// The page before a row, once `skip` rows before it are passed:
+    /// Previous when the page's first rows have no cursor.
+    BeforeSkipping(Cursor, usize),
 }
 
 impl Seek {
     pub fn backward(&self) -> bool {
-        matches!(self, Self::Last | Self::Before(_))
+        matches!(
+            self,
+            Self::Last | Self::Before(_) | Self::AtOrBefore(_) | Self::BeforeSkipping(..)
+        )
     }
 
     pub fn cursor(&self) -> Option<&Cursor> {
         match self {
             Self::First | Self::Last => None,
-            Self::After(cursor) | Self::AtOrAfter(cursor) | Self::Before(cursor) => Some(cursor),
+            Self::After(cursor)
+            | Self::AtOrAfter(cursor)
+            | Self::Before(cursor)
+            | Self::AtOrBefore(cursor)
+            | Self::AfterSkipping(cursor, _)
+            | Self::BeforeSkipping(cursor, _) => Some(cursor),
+        }
+    }
+
+    /// Rows passed over after the cursor before the page starts.
+    pub fn skip(&self) -> usize {
+        match self {
+            Self::AfterSkipping(_, skip) | Self::BeforeSkipping(_, skip) => *skip,
+            _ => 0,
         }
     }
 
@@ -396,9 +426,10 @@ impl Seek {
         match self {
             Self::First => Landed::First,
             Self::Last => Landed::Last,
-            Self::After(_) => Landed::After,
+            Self::After(_) | Self::AfterSkipping(..) => Landed::After,
             Self::AtOrAfter(_) => Landed::AtOrAfter,
-            Self::Before(_) => Landed::Before,
+            Self::Before(_) | Self::BeforeSkipping(..) => Landed::Before,
+            Self::AtOrBefore(_) => Landed::AtOrBefore,
         }
     }
 }
@@ -412,6 +443,7 @@ pub(super) enum Landed {
     After,
     AtOrAfter,
     Before,
+    AtOrBefore,
 }
 
 /// What page a read asks for.
@@ -420,7 +452,9 @@ pub(super) enum Target {
     /// A table just opened: its first page, by keyset when the table can be
     /// paged that way, else by OFFSET.
     Open,
-    /// The OFFSET preview from row `offset` (bounded by the preview limit).
+    /// The OFFSET preview from row `offset`, in the default view only, and
+    /// only below the preview limit: a read asked for anything else fails
+    /// rather than read another page. Keyset views never ask for it.
     Offset(usize),
     /// A keyset page. A cursor read under another view, or a table that can
     /// no longer be paged by keyset, is reset to the first page.
@@ -432,9 +466,9 @@ pub(super) enum Target {
 pub(super) struct PageAsk {
     pub target: Target,
     pub view: ViewRequest,
-    /// Rows per page instead of the table's own, so the oracle tests can
-    /// cross many page boundaries with few rows.
-    #[cfg(test)]
+    /// Rows per page instead of the table's own: Refresh from the last row
+    /// reads as many rows as the page has, and the oracle tests cross many
+    /// page boundaries with few rows.
     pub rows: Option<usize>,
 }
 
@@ -443,17 +477,13 @@ impl PageAsk {
         Self {
             target,
             view,
-            #[cfg(test)]
             rows: None,
         }
     }
 
     /// Rows per page asked for, instead of the table's own.
     pub fn page_rows(&self) -> Option<usize> {
-        #[cfg(test)]
-        return self.rows;
-        #[cfg(not(test))]
-        None
+        self.rows
     }
 
     /// The OFFSET preview page from row `offset`, in the default view.
@@ -485,9 +515,18 @@ pub(super) struct KeysetPage {
     /// side it came from is assumed to have rows, unless it is an end.
     pub before: bool,
     pub after: bool,
-    /// The first and last rows' cursors; `None` on an empty page.
+    /// The first and last rows' cursors, or why there is none; `None` on
+    /// an empty page. For the tests: steps go from [`Self::front`] and
+    /// [`Self::back`].
+    #[cfg(test)]
     pub first: Option<Result<Cursor, CursorProblem>>,
+    #[cfg(test)]
     pub last: Option<Result<Cursor, CursorProblem>>,
+    /// The cursor nearest each end of the page that could be made, with its
+    /// row's index: the first and last rows' own, unless their sort values
+    /// are over 8 KiB. Steps across such a boundary go from these.
+    pub front: Option<(usize, Cursor)>,
+    pub back: Option<(usize, Cursor)>,
 }
 
 /// A keyset read's statement: the WHERE predicate (none for First and
@@ -495,6 +534,8 @@ pub(super) struct KeysetPage {
 pub(super) struct PageQuery {
     pub predicate: Option<String>,
     pub order: String,
+    /// Rows to pass over before the page (see [`Seek::AfterSkipping`]).
+    pub skip: usize,
     /// Indexes into the cursor's values, one per `$n`, in order.
     params: Vec<usize>,
     cursor: Option<CursorValues>,
@@ -569,12 +610,16 @@ pub(super) fn page_query(view: &ViewSpec, seek: &Seek) -> PageQuery {
             return PageQuery {
                 predicate: None,
                 order,
+                skip: 0,
                 params: Vec::new(),
                 cursor: None,
             };
         }
-        Seek::After(cursor) | Seek::Before(cursor) => (false, cursor),
-        Seek::AtOrAfter(cursor) => (true, cursor),
+        Seek::After(cursor)
+        | Seek::Before(cursor)
+        | Seek::AfterSkipping(cursor, _)
+        | Seek::BeforeSkipping(cursor, _) => (false, cursor),
+        Seek::AtOrAfter(cursor) | Seek::AtOrBefore(cursor) => (true, cursor),
     };
     // In the read's own direction, "before" a cursor is "after" it.
     let columns = if backward && !invert {
@@ -593,6 +638,7 @@ pub(super) fn page_query(view: &ViewSpec, seek: &Seek) -> PageQuery {
     PageQuery {
         predicate: Some(predicate),
         order,
+        skip: seek.skip(),
         params: builder.params,
         cursor: Some(cursor.values.clone()),
     }

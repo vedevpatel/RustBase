@@ -96,8 +96,12 @@ async fn attnum(owner: &Client, table: &str, column: &str) -> i16 {
 }
 
 /// The whole table, one page of `rows` at a time: forward from First
-/// through Next, or backward from Last through Previous, as the user would.
-/// Gives up after `limit` pages, so a broken engine cannot loop forever.
+/// through Next, or backward from Last through Previous, as the pane steps
+/// (from the cursor nearest the edge; see `Paging::ask`). Strict: every
+/// page after the first must be the one asked for (no restart from an end
+/// on an unchanged table), and the pages are joined as they come, so a row
+/// shown twice or skipped fails the comparison with the oracle. Gives up
+/// after `limit` pages, so a broken engine cannot loop forever.
 async fn travel(
     reader: &ReadConnection,
     table: &TableRef,
@@ -106,7 +110,7 @@ async fn travel(
     backward: bool,
     limit: usize,
 ) -> Result<Vec<Vec<String>>, String> {
-    let mut seen: Vec<Vec<String>> = Vec::new();
+    let mut pages: Vec<Vec<Vec<String>>> = Vec::new();
     let start = if backward { Seek::Last } else { Seek::First };
     let mut page = reader
         .load_view(table, &ask(Target::Keyset(start), view, rows))
@@ -114,51 +118,45 @@ async fn travel(
         .map_err(|error| error.message)?;
     for _ in 0..limit {
         let found = keyset(&page);
-        let keys = keys_of(&page);
-        if backward {
-            if found.landed == Landed::First && !seen.is_empty() {
-                // Previous reached the start with less than a page and showed
-                // the whole first page: it must run into the rows already
-                // seen, and only the rows before them are new.
-                let joined = keys
-                    .iter()
-                    .position(|key| *key == seen[0])
-                    .ok_or("the first page does not reach the rows after it")?;
-                if keys[joined..].iter().zip(&seen).any(|(a, b)| a != b) {
-                    return Err("the first page disagrees with the rows after it".into());
-                }
-                seen.splice(0..0, keys[..joined].iter().cloned());
-            } else {
-                seen.splice(0..0, keys);
-            }
-            if !found.before {
-                return Ok(seen);
-            }
-            let first = match &found.first {
-                Some(Ok(cursor)) => cursor.clone(),
-                other => return Err(format!("no cursor to go back from: {other:?}")),
-            };
-            page = reader
-                .load_view(table, &ask(Target::Keyset(Seek::Before(first)), view, rows))
-                .await
-                .map_err(|error| error.message)?;
-        } else {
-            if found.landed == Landed::Last && !seen.is_empty() {
-                return Err("Next found nothing and fell back to the last page".into());
-            }
-            seen.extend(keys);
-            if !found.after {
-                return Ok(seen);
-            }
-            let last = match &found.last {
-                Some(Ok(cursor)) => cursor.clone(),
-                other => return Err(format!("no cursor to go on from: {other:?}")),
-            };
-            page = reader
-                .load_view(table, &ask(Target::Keyset(Seek::After(last)), view, rows))
-                .await
-                .map_err(|error| error.message)?;
+        let expected = match (pages.is_empty(), backward) {
+            (true, false) => Landed::First,
+            (true, true) => Landed::Last,
+            (false, false) => Landed::After,
+            (false, true) => Landed::Before,
+        };
+        if found.landed != expected {
+            return Err(format!(
+                "page {} landed {:?}, not {expected:?}",
+                pages.len(),
+                found.landed
+            ));
         }
+        let count = page.row_count();
+        pages.push(keys_of(&page));
+        let more = if backward { found.before } else { found.after };
+        if !more {
+            if backward {
+                pages.reverse();
+            }
+            return Ok(pages.concat());
+        }
+        let seek = if backward {
+            match &found.front {
+                Some((0, cursor)) => Seek::Before(cursor.clone()),
+                Some((index, cursor)) => Seek::BeforeSkipping(cursor.clone(), *index),
+                None => return Err("no cursor to go back from".into()),
+            }
+        } else {
+            match &found.back {
+                Some((index, cursor)) if *index + 1 == count => Seek::After(cursor.clone()),
+                Some((index, cursor)) => Seek::AfterSkipping(cursor.clone(), count - 1 - index),
+                None => return Err("no cursor to go on from".into()),
+            }
+        };
+        page = reader
+            .load_view(table, &ask(Target::Keyset(seek), view, rows))
+            .await
+            .map_err(|error| error.message)?;
     }
     Err(format!("still going after {limit} pages"))
 }
@@ -186,7 +184,57 @@ async fn check_view(
             Ok(expected),
             "{what}, backward, {rows} a page"
         );
+        zigzag(reader, table, view, rows, expected, what).await;
     }
+}
+
+/// Direction changes: two pages on from First, one back, two on, then back
+/// to the start. Every page must be exactly the oracle's rows at its place,
+/// so a page that repeats or skips rows on turning fails.
+async fn zigzag(
+    reader: &ReadConnection,
+    table: &TableRef,
+    view: &ViewRequest,
+    rows: usize,
+    expected: &[Vec<String>],
+    what: &str,
+) {
+    let mut page = reader
+        .load_view(table, &ask(Target::Keyset(Seek::First), view, rows))
+        .await
+        .unwrap();
+    let mut at = 0;
+    let moves = [true, true, false, true, true, false, false, false, false];
+    for forward in moves {
+        let shown = keys_of(&page);
+        assert_eq!(
+            shown,
+            expected[at..at + shown.len()],
+            "{what}, {rows} a page, at {at}"
+        );
+        let found = keyset(&page);
+        let seek = match forward {
+            true if found.after => Seek::After(cursor(&found.last)),
+            false if found.before => Seek::Before(cursor(&found.first)),
+            _ => continue,
+        };
+        page = reader
+            .load_view(table, &ask(Target::Keyset(seek), view, rows))
+            .await
+            .unwrap();
+        at = if forward {
+            at + shown.len()
+        } else {
+            at.checked_sub(page.row_count())
+                .unwrap_or_else(|| panic!("{what}: went back past the start"))
+        };
+    }
+    let shown = keys_of(&page);
+    assert_eq!(
+        shown,
+        expected[at..at + shown.len()],
+        "{what}, {rows} a page, at {at}"
+    );
 }
 
 const ORACLE_FIXTURE: &str = "
@@ -528,6 +576,32 @@ fn keyset_reads_take_one_flight_when_warm() {
             );
             assert_eq!(page.row_count(), 100);
         }
+        // Previous that reaches the start with less than a page: just those
+        // rows, in the same one flight, never the rows after them again.
+        let mut page = reader
+            .load_view(
+                &table,
+                &PageAsk::new(Target::Keyset(Seek::Last), view.clone()),
+            )
+            .await
+            .unwrap();
+        for first in ["251", "151", "51", "1"] {
+            let previous = Seek::Before(cursor(&keyset(&page).first));
+            page = reader
+                .load_view(
+                    &table,
+                    &PageAsk::new(Target::Keyset(previous), view.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (page.flights, page.cell(0, 0)),
+                (1, Cell::Text(first.into()))
+            );
+        }
+        assert_eq!(page.row_count(), 50);
+        assert_eq!(page.cell(49, 0), Cell::Text("50".into()));
+        assert!(!keyset(&page).before && keyset(&page).landed == Landed::Before);
     }));
 }
 
@@ -680,107 +754,189 @@ fn ineligible_tables_keep_the_offset_preview() {
     }));
 }
 
-/// Sort values over 8 KiB are never cut to make a cursor: that boundary
-/// has none, and the page beyond it is found by position, within the
-/// preview limit. The other boundary still works.
+/// One step through the pane's own navigation state.
+async fn go(
+    reader: &ReadConnection,
+    table: &TableRef,
+    paging: &Paging,
+    step: Step,
+) -> (TablePage, Paging) {
+    let ask = paging
+        .ask(step)
+        .unwrap_or_else(|| panic!("{step:?} is not offered at {:?}", paging.position()));
+    let page = reader.load_view(table, &ask).await.unwrap();
+    let next = Paging::after_read(Some(paging), &page);
+    (page, next)
+}
+
+/// Sort values over 8 KiB are never cut to make a cursor: such a row has
+/// none. Steps across it go from the nearest row that has one, so they
+/// work at any depth, beyond the preview limit and after Last, in the
+/// view's own order, and the page they reach has cursors again. Refresh
+/// anchors at the last row when the first has no cursor; with neither, it
+/// is not offered (the page stays, and its note says why). Nothing is ever
+/// read by position in a keyset view, so nothing is clamped.
 #[test]
 #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
-fn oversized_cursors_fall_back_to_offset() {
-    runtime().unwrap().block_on(Box::pin(async {
-        let owner = owner().await;
-        owner
-            .batch_execute(
-                "CREATE SCHEMA p21b1_large;
-                 GRANT USAGE ON SCHEMA p21b1_large TO rustbase_reader;
-                 CREATE TABLE p21b1_large.t (k text PRIMARY KEY, label text);
-                 INSERT INTO p21b1_large.t VALUES
-                     ('a', 'x'), ('b', repeat('l', 9000)), (repeat('m', 9000), 'y'),
-                     ('n', 'z'), ('o', 'w'), ('p', 'v');
-                 GRANT SELECT ON p21b1_large.t TO rustbase_reader;",
-            )
-            .await
-            .unwrap();
-        let session = connect().await;
-        let reader = &session.reader;
-        let table = table_in(&session, "p21b1_large", "t");
-        let view = ViewRequest::default();
-        // Pages of two: [a, b], [m…, n], [o, p].
-        let first = reader
-            .load_view(&table, &ask(Target::Keyset(Seek::First), &view, 2))
-            .await
-            .unwrap();
-        let second = reader
-            .load_view(
-                &table,
-                &ask(
-                    Target::Keyset(Seek::After(cursor(&keyset(&first).last))),
-                    &view,
-                    2,
-                ),
-            )
-            .await
-            .unwrap();
-        let found = keyset(&second);
-        assert_eq!(
-            found.first.as_ref().unwrap().as_ref().err(),
-            Some(&CursorProblem::TooLarge { bytes: 9000 })
-        );
-        assert!(found.last.as_ref().unwrap().is_ok());
-        assert!(
-            matches!(second.cell(0, 0), Cell::Preview(_)),
-            "only a preview was sent"
-        );
-        // Previous from it goes by position; Next by key.
-        let mut paging = Paging::after_read(None, &first);
-        paging = Paging::after_read(Some(&paging), &second);
-        assert_eq!(paging.position(), Some(2));
-        match paging.ask(Step::Previous).map(|ask| ask.target) {
-            Some(Target::Offset(0)) => {}
-            other => panic!("Previous should fall back to OFFSET 0: {other:?}"),
-        }
-        match paging.ask(Step::Next).map(|ask| ask.target) {
-            Some(Target::Keyset(Seek::After(_))) => {}
-            other => panic!("Next should stay keyset: {other:?}"),
-        }
-        let back = reader
-            .load_view(&table, &paging.ask(Step::Previous).unwrap())
-            .await
-            .unwrap();
-        assert!(back.keyset.is_none() && back.cell(0, 0) == Cell::Text("a".into()));
-        let paging = Paging::after_read(Some(&paging), &back);
-        assert!(paging.has_ends(), "First and Last return to keyset");
-
-        // A sort column outside the key, over 8 KiB together with the key.
-        let label = attnum(&owner, "p21b1_large.t", "label").await;
-        let by_label = ViewRequest {
-            ordering: SortOrder::by([SortKey::ascending(label)]),
-            ..ViewRequest::default()
-        };
-        // Labels in order: l…, v, w, x, y, z: the first row's cursor is over.
-        let page = reader
-            .load_view(&table, &ask(Target::Keyset(Seek::First), &by_label, 2))
-            .await
-            .unwrap();
-        assert_eq!(
-            keyset(&page).first.as_ref().unwrap().as_ref().err(),
-            Some(&CursorProblem::TooLarge { bytes: 9001 })
-        );
-        assert_eq!(keys_of(&page)[1], ["p"]);
-        let expected = oracle(
-            &owner,
-            "p21b1_large.t",
-            &format!("CASE WHEN octet_length(k) > 8192 THEN '{TOO_LARGE}' ELSE k END"),
-            "label, k",
-        )
-        .await;
-        // Forward travel never needs the oversized boundary.
-        assert_eq!(
-            travel(reader, &table, &by_label, 2, false, 10)
+fn oversized_cursors_never_move_the_reader() {
+    on_a_large_stack(|| {
+        runtime().unwrap().block_on(Box::pin(async {
+            let owner = owner().await;
+            // 10,500 rows: pages of 100 line up from First and from Last.
+            // Rows over 8 KiB at page edges: the first row at 200 and 10,100,
+            // the last at 399 and 10,299, both at 10,300 and 10,399.
+            owner
+                .batch_execute(
+                    "CREATE SCHEMA p21b1_large;
+                     GRANT USAGE ON SCHEMA p21b1_large TO rustbase_reader;
+                     CREATE TABLE p21b1_large.t (k text PRIMARY KEY, label text);
+                     INSERT INTO p21b1_large.t
+                     SELECT lpad(i::text, 6, '0')
+                            || CASE WHEN i - 1 IN (200, 399, 10100, 10299, 10300, 10399)
+                                    THEN repeat('x', 9000) ELSE '' END,
+                            'n' || i
+                     FROM generate_series(1, 10500) AS i;
+                     CREATE TABLE p21b1_large.labelled (k text PRIMARY KEY, label text);
+                     INSERT INTO p21b1_large.labelled VALUES
+                         ('a', 'x'), ('b', repeat('l', 9000)), (repeat('m', 9000), 'y'),
+                         ('n', 'z'), ('o', 'w'), ('p', 'v');
+                     GRANT SELECT ON ALL TABLES IN SCHEMA p21b1_large TO rustbase_reader;",
+                )
                 .await
-                .as_deref(),
-            Ok(&expected[..])
-        );
-    }));
+                .unwrap();
+            let session = connect().await;
+            let reader = &session.reader;
+            let table = table_in(&session, "p21b1_large", "t");
+            let expected = oracle(
+                &owner,
+                "p21b1_large.t",
+                &format!("CASE WHEN octet_length(k) > 8192 THEN '{TOO_LARGE}' ELSE k END"),
+                "k",
+            )
+            .await;
+            assert_eq!(expected.len(), 10_500);
+            let rows_at =
+                |position: usize, rows: usize| expected[position..position + rows].to_vec();
+
+            // Forward from First, through every edge, as the pane steps.
+            let mut page = reader
+                .load_view(&table, &PageAsk::new(Target::Open, ViewRequest::default()))
+                .await
+                .unwrap();
+            let mut paging = Paging::after_read(None, &page);
+            let mut seen = keys_of(&page);
+            let mut checked = Vec::new();
+            while paging.can(Step::Next) {
+                (page, paging) = go(reader, &table, &paging, Step::Next).await;
+                let position = paging.position().expect("counted from First");
+                assert!(page.keyset.is_some(), "a keyset page at {position}");
+                assert_eq!(keyset(&page).landed, Landed::After, "at {position}");
+                assert_eq!(keys_of(&page), rows_at(position, page.row_count()));
+                seen.extend(keys_of(&page));
+                if [200, 300, 10_100, 10_200, 10_300].contains(&position) {
+                    // Refresh keeps the page exactly, with its place: inside
+                    // the preview limit and beyond it alike.
+                    let first_oversized = keys_of(&page)[0] == [TOO_LARGE];
+                    let last_oversized = keys_of(&page)[99] == [TOO_LARGE];
+                    if first_oversized && last_oversized {
+                        assert!(!paging.can(Step::Refresh), "at {position}");
+                        assert!(paging.note().is_some(), "the page says why, at {position}");
+                        assert!(paging.can(Step::First) && paging.can(Step::Last));
+                    } else {
+                        let ask = paging.ask(Step::Refresh).unwrap();
+                        match (&ask.target, first_oversized) {
+                            (Target::Keyset(Seek::AtOrBefore(_)), true)
+                            | (Target::Keyset(Seek::AtOrAfter(_)), false) => {}
+                            (other, _) => panic!("Refresh at {position} asked {other:?}"),
+                        }
+                        let (again, kept) = go(reader, &table, &paging, Step::Refresh).await;
+                        assert_eq!(keys_of(&again), keys_of(&page), "Refresh at {position}");
+                        assert_eq!(kept.position(), Some(position));
+                        assert!(paging.note().is_none());
+                    }
+                    checked.push(position);
+                }
+            }
+            assert_eq!(checked, [200, 300, 10_100, 10_200, 10_300]);
+            assert_eq!(seen, expected, "forward: every row once");
+            assert_eq!(paging.position(), Some(10_400));
+
+            // Backward from Last: the place is unknown until the start, and
+            // every edge is crossed from the nearest cursor.
+            (page, paging) = go(reader, &table, &paging, Step::Last).await;
+            let mut pages = vec![keys_of(&page)];
+            let mut refreshed = false;
+            while paging.can(Step::Previous) {
+                (page, paging) = go(reader, &table, &paging, Step::Previous).await;
+                assert_eq!(keyset(&page).landed, Landed::Before);
+                if keys_of(&page)[0] == [TOO_LARGE] && keys_of(&page)[99] != [TOO_LARGE] {
+                    // Refresh after Last, with no known place, keeps the page.
+                    let (again, kept) = go(reader, &table, &paging, Step::Refresh).await;
+                    assert_eq!(keys_of(&again), keys_of(&page));
+                    assert_eq!(kept.position(), paging.position());
+                    refreshed = true;
+                }
+                pages.push(keys_of(&page));
+            }
+            assert!(refreshed);
+            assert_eq!(paging.position(), Some(0), "the start is known");
+            pages.reverse();
+            assert_eq!(pages.concat(), expected, "backward: every row once");
+
+            // Nothing is read by position in a keyset view or past the
+            // preview: refused, never clamped to another page.
+            let deep = reader.load_view(&table, &PageAsk::offset(12_000)).await;
+            assert!(deep.is_err(), "a position past the preview was read");
+            let label = attnum(&owner, "p21b1_large.t", "label").await;
+            let by_label = ViewRequest {
+                ordering: SortOrder::by([SortKey::ascending(label)]),
+                ..ViewRequest::default()
+            };
+            let sorted = reader
+                .load_view(&table, &PageAsk::new(Target::Offset(100), by_label))
+                .await;
+            assert!(
+                sorted.is_err(),
+                "OFFSET would have ignored the view's order"
+            );
+
+            // A sort column outside the key, over 8 KiB together with the
+            // key: both ways, from the nearest cursors.
+            let labelled = table_in(&session, "p21b1_large", "labelled");
+            let label = attnum(&owner, "p21b1_large.labelled", "label").await;
+            let by_label = ViewRequest {
+                ordering: SortOrder::by([SortKey::ascending(label)]),
+                ..ViewRequest::default()
+            };
+            let page = reader
+                .load_view(&labelled, &ask(Target::Keyset(Seek::First), &by_label, 2))
+                .await
+                .unwrap();
+            assert_eq!(
+                keyset(&page).first.as_ref().unwrap().as_ref().err(),
+                Some(&CursorProblem::TooLarge { bytes: 9001 })
+            );
+            assert!(matches!(keyset(&page).front, Some((1, _))));
+            let expected = oracle(
+                &owner,
+                "p21b1_large.labelled",
+                &format!("CASE WHEN octet_length(k) > 8192 THEN '{TOO_LARGE}' ELSE k END"),
+                "label, k",
+            )
+            .await;
+            for rows in [2, 3, 4] {
+                for backward in [false, true] {
+                    assert_eq!(
+                        travel(reader, &labelled, &by_label, rows, backward, 10)
+                            .await
+                            .as_deref(),
+                        Ok(&expected[..]),
+                        "{rows} a page, backward {backward}"
+                    );
+                }
+            }
+        }));
+    });
 }
 
 /// Another connection changes the table between page reads. Cursors compare
@@ -1170,6 +1326,7 @@ fn keyset_plans_start_at_the_cursor() {
                     query.predicate.as_deref(),
                     &query.order,
                     101,
+                    0,
                 );
                 let select = declare
                     .split_once(" CURSOR FOR ")

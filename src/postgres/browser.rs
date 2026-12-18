@@ -1357,7 +1357,15 @@ impl PostgresPane {
             reading: self.reads.is_pending() && !stopping,
             stopping,
             pages,
-            can_refresh: self.session.is_some() && !busy && self.selected_table.is_some(),
+            // A page whose edges have no cursors cannot be refreshed in
+            // place; the page note says so (`Paging::note`).
+            can_refresh: self.session.is_some()
+                && !busy
+                && self.selected_table.is_some()
+                && self
+                    .page
+                    .as_ref()
+                    .is_none_or(|page| page.paging.can(Step::Refresh)),
             can_save: self.session.is_some() && self.profile_id.is_none(),
             can_disconnect: self.session.is_some() || busy,
         }

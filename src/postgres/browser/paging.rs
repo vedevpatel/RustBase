@@ -15,9 +15,8 @@
 
 use crate::grid::{GridSource as _, thousands};
 
-use super::super::connection::{MAX_PREVIEW_ROWS, TablePage};
+use super::super::connection::TablePage;
 use super::super::keyset::{Cursor, KeysetPage, Landed, PageAsk, Reset, Seek, Target, ViewRequest};
-use super::super::value::CursorProblem;
 
 /// A navigation the user can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,13 +54,13 @@ enum Mode {
         keyset_capable: bool,
     },
     Keyset {
-        first: Option<Result<Cursor, CursorProblem>>,
-        last: Option<Result<Cursor, CursorProblem>>,
+        /// The cursors nearest the page's ends, with their rows' indexes
+        /// (see `KeysetPage::front`): normally the first and last rows'.
+        front: Option<(usize, Cursor)>,
+        back: Option<(usize, Cursor)>,
         before: bool,
         after: bool,
         position: Option<usize>,
-        landed: Landed,
-        limit: usize,
     },
 }
 
@@ -93,13 +92,11 @@ impl Paging {
             Some(keyset) => {
                 let position = position(previous, keyset, rows);
                 Mode::Keyset {
-                    first: keyset.first.clone(),
-                    last: keyset.last.clone(),
+                    front: keyset.front.clone(),
+                    back: keyset.back.clone(),
                     before: keyset.before,
                     after: keyset.after,
                     position,
-                    landed: keyset.landed,
-                    limit: page.limit,
                 }
             }
         };
@@ -151,8 +148,22 @@ impl Paging {
         )
     }
 
+    /// Said above the grid: why the last read was reset, or what this page
+    /// cannot do because its rows' sort values are too large for cursors.
     pub fn note(&self) -> Option<&'static str> {
-        self.note
+        self.note.or_else(|| {
+            let Mode::Keyset { before, after, .. } = self.mode else {
+                return None;
+            };
+            let stuck = (self.rows > 0 && !self.can(Step::Refresh))
+                || (before && !self.can(Step::Previous))
+                || (after && !self.can(Step::Next));
+            stuck.then_some(
+                "The rows at this page's edges have sort values over 8 KiB, too large to mark \
+                 its place, so it cannot be refreshed or left from here. First and Last still \
+                 work.",
+            )
+        })
     }
 
     /// Whether the page is the first one: an empty table, or no rows before.
@@ -248,68 +259,56 @@ impl Paging {
 
             (Mode::Keyset { .. }, Step::First) => Target::Keyset(Seek::First),
             (Mode::Keyset { .. }, Step::Last) => Target::Keyset(Seek::Last),
+            // Refresh keeps the page where it is, anchored at its first row;
+            // when that row has no cursor (over 8 KiB), at its last, reading
+            // as many rows as the page has. With neither, it is not offered:
+            // a read by position could land on another page.
+            (Mode::Keyset { front, back, .. }, Step::Refresh) => {
+                let last = self.rows.saturating_sub(1);
+                match (front, back) {
+                    (None, None) if self.rows == 0 => Target::Keyset(Seek::First),
+                    (Some((0, cursor)), _) => Target::Keyset(Seek::AtOrAfter(cursor.clone())),
+                    (_, Some((index, cursor))) if *index == last => {
+                        let mut ask = PageAsk::new(
+                            Target::Keyset(Seek::AtOrBefore(cursor.clone())),
+                            self.view.clone(),
+                        );
+                        ask.rows = Some(self.rows);
+                        return Some(ask);
+                    }
+                    _ => return None,
+                }
+            }
+            // Next and Previous go from the cursor nearest that edge, passing
+            // over the page's rows beyond it: at most a page, at any depth,
+            // and the page they reach has cursors of its own.
             (
                 Mode::Keyset {
-                    first,
-                    landed,
-                    position,
-                    ..
-                },
-                Step::Refresh,
-            ) => match first {
-                Some(Ok(cursor)) => Target::Keyset(Seek::AtOrAfter(cursor.clone())),
-                // An empty table: read it again from the start.
-                None => Target::Keyset(Seek::First),
-                // No cursor for the first row (over 8 KiB): by position
-                // when it is known, else from the end it was reached from.
-                Some(Err(_)) => match position {
-                    Some(position) => Target::Offset(*position),
-                    None if *landed == Landed::Last => Target::Keyset(Seek::Last),
-                    None => Target::Keyset(Seek::First),
-                },
-            },
-            (
-                Mode::Keyset {
-                    last,
+                    back: Some((index, cursor)),
                     after: true,
-                    position,
                     ..
                 },
                 Step::Next,
-            ) => match last {
-                Some(Ok(cursor)) => Target::Keyset(Seek::After(cursor.clone())),
-                // The boundary row's sort values are over 8 KiB: they are
-                // never cut to fit, so the next page is found by position,
-                // within the preview limit, or not at all.
-                Some(Err(_)) => {
-                    let next = (*position)? + self.rows;
-                    if next >= MAX_PREVIEW_ROWS {
-                        return None;
-                    }
-                    Target::Offset(next)
-                }
-                None => return None,
-            },
+            ) => {
+                let skip = self.rows.saturating_sub(1) - index;
+                Target::Keyset(if skip == 0 {
+                    Seek::After(cursor.clone())
+                } else {
+                    Seek::AfterSkipping(cursor.clone(), skip)
+                })
+            }
             (
                 Mode::Keyset {
-                    first,
+                    front: Some((index, cursor)),
                     before: true,
-                    position,
-                    limit,
                     ..
                 },
                 Step::Previous,
-            ) => match first {
-                Some(Ok(cursor)) => Target::Keyset(Seek::Before(cursor.clone())),
-                Some(Err(_)) => {
-                    let position = (*position)?;
-                    if position > MAX_PREVIEW_ROWS {
-                        return None;
-                    }
-                    Target::Offset(position.saturating_sub(*limit))
-                }
-                None => return None,
-            },
+            ) => Target::Keyset(if *index == 0 {
+                Seek::Before(cursor.clone())
+            } else {
+                Seek::BeforeSkipping(cursor.clone(), *index)
+            }),
             (Mode::Keyset { .. }, Step::Next | Step::Previous) => return None,
         };
         Some(PageAsk::new(target, self.view.clone()))
@@ -347,5 +346,9 @@ fn position(previous: Option<&Paging>, keyset: &KeysetPage, rows: usize) -> Opti
         Landed::After => before.map(|position| position + before_rows),
         Landed::AtOrAfter => before,
         Landed::Before => before.and_then(|position| position.checked_sub(rows)),
+        // Refresh from the last row: the page still ends where it did.
+        Landed::AtOrBefore => {
+            before.and_then(|position| (position + before_rows).checked_sub(rows))
+        }
     }
 }

@@ -414,8 +414,9 @@ impl Fixture {
     /// First, Last and back, through the pane's own steps, with what the
     /// footer offers at each page (P2.1b.1). Fidelity.Paged has 130 rows,
     /// so Last shows rows 31–130 with no number, and Previous from there
-    /// reaches the start with less than a page and shows the whole first
-    /// page instead.
+    /// reaches the start with less than a page: it shows just rows 1–30,
+    /// never rows already seen again. Direction changes keep the grid's
+    /// focus, selection and column width, and each step is one read.
     async fn check_keyset_navigation(&self, cx: &mut AsyncApp) -> Result<(), String> {
         let paged = self
             .update(cx, |pane, _, _| {
@@ -437,42 +438,54 @@ impl Fixture {
                 pages.can_go_last,
             ))
         };
-        let steps: [(Option<Step>, Option<usize>, usize, Footer); 5] = [
-            (
-                None,
-                Some(0),
-                100,
-                ("Rows 1–100".into(), false, false, true, true),
-            ),
-            (
-                Some(Step::Last),
-                None,
-                100,
-                ("Last 100 rows".into(), true, true, false, false),
-            ),
-            (
-                Some(Step::Previous),
-                Some(0),
-                100,
-                ("Rows 1–100".into(), false, false, true, true),
-            ),
-            (
-                Some(Step::Next),
-                Some(100),
-                30,
-                ("Rows 101–130".into(), true, true, false, false),
-            ),
-            (
-                Some(Step::First),
-                Some(0),
-                100,
-                ("Rows 1–100".into(), false, false, true, true),
-            ),
+        let open = (
+            Some(0),
+            100,
+            ("Rows 1–100".to_owned(), false, false, true, true),
+        );
+        let last = (
+            None,
+            100,
+            ("Last 100 rows".to_owned(), true, true, false, false),
+        );
+        let start = (
+            Some(0),
+            30,
+            ("Rows 1–30".to_owned(), false, false, true, true),
+        );
+        let rest = (
+            Some(30),
+            100,
+            ("Rows 31–130".to_owned(), true, true, false, false),
+        );
+        let tail = (
+            Some(100),
+            30,
+            ("Rows 101–130".to_owned(), true, true, false, false),
+        );
+        // Place, rows and footer expected after a step.
+        type Shown = (Option<usize>, usize, Footer);
+        let steps: [(Option<Step>, Shown); 8] = [
+            (None, open.clone()),
+            (Some(Step::Last), last),
+            (Some(Step::Previous), start.clone()),
+            (Some(Step::Next), rest),
+            (Some(Step::Previous), start),
+            (Some(Step::First), open.clone()),
+            (Some(Step::Next), tail),
+            (Some(Step::Previous), open),
         ];
-        for (step, position, rows, expected) in steps {
+        let mut kept: Option<(Entity<crate::grid::GridPane>, FocusHandle)> = None;
+        for (step, (position, rows, expected)) in steps {
             match step {
                 None => self.load(cx, paged, 0).await?,
-                Some(step) => self.update(cx, |pane, window, cx| pane.go(step, window, cx))?,
+                Some(step) => self.update(cx, |pane, window, cx| {
+                    let grid = pane.page.as_ref().expect("a page").grid.clone();
+                    let focus = grid.read(cx).focus_handle(cx);
+                    grid.update(cx, |view, cx| view.fixture_select(3, 1, 278., cx));
+                    kept = Some((grid, focus));
+                    pane.go(step, window, cx)
+                })?,
             }
             let (place, shown) = self
                 .wait_for(cx, "the keyset page", |pane, _| {
@@ -484,6 +497,18 @@ impl Fixture {
                 return Err(format!(
                     "After {step:?} at {place:?} the footer showed {shown:?}, expected {expected:?}."
                 ));
+            }
+            if let Some((grid, focus)) = kept.take() {
+                let held = self.update(cx, |pane, window, cx| {
+                    pane.page.as_ref().unwrap().grid == grid
+                        && focus.is_focused(window)
+                        && grid.read(cx).fixture_selection(cx) == Some((3, 1, 278.))
+                })?;
+                if !held {
+                    return Err(format!(
+                        "{step:?} lost the grid's focus, selection or resized column."
+                    ));
+                }
             }
         }
         Ok(())
