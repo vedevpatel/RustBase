@@ -135,8 +135,14 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
+        // Without a known place in the table, a number would be invented.
+        let label = if self.source.numbered() {
+            (self.source.row_offset() + row + 1).to_string()
+        } else {
+            String::new()
+        };
         div().id(("row", row)).child(gutter(
-            (self.source.row_offset() + row + 1).to_string(),
+            label,
             self.source.row_offset() + self.source.row_count(),
             cx,
         ))
@@ -232,7 +238,7 @@ impl TableDelegate for GridDelegate {
 
     fn row_label(&self, row: usize, _: &App) -> Option<SharedString> {
         // Each virtualized cell supplies its own name when the tree is active.
-        Some(format!("Row {}", thousands(self.source.row_offset() + row + 1)).into())
+        Some(row_name(self.source.as_ref(), row).into())
     }
 
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
@@ -677,6 +683,16 @@ impl GridStatus {
     }
 }
 
+/// How a row is named to the reader: its place in the table when known,
+/// else its place on the page, so no absolute number is ever invented.
+fn row_name(source: &dyn GridSource, row: usize) -> String {
+    if source.numbered() {
+        format!("Row {}", thousands(source.row_offset() + row + 1))
+    } else {
+        format!("Row {} on this page", thousands(row + 1))
+    }
+}
+
 /// The shown value and the tooltip for the selected cell of `source`.
 fn footer_text(source: &dyn GridSource, row: usize, col: usize) -> (String, String) {
     let cell = source.cell_view(row, col);
@@ -688,19 +704,19 @@ fn footer_text(source: &dyn GridSource, row: usize, col: usize) -> (String, Stri
     };
     let tooltip = if cell.is_preview() {
         format!(
-            "{} · Row {}
+            "{} · {}
 Preview only · full value unavailable for copy
 {}",
             source.column_name(col),
-            thousands(source.row_offset() + row + 1),
+            row_name(source, row),
             cell.raw()
         )
     } else {
         format!(
-            "{} · Row {}
+            "{} · {}
 {label}",
             source.column_name(col),
-            thousands(source.row_offset() + row + 1)
+            row_name(source, row)
         )
     };
     (value, tooltip)
@@ -942,7 +958,7 @@ fn cluster_start(text: &str, at: usize) -> usize {
     }
 }
 
-fn thousands(n: usize) -> String {
+pub fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {

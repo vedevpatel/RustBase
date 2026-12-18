@@ -7,7 +7,7 @@ mod view;
 
 pub use presentation::{CellKind, initial_width};
 pub use synthetic::{ROWS, Synthetic, Workload};
-pub use view::{GridPane, GridStatus, first_cell_at, run_check};
+pub use view::{GridPane, GridStatus, first_cell_at, run_check, thousands};
 
 /// What the grid shows at launch; set from the command line.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +60,12 @@ pub trait GridSource: 'static {
     }
     fn row_offset(&self) -> usize {
         0
+    }
+    /// Whether rows have absolute numbers (`row_offset` + row + 1). A page
+    /// whose place in the table is unknown has none: its gutter is blank,
+    /// and labels name the row within the page instead.
+    fn numbered(&self) -> bool {
+        true
     }
     /// Initial column width in pixels.
     fn column_width(&self, _col: usize) -> f32 {

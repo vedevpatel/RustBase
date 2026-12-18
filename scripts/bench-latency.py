@@ -50,6 +50,15 @@ THEORETICAL = {
     # with the key's parameters, FETCH and the checks, COMMIT, pipelined).
     "value.orders": 1,
     "value.users": 1,
+    # P2.1b.1: keyset pages read through a DECLARE with the cursor's values
+    # as parameters, pipelined like a value load; a cold open reads the
+    # columns first.
+    "keyset.open": 2,
+    "keyset.next": 1,
+    "keyset.previous": 1,
+    "keyset.refresh": 1,
+    "keyset.last": 1,
+    "keyset.first": 1,
 }
 # Operations whose round trips are known exactly: they calibrate the relay.
 CALIBRATION = ("calibrate.query", "calibrate.sequential5", "calibrate.pipelined5", "calibrate.large")

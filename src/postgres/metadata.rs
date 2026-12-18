@@ -65,7 +65,40 @@ pub(super) fn columns_sql(oid: u32) -> String {
            END,
            a.attnum, a.atttypid,
            has_column_privilege(a.attrelid, 'xmin', 'SELECT'),
-           inheritance.parent
+           inheritance.parent,
+           a.attnotnull,
+           -- Keyset paging (P2.1b.1) compares with pg_catalog's own
+           -- operators, so it orders only by a type whose default btree
+           -- operator class is built from them: the order ORDER BY uses is
+           -- then the order the comparisons use. An extension type with
+           -- operators of its own (citext) is not, and pages by OFFSET.
+           -- The class ORDER BY picks: one for the type itself first, else
+           -- one for enums, arrays or a type it is binary-coercible to.
+           coalesce((
+               SELECT NOT EXISTS (
+                          SELECT 1 FROM pg_catalog.pg_amop ao
+                          JOIN pg_catalog.pg_operator o ON o.oid = ao.amopopr
+                          WHERE ao.amopfamily = oc.opcfamily
+                            AND ao.amoplefttype = oc.opcintype
+                            AND ao.amoprighttype = oc.opcintype
+                            AND ao.amopstrategy IN (1, 3, 5)
+                            AND o.oprnamespace <> 'pg_catalog'::pg_catalog.regnamespace)
+               FROM pg_catalog.pg_opclass oc
+               JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod AND am.amname = 'btree'
+               WHERE oc.opcdefault
+                 AND (oc.opcintype = coalesce(base.oid, t.oid)
+                      OR (oc.opcintype = 'pg_catalog.anyenum'::pg_catalog.regtype
+                          AND coalesce(base.typtype, t.typtype) = 'e')
+                      OR (oc.opcintype = 'pg_catalog.anyarray'::pg_catalog.regtype
+                          AND coalesce(base.typcategory, t.typcategory) = 'A')
+                      OR EXISTS (
+                          SELECT 1 FROM pg_catalog.pg_cast cast_
+                          WHERE cast_.castsource = coalesce(base.oid, t.oid)
+                            AND cast_.casttarget = oc.opcintype
+                            AND cast_.castmethod = 'b' AND cast_.castcontext = 'i'))
+               ORDER BY oc.opcintype = coalesce(base.oid, t.oid) DESC
+               LIMIT 1
+           ), false)
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN LATERAL (
@@ -74,7 +107,7 @@ pub(super) fn columns_sql(oid: u32) -> String {
             UNION ALL
             SELECT p.* FROM pg_type p JOIN bases b ON p.oid = b.typbasetype
         )
-        SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
+        SELECT oid, typnamespace, typname, typcategory, typtype FROM bases WHERE typbasetype = 0
     ) base ON t.typtype = 'd'
     CROSS JOIN primary_key
     CROSS JOIN inheritance
@@ -118,6 +151,10 @@ fn named(rows: &[SimpleQueryRow], schema: &str, name: &str) -> bool {
 )]
 pub(super) const VALUE_CURSOR: &str = "rustbase_value";
 
+/// The cursor a keyset page read reads through; see
+/// `TableMeta::keyset_select`.
+pub(super) const PAGE_CURSOR: &str = "rustbase_page";
+
 /// Tables a session keeps metadata for.
 pub(super) const MAX_ENTRIES: usize = 64;
 /// Bytes a session's metadata may hold, by [`TableMeta::bytes`]. One table
@@ -140,6 +177,10 @@ pub(super) struct ColumnInfo<'a> {
     /// `pg_attribute.atttypid`: the column's own type, a domain or an enum
     /// included.
     pub type_oid: u32,
+    /// `pg_attribute.attnotnull`.
+    pub not_null: bool,
+    /// Whether keyset paging may order by it (see [`columns_sql`]).
+    pub orderable: bool,
 }
 
 impl<'a> ColumnInfo<'a> {
@@ -156,6 +197,8 @@ impl<'a> ColumnInfo<'a> {
                 .and_then(|attnum| attnum.parse().ok())
                 .unwrap_or(0),
             type_oid: row.get(7).and_then(|oid| oid.parse().ok()).unwrap_or(0),
+            not_null: row.get(10) == Some("t"),
+            orderable: row.get(11) == Some("t"),
         }
     }
 }
@@ -200,6 +243,8 @@ pub(super) struct Column {
     key_position: Option<i32>,
     pub attnum: i16,
     pub type_oid: u32,
+    pub not_null: bool,
+    pub orderable: bool,
 }
 
 impl Column {
@@ -214,6 +259,8 @@ impl Column {
             key_position: info.key_position,
             attnum: info.attnum,
             type_oid: info.type_oid,
+            not_null: info.not_null,
+            orderable: info.orderable,
         }
     }
 
@@ -226,13 +273,15 @@ impl Column {
             key_position: self.key_position,
             attnum: self.attnum,
             type_oid: self.type_oid,
+            not_null: self.not_null,
+            orderable: self.orderable,
         }
     }
 
     /// The column's complete text, as `source.<name>`: its type's text, but
     /// `character(n)` through its output function, so its padding survives
     /// (see `preview_expression`), and NULL kept apart from empty text.
-    fn full_text(&self, name: &str) -> String {
+    pub(super) fn full_text(&self, name: &str) -> String {
         if self.blank_padded() {
             format!(
                 "CASE WHEN source.{name} IS NULL THEN NULL ELSE format('%s', source.{name}) END"
@@ -252,13 +301,6 @@ impl Column {
 /// A table's readable columns and the row query built from them.
 pub(super) struct TableMeta {
     /// The table's oid: its identity, which its name is not.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
-        )
-    )]
     pub oid: u32,
     pub columns: Box<[Column]>,
     table: TableInfo,
@@ -441,6 +483,152 @@ impl TableMeta {
         })
     }
 
+    /// Whether `other` was built from exactly the catalog rows this was: the
+    /// same table, name, columns, key and flags. Two reads of an unchanged
+    /// table give equal metadata even when the cache was rebuilt between
+    /// them; any change a read would notice ([`Self::matches`]) makes them
+    /// differ. Keyset cursors are valid only under the metadata they were
+    /// read with.
+    pub fn same_as(&self, other: &TableMeta) -> bool {
+        self.oid == other.oid
+            && self.schema == other.schema
+            && self.name == other.name
+            && self.matches_infos(other.table, other.columns.iter().map(Column::info))
+    }
+
+    /// The keyset page query (P2.1b.1), declared as [`PAGE_CURSOR`]: the
+    /// rows of the table matching `predicate` (none: every row), in `order`,
+    /// at most `fetch`. Only for a table whose rows can be identified.
+    ///
+    /// Each row is laid out as [`Self::select`]'s, previews, `xmin` and the
+    /// key's size, so pages read either way decode alike. `sort` lists the
+    /// sort columns, as indexes into `columns`, in sort order: when they are
+    /// not exactly the key's columns, each row also brings their combined
+    /// size (`cursor_size`), and a sort column outside the key is sent
+    /// complete in its preview's place whenever that size is within
+    /// [`MAX_KEY_BYTES`], as the key is. Returns the SQL and the index of
+    /// the size column that bounds the row's cursor.
+    ///
+    /// The predicate's values are `$n` parameters (see `keyset`); nothing
+    /// else reaches this text but identifiers and integers.
+    pub fn keyset_select(
+        &self,
+        sort: &[usize],
+        predicate: Option<&str>,
+        order: &str,
+        fetch: usize,
+    ) -> (String, usize) {
+        debug_assert!(self.read_only.is_none(), "keyset needs identified rows");
+        let names: Vec<_> = self
+            .columns
+            .iter()
+            .map(|column| super::connection::identifier(&column.name))
+            .collect();
+        let width = self.columns.len();
+        let mut sorted_key: Vec<usize> = self.key.to_vec();
+        sorted_key.sort_unstable();
+        let mut sorted_sort: Vec<usize> = sort.to_vec();
+        sorted_sort.sort_unstable();
+        // Sort columns outside the key, in sort order, each once.
+        let mut extra: Vec<usize> = Vec::new();
+        for &column in sort {
+            if !self.key.contains(&column) && !extra.contains(&column) {
+                extra.push(column);
+            }
+        }
+        let own_size = sorted_key != sorted_sort;
+        let cut = super::connection::MAX_CELL_CHARS + 1;
+        let previews = names
+            .iter()
+            .zip(self.columns.iter())
+            .enumerate()
+            .map(|(index, (name, column))| {
+                if let Some(part) = self.key.iter().position(|&k| k == index) {
+                    format!(
+                        "CASE WHEN key_size.bytes <= {MAX_KEY_BYTES} THEN key_text.k{part} \
+                         ELSE left(key_text.k{part}, {cut}) END"
+                    )
+                } else if let Some(part) = extra.iter().position(|&e| e == index) {
+                    format!(
+                        "CASE WHEN cursor_size.bytes <= {MAX_KEY_BYTES} THEN sort_text.s{part} \
+                         ELSE left(sort_text.s{part}, {cut}) END"
+                    )
+                } else {
+                    super::connection::preview_expression(name, column.blank_padded())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let readable_columns = names.join(", ");
+        let relation = format!(
+            "{}.{}",
+            super::connection::identifier(&self.schema),
+            super::connection::identifier(&self.name),
+        );
+        let key_texts = self
+            .key
+            .iter()
+            .map(|&index| self.columns[index].full_text(&names[index]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key_parts = (0..self.key.len())
+            .map(|part| format!("k{part}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key_size = (0..self.key.len())
+            .map(|part| format!("octet_length(key_text.k{part})"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let filter = predicate.map_or_else(String::new, |p| format!(" WHERE {p}"));
+        let mut sql = format!(
+            "DECLARE {PAGE_CURSOR} NO SCROLL CURSOR FOR SELECT {previews}, source.xmin::text, \
+             key_size.bytes{} FROM (SELECT {readable_columns}, source.xmin FROM {relation} AS source\
+             {filter} ORDER BY {order} LIMIT {fetch}) AS source \
+             CROSS JOIN LATERAL (SELECT {key_texts}) AS key_text({key_parts}) \
+             CROSS JOIN LATERAL (SELECT {key_size}) AS key_size(bytes)",
+            if own_size { ", cursor_size.bytes" } else { "" },
+        );
+        if own_size {
+            let texts = extra
+                .iter()
+                .map(|&index| self.columns[index].full_text(&names[index]))
+                .collect::<Vec<_>>();
+            if !texts.is_empty() {
+                let parts = (0..extra.len())
+                    .map(|part| format!("s{part}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sql.push_str(&format!(
+                    " CROSS JOIN LATERAL (SELECT {}) AS sort_text({parts})",
+                    texts.join(", ")
+                ));
+            }
+            // Exactly the sort columns' bytes, each counted once.
+            let mut counted: Vec<usize> = Vec::new();
+            let size = sort
+                .iter()
+                .filter(|&&column| {
+                    let first = !counted.contains(&column);
+                    counted.push(column);
+                    first
+                })
+                .map(|&column| match self.key.iter().position(|&k| k == column) {
+                    Some(part) => format!("coalesce(octet_length(key_text.k{part}), 0)"),
+                    None => {
+                        let part = extra.iter().position(|&e| e == column).expect("extra");
+                        format!("coalesce(octet_length(sort_text.s{part}), 0)")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            sql.push_str(&format!(
+                " CROSS JOIN LATERAL (SELECT {size}) AS cursor_size(bytes)"
+            ));
+        }
+        sql.push_str(&format!(" ORDER BY {order}"));
+        (sql, if own_size { width + 2 } else { width + 1 })
+    }
+
     /// Declares [`VALUE_CURSOR`] over the row whose key is `$1`, `$2` … (in
     /// key order, typed text of each key column's type), selecting column
     /// `column`'s complete text when it is at most `limit` bytes, its size,
@@ -591,6 +779,8 @@ impl TableMeta {
             key_position: Some(1),
             attnum: 1,
             type_oid: 20,
+            not_null: true,
+            orderable: true,
         });
         let table = TableInfo {
             key_len: 1,
@@ -741,6 +931,8 @@ mod tests {
             key_position: key,
             attnum: 1,
             type_oid: 25,
+            not_null: key.is_some(),
+            orderable: true,
         }
     }
 

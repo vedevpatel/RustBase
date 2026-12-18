@@ -32,11 +32,15 @@ use serde_json::{Value, json};
 use super::relay::{Config, Relay, Snapshot, SplitMix64};
 use crate::grid::GridSource;
 use crate::postgres::connection::{Endpoint, Password, Session, TableRef, observe, runtime};
+use crate::postgres::keyset::{PageAsk, Seek, Target, ViewRequest};
 use crate::postgres::value::{FullValue, ValueLimit, ValueOutcome};
 
 /// The representative tables, from `scripts/fixtures/workloads.sql`.
 const PAGED: &str = "app.orders";
 const OTHER: &str = "app.users";
+/// Paged by keyset (P2.1b.1), as the app opens it: composite key, 200k rows.
+/// No other operation reads it first, so its open is a cold visit.
+const KEYSET: &str = "app.order_items";
 
 struct Plan {
     out: PathBuf,
@@ -90,8 +94,10 @@ impl Plan {
         }
         if self.pages {
             // Cold first and switch, warm next, previous, refresh, reopen,
-            // then two full values (P2.1d).
+            // then two full values (P2.1d), then keyset: a cold open, next,
+            // previous, refresh, last and first (P2.1b.1).
             trips += 2 + 1 + 1 + 1 + 2 + 1 + 2;
+            trips += 2 + 1 + 1 + 1 + 1 + 1;
         }
         trips
     }
@@ -332,7 +338,9 @@ impl Block<'_> {
                     .find(|table| format!("{}.{}", table.schema(), table.name()) == name)
                     .cloned()
             };
-            let (Some(paged), Some(other)) = (table(PAGED), table(OTHER)) else {
+            let (Some(paged), Some(other), Some(keyed)) =
+                (table(PAGED), table(OTHER), table(KEYSET))
+            else {
                 self.out.record(json!({
                     "type": "check", "name": "workload tables present", "ok": false,
                     "detail": "run with RUSTBASE_FIXTURE_WORKLOADS=realistic",
@@ -397,6 +405,57 @@ impl Block<'_> {
                     json!({ "value_bytes": bytes, "flights": 1 })
                 })
                 .await;
+            }
+            // Keyset pages (P2.1b.1), as the pane asks for them: open, Next,
+            // Previous, Refresh (from the first row on screen), Last, First.
+            let view = ViewRequest::default();
+            let ask = |target| PageAsk::new(target, view.clone());
+            let mut on_screen = None;
+            for op in [
+                "keyset.open",
+                "keyset.next",
+                "keyset.previous",
+                "keyset.refresh",
+                "keyset.last",
+                "keyset.first",
+            ] {
+                let cursor = |first: bool| {
+                    let page: &crate::postgres::connection::TablePage = on_screen.as_ref()?;
+                    let keyset = page.keyset.as_ref()?;
+                    let side = if first { &keyset.first } else { &keyset.last };
+                    side.clone()?.ok()
+                };
+                let target = match op {
+                    "keyset.open" => Some(Target::Open),
+                    "keyset.next" => cursor(false).map(|c| Target::Keyset(Seek::After(c))),
+                    "keyset.previous" => cursor(true).map(|c| Target::Keyset(Seek::Before(c))),
+                    "keyset.refresh" => cursor(true).map(|c| Target::Keyset(Seek::AtOrAfter(c))),
+                    "keyset.last" => Some(Target::Keyset(Seek::Last)),
+                    _ => Some(Target::Keyset(Seek::First)),
+                };
+                let Some(target) = target else {
+                    self.out.record(json!({
+                        "type": "check", "name": "keyset cursor available", "ok": false,
+                        "detail": op,
+                    }));
+                    break;
+                };
+                let request = ask(target);
+                let page = self
+                    .time(op, reader.load_view(&keyed, &request), |page, _, took| {
+                        json!({
+                            "decode_ms": ms(page.decode_time),
+                            "db_ms": ms(took.saturating_sub(page.decode_time)),
+                            "rows": page.row_count(),
+                            "columns": page.column_count(),
+                            "flights": page.flights,
+                            "keyset": page.keyset.is_some(),
+                        })
+                    })
+                    .await;
+                if page.is_some() {
+                    on_screen = page;
+                }
             }
         }
         drop(session);

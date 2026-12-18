@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Link, Password, PostgresPane, ReadError, ReadKind, TablePage};
+use super::{Link, Password, PostgresPane, ReadError, ReadKind, Step, TablePage};
 use crate::postgres::connection::observe;
 use crate::{grid::Cell, metrics};
 use gpui_kit::*;
@@ -126,9 +126,7 @@ impl Fixture {
             return Err("A live session was not reported online.".into());
         }
 
-        self.update(cx, |pane, window, cx| {
-            pane.load_page(payloads, 0, window, cx)
-        })?;
+        self.update(cx, |pane, window, cx| pane.load_at(payloads, 0, window, cx))?;
         self.wait_for_cell(cx, 0, 0, "1").await?;
         sample_footprint("postgres footprint first page");
         let (grid, focus) = self.update(cx, |pane, window, cx| {
@@ -148,10 +146,11 @@ impl Fixture {
             return Err("Paging lost the grid's focus, selection or resized column.".into());
         }
         sample_footprint("postgres footprint next page");
-        self.update(cx, |pane, window, cx| pane.load_page(wide, 0, window, cx))?;
+        self.update(cx, |pane, window, cx| pane.load_at(wide, 0, window, cx))?;
         self.wait_for_cell(cx, 0, 0, "1").await?;
         sample_footprint("postgres footprint wide page");
         self.check_selection_across_pages(cx).await?;
+        self.check_keyset_navigation(cx).await?;
         self.check_repeated_requests(cx, payloads, wide).await?;
 
         // Capture a real result from the first connection. Deliver it late
@@ -174,7 +173,7 @@ impl Fixture {
         // A read in flight goes with the session that started it: nothing is
         // left running, and nothing arrives afterwards.
         let (first_read, cleared) = self.update(cx, |pane, window, cx| {
-            pane.load_page(wide, 50, window, cx);
+            pane.load_at(wide, 50, window, cx);
             let read = pane.reads.active();
             pane.disconnect(cx);
             let cleared = pane.session.is_none()
@@ -221,7 +220,7 @@ impl Fixture {
         // The first session's read answers while the second session's own
         // read is in flight: it must neither show nor end that read.
         let untouched = self.update(cx, |pane, window, cx| {
-            pane.load_page(0, 0, window, cx);
+            pane.load_at(0, 0, window, cx);
             let current = pane.reads.active();
             pane.complete_read(first_read, Ok(stale), window, cx);
             current.is_some()
@@ -277,7 +276,7 @@ impl Fixture {
         const CODE: usize = 1;
         const KIND: usize = 2;
 
-        self.update(cx, |pane, window, cx| pane.load_page(paged, 0, window, cx))?;
+        self.update(cx, |pane, window, cx| pane.load_at(paged, 0, window, cx))?;
         self.wait_for_page(cx, 0, 100).await?;
 
         // Same coordinates, different rows underneath.
@@ -412,9 +411,87 @@ impl Fixture {
         .map(|_| ())
     }
 
+    /// First, Last and back, through the pane's own steps, with what the
+    /// footer offers at each page (P2.1b.1). Fidelity.Paged has 130 rows,
+    /// so Last shows rows 31–130 with no number, and Previous from there
+    /// reaches the start with less than a page and shows the whole first
+    /// page instead.
+    async fn check_keyset_navigation(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let paged = self
+            .update(cx, |pane, _, _| {
+                let tables = &pane.session.as_ref()?.tables;
+                tables
+                    .iter()
+                    .position(|table| table.label() == "Fidelity.Paged")
+            })?
+            .ok_or("Fidelity.Paged is missing.")?;
+        // label, First, Previous, Next, Last enabled.
+        type Footer = (String, bool, bool, bool, bool);
+        let footer = |pane: &PostgresPane| -> Option<Footer> {
+            let pages = pane.status().pages?;
+            pages.ends.then_some((
+                pages.label,
+                pages.can_go_first,
+                pages.can_go_back,
+                pages.can_go_forward,
+                pages.can_go_last,
+            ))
+        };
+        let steps: [(Option<Step>, Option<usize>, usize, Footer); 5] = [
+            (
+                None,
+                Some(0),
+                100,
+                ("Rows 1–100".into(), false, false, true, true),
+            ),
+            (
+                Some(Step::Last),
+                None,
+                100,
+                ("Last 100 rows".into(), true, true, false, false),
+            ),
+            (
+                Some(Step::Previous),
+                Some(0),
+                100,
+                ("Rows 1–100".into(), false, false, true, true),
+            ),
+            (
+                Some(Step::Next),
+                Some(100),
+                30,
+                ("Rows 101–130".into(), true, true, false, false),
+            ),
+            (
+                Some(Step::First),
+                Some(0),
+                100,
+                ("Rows 1–100".into(), false, false, true, true),
+            ),
+        ];
+        for (step, position, rows, expected) in steps {
+            match step {
+                None => self.load(cx, paged, 0).await?,
+                Some(step) => self.update(cx, |pane, window, cx| pane.go(step, window, cx))?,
+            }
+            let (place, shown) = self
+                .wait_for(cx, "the keyset page", |pane, _| {
+                    let place = pane.fixture_place()?;
+                    (!pane.busy() && place == (position, rows)).then(|| (place, footer(pane)))
+                })
+                .await?;
+            if shown.as_ref() != Some(&expected) {
+                return Err(format!(
+                    "After {step:?} at {place:?} the footer showed {shown:?}, expected {expected:?}."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn load(&self, cx: &mut AsyncApp, table: usize, offset: usize) -> Result<(), String> {
         self.update(cx, |pane, window, cx| {
-            pane.load_page(table, offset, window, cx)
+            pane.load_at(table, offset, window, cx)
         })
     }
 
@@ -437,7 +514,8 @@ impl Fixture {
     ) -> Result<(), String> {
         self.wait_for(cx, "the requested page", |pane, _| {
             let page = pane.page.as_ref()?;
-            (!pane.busy() && page.offset == offset && page.rows == rows).then_some(())
+            (!pane.busy() && page.paging.position() == Some(offset) && page.paging.rows() == rows)
+                .then_some(())
         })
         .await
     }
@@ -803,10 +881,10 @@ impl Fixture {
         wide: usize,
     ) -> Result<(), String> {
         let (first, ignored) = self.update(cx, |pane, window, cx| {
-            pane.load_page(payloads, 0, window, cx);
+            pane.load_at(payloads, 0, window, cx);
             let first = pane.reads.active();
-            pane.load_page(wide, 0, window, cx);
-            pane.load_page(payloads, 100, window, cx);
+            pane.load_at(wide, 0, window, cx);
+            pane.load_at(payloads, 100, window, cx);
             pane.step_page(true, window, cx);
             pane.refresh(window, cx);
             let ignored = pane.reads.active() == first && pane.selected_table == Some(payloads);
@@ -817,7 +895,7 @@ impl Fixture {
         }
         self.wait_for_cell(cx, 0, 0, "1").await?;
         let next = self.update(cx, |pane, window, cx| {
-            pane.load_page(wide, 0, window, cx);
+            pane.load_at(wide, 0, window, cx);
             pane.reads.active()
         })?;
         if next.is_none() || next == first {
@@ -903,9 +981,7 @@ impl Fixture {
                 find("public.refused_rows").zip(find("public.slow_rows"))
             })
             .await?;
-        self.update(cx, |pane, window, cx| {
-            pane.load_page(refused, 0, window, cx)
-        })?;
+        self.update(cx, |pane, window, cx| pane.load_at(refused, 0, window, cx))?;
         let started = Instant::now();
         let (error, live) = loop {
             let state = self.update(cx, |pane, _, _| {
@@ -925,7 +1001,7 @@ impl Fixture {
             return Err("A refused read did not report its error on a live session.".into());
         }
         let restarted = self.update(cx, |pane, window, cx| {
-            pane.load_page(empty, 0, window, cx);
+            pane.load_at(empty, 0, window, cx);
             pane.reads.active().is_some() && pane.error.is_none()
         })?;
         if !restarted {
@@ -933,7 +1009,8 @@ impl Fixture {
         }
         self.wait_for(cx, "the read after the refused one", |pane, _| {
             let page = pane.page.as_ref()?;
-            (!pane.busy() && pane.selected_table == Some(empty) && page.rows == 0).then_some(())
+            (!pane.busy() && pane.selected_table == Some(empty) && page.paging.rows() == 0)
+                .then_some(())
         })
         .await?;
         self.update(cx, |pane, window, cx| {
@@ -961,7 +1038,7 @@ impl Fixture {
         let read = cx
             .update_window(self.window, |_, window, cx| {
                 pane.update(cx, |pane, cx| {
-                    pane.load_page(0, 0, window, cx);
+                    pane.load_at(0, 0, window, cx);
                     let read = pane.reads.active();
                     pane.release();
                     read
@@ -1081,9 +1158,7 @@ impl Fixture {
         // 2. A slow read is stopped the same way. A stale id from it cannot
         //    stop a read on the next session.
         self.load(cx, sleepy, 0).await?;
-        watcher
-            .until(cx, "the slow read", |a| a.running("sleepy"))
-            .await?;
+        watcher.until(cx, "the slow read", reads_sleepy).await?;
         let first = self.update(cx, |pane, _, cx| {
             let read = pane.reads.active();
             pane.stop_read(cx);
@@ -1099,7 +1174,7 @@ impl Fixture {
         .await?;
         self.load(cx, sleepy, 0).await?;
         watcher
-            .until(cx, "the next slow read", |a| a.running("sleepy"))
+            .until(cx, "the next slow read", reads_sleepy)
             .await?;
         let ignored = self.update(cx, |pane, _, _| {
             let first = first.expect("the first read had an id");
@@ -1109,7 +1184,7 @@ impl Fixture {
             return Err("A finished read's id stopped the next read.".into());
         }
         watcher
-            .still(cx, "running after a stale stop", |a| a.running("sleepy"))
+            .still(cx, "running after a stale stop", reads_sleepy)
             .await?;
 
         // 3. Disconnect stays available while stopping, and ends it.
@@ -1128,9 +1203,7 @@ impl Fixture {
         })
         .await?;
         self.load(cx, sleepy, 0).await?;
-        watcher
-            .until(cx, "the slow read", |a| a.running("sleepy"))
-            .await?;
+        watcher.until(cx, "the slow read", reads_sleepy).await?;
         self.update(cx, |pane, _, cx| pane.close_session(cx))?;
         watcher.gone(cx, "after a disconnect").await?;
 
@@ -1141,9 +1214,7 @@ impl Fixture {
         })
         .await?;
         self.load(cx, sleepy, 0).await?;
-        watcher
-            .until(cx, "the slow read", |a| a.running("sleepy"))
-            .await?;
+        watcher.until(cx, "the slow read", reads_sleepy).await?;
         let released = self.update(cx, |pane, _, _| {
             pane.release();
             !pane.fixture_has_work()
@@ -1220,7 +1291,7 @@ impl Fixture {
     ) -> Result<(), String> {
         self.wait_for(cx, "the requested row to draw", |pane, cx| {
             let page = pane.page.as_ref()?;
-            if pane.busy() || page.offset != offset {
+            if pane.busy() || page.paging.position() != Some(offset) {
                 return None;
             }
             match page.grid.read(cx).first_rendered_cell(column, cx) {
@@ -1230,6 +1301,14 @@ impl Fixture {
         })
         .await
     }
+}
+
+/// The reader's statement on the slow table is running. Opened, it pages by
+/// keyset (P2.1b.1): the statement running is then the FETCH from the page
+/// cursor, whose text does not name the table; only `sleepy` is read here
+/// while a read is awaited.
+fn reads_sleepy(activity: &observe::Activity) -> bool {
+    activity.running("sleepy") || activity.running("FETCH ALL FROM rustbase_page")
 }
 
 fn sample_footprint(name: &'static str) {
@@ -1336,7 +1415,7 @@ impl Observer {
     async fn gone(&self, cx: &mut AsyncApp, when: &str) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            if !self.readers().await?.iter().any(|a| a.running("sleepy")) {
+            if !self.readers().await?.iter().any(reads_sleepy) {
                 return Ok(());
             }
             if started.elapsed() > Duration::from_secs(3) {
