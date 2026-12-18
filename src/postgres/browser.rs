@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
@@ -18,24 +18,30 @@ use crate::theme::{size, space, text};
 use crate::ui::{icon, notice};
 
 use super::connection::{
-    self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, ReadError, ReadKind,
-    Session, TablePage,
+    self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, PlacedPage, ReadError,
+    ReadKind, Session, TablePage,
 };
 use super::keyset::{PageAsk, Target, ViewRequest};
-use super::page_read::{Finish, PageReads, PageRequest, ReadId};
+use super::page_cache;
+use super::page_read::{self, Answer, Finish, FlightId, Joined, PageReads, PageRequest, ReadId};
 use super::problem::{self, Field, Problem};
 use crate::supabase::cache::{CachedTable, CatalogSnapshot};
 use crate::supabase::credentials::SecretStore as _;
 use crate::supabase::keychain::AppSecrets;
 use crate::supabase::store::{Profile, now};
 use crate::supabase::workspace::Link;
+#[cfg(feature = "trace")]
+use flow::Navigation;
+use flow::{How, Landed, PageFlow, Route, Sent};
 use paging::Paging;
 pub use paging::Step;
 
 mod dialog;
 #[cfg(feature = "trace")]
 mod fixture;
+pub(super) mod flow;
 pub(super) mod paging;
+pub(super) mod prefetch;
 mod sidebar;
 #[cfg(feature = "trace")]
 pub use fixture::run_fixture;
@@ -107,6 +113,8 @@ struct PageView {
     grid: Entity<GridPane>,
     /// Where the page is and what each step reads next (P2.1b.1).
     paging: Paging,
+    /// The page shown, shared with the grid and the page cache.
+    shown: Arc<TablePage>,
 }
 
 /// Tables seen the last time this project was online.
@@ -193,6 +201,12 @@ pub struct PostgresPane {
     ticker: Option<Task<()>>,
     /// The catalog list, its search and where the highlight is.
     sidebar: sidebar::Sidebar,
+    /// The page cache, prefetches and their policy (P2.1b.2); see `flow`.
+    flow: PageFlow<Task<()>>,
+    /// A page was just shown: once it is presented, consider a prefetch.
+    prefetch_due: bool,
+    /// Drops expired pages while the cache holds any of this project's.
+    sweeper: Option<Task<()>>,
 }
 
 impl PostgresPane {
@@ -223,6 +237,9 @@ impl PostgresPane {
             saved: None,
             ticker: None,
             sidebar: sidebar::Sidebar::new(window, cx),
+            flow: PageFlow::new(),
+            prefetch_due: false,
+            sweeper: None,
         }
     }
 
@@ -471,6 +488,7 @@ impl PostgresPane {
                             snapshot: Arc::new(snapshot.clone()),
                             at: now(),
                         });
+                        pane.flow.begin_session(&session);
                         pane.session = Some(session);
                         pane.link.connected();
                         pane.ticker = None;
@@ -532,6 +550,7 @@ impl PostgresPane {
         self.active = false;
         self.connecting = None;
         self.reads.abandon();
+        self.end_cache();
         self.connection_watch = None;
         self.session = None;
         self.ticker = None;
@@ -542,6 +561,7 @@ impl PostgresPane {
         self.generation = self.generation.wrapping_add(1);
         self.connecting = None;
         self.reads.abandon();
+        self.end_cache();
         self.connection_watch = None;
         self.session = None;
         self.selected_table = None;
@@ -649,19 +669,31 @@ impl PostgresPane {
         cx.notify();
     }
 
+    /// The session ended: see `PageFlow::end_session`.
+    fn end_cache(&mut self) {
+        self.flow.end_session();
+        self.prefetch_due = false;
+        self.sweeper = None;
+    }
+
+    /// Shows the page `ask` names of table `index`: from the cache, by
+    /// joining a prefetch of the same page in flight, or by reading it (see
+    /// `PageFlow::route`).
     fn load_page(
         &mut self,
         index: usize,
         ask: PageAsk,
+        how: How,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.busy() {
             return;
         }
-        let Some(request) =
-            (self.session.as_ref()).and_then(|session| PageRequest::new(session, index, ask))
-        else {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(request) = PageRequest::new(session, index, ask) else {
             return;
         };
         let runtime = match connection::runtime() {
@@ -680,17 +712,156 @@ impl PostgresPane {
             self.page = None;
         }
         self.selected_table = Some(index);
-        self.reads.start(|id, stop| {
+        let origin = self.page.as_ref().map(|view| view.shown.clone());
+        let route = self.flow.route(
+            session,
+            request.table(),
+            request.ask(),
+            how,
+            origin.as_ref(),
+            Instant::now(),
+        );
+        match route {
+            Route::Hit(cached) => {
+                crate::metrics::mark("postgres page cache hit");
+                self.apply_page(Ok(cached.page.clone()), cached.landed, window, cx);
+            }
+            Route::Join { receiver, fallback } => {
+                crate::metrics::mark("postgres page joined prefetch");
+                self.reads.start(|id, mut stop| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let (result, sent) = match page_read::join(receiver, &mut stop).await {
+                            Joined::Stopped => (Err(ReadError::stopped_waiting()), None),
+                            Joined::Answered(answer) => match &*answer {
+                                // The prefetch keeps its own page in the cache.
+                                Ok(page) => (Ok(page.clone()), None),
+                                Err(error) if error.reconnect => (Err(error.clone()), None),
+                                // A speculative failure is not this read's: the
+                                // user's request reads the page itself, so an
+                                // error shown is the server's answer to it.
+                                Err(_) => {
+                                    let _ = this.update(cx, |pane, _| pane.flow.read_after_join());
+                                    let result = request.execute(runtime, stop).await;
+                                    (result.map(Arc::new), Some(fallback))
+                                }
+                            },
+                        };
+                        let _ = cx.update(|window, cx| {
+                            let _ = this.update(cx, |pane, cx| {
+                                pane.complete_read(id, result, sent, window, cx);
+                            });
+                        });
+                    })
+                });
+            }
+            Route::Read(sent) => {
+                self.reads.start(|id, stop| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = request.execute(runtime, stop).await.map(Arc::new);
+                        let _ = cx.update(|window, cx| {
+                            let _ = this.update(cx, |pane, cx| {
+                                pane.complete_read(id, result, Some(sent), window, cx);
+                            });
+                        });
+                    })
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Considers a prefetch now that a page is on screen (see
+    /// `PageFlow::plan_prefetch`). Called on the frame after the one that
+    /// presented the page, and only if the pane was drawn: a project in the
+    /// background, or a table no longer shown, prefetches nothing.
+    fn prefetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.busy();
+        let (Some(session), Some(index), Some(page)) = (
+            self.session.as_ref(),
+            self.selected_table,
+            self.page.as_ref(),
+        ) else {
+            return;
+        };
+        let Some(table) = session.tables.get(index) else {
+            return;
+        };
+        let Some(planned) = self.flow.plan_prefetch(
+            session,
+            table,
+            &page.paging,
+            Some(&page.shown),
+            busy,
+            Instant::now(),
+        ) else {
+            return;
+        };
+        let (Some(request), Ok(runtime)) = (
+            PageRequest::new(session, index, planned.ask.clone()),
+            connection::runtime(),
+        ) else {
+            return;
+        };
+        crate::metrics::mark("postgres prefetch started");
+        let receiver = request.speculate(runtime);
+        self.flow.launched(planned, receiver, |id, receiver| {
             cx.spawn_in(window, async move |this, cx| {
-                let result = request.execute(runtime, stop).await;
-                let _ = cx.update(|window, cx| {
-                    let _ = this.update(cx, |pane, cx| {
-                        pane.complete_read(id, result, window, cx);
-                    });
+                let answer = page_read::answer(receiver).await;
+                let _ = this.update_in(cx, |pane, window, cx| {
+                    pane.prefetched(id, answer, window, cx);
                 });
             })
         });
-        cx.notify();
+    }
+
+    /// Prefetch `id` landed (see `PageFlow::prefetched`).
+    fn prefetched(
+        &mut self,
+        id: FlightId,
+        answer: Answer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (landed, wanted) =
+            self.flow
+                .prefetched(self.session.as_ref(), id, &answer, Instant::now());
+        if landed != Landed::Gone {
+            crate::metrics::mark("postgres prefetch landed");
+        }
+        if landed == Landed::Kept {
+            self.keep_swept(window, cx);
+        }
+        if wanted {
+            self.prefetch(window, cx);
+        }
+    }
+
+    /// Sweeps this project's expired pages out of memory every half
+    /// [`page_cache::MAX_AGE`] while it holds any, so a page leaves memory
+    /// at most one and a half times that age after its read, whether or not
+    /// anyone looks it up. Stops when nothing is left.
+    fn keep_swept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sweeper.is_some() {
+            return;
+        }
+        self.sweeper = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(page_cache::MAX_AGE / 2)
+                    .await;
+                page_cache::shared().sweep(Instant::now());
+                let held = this.update(cx, |pane, _| {
+                    let held = pane.flow.holds_pages();
+                    if !held {
+                        pane.sweeper = None;
+                    }
+                    held
+                });
+                if !matches!(held, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// A table was chosen in the catalog. From the drawer, the window is
@@ -706,7 +877,7 @@ impl PostgresPane {
         if let Some(on_open) = on_open {
             on_open(window, cx);
         }
-        self.load_page(index, open(), window, cx);
+        self.load_page(index, open(), How::Open, window, cx);
     }
 
     /// Chooses a table in the drawer without a server: the same steps as the
@@ -725,7 +896,7 @@ impl PostgresPane {
     /// arrived, so a test decides exactly when that happens.
     #[cfg(feature = "trace")]
     pub fn fixture_deliver_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_page(Ok(TablePage::synthetic()), window, cx);
+        self.apply_page(Ok(Arc::new(TablePage::synthetic())), None, window, cx);
     }
 
     /// The open table's grid handle, for checking where focus went.
@@ -743,16 +914,26 @@ impl PostgresPane {
     fn complete_read(
         &mut self,
         id: ReadId,
-        result: Result<TablePage, ReadError>,
+        result: Result<Arc<TablePage>, ReadError>,
+        sent: Option<Sent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match self.reads.finish(id) {
             Finish::Late => {}
-            Finish::Apply => self.apply_page(result, window, cx),
+            Finish::Apply => {
+                if let Some(sent) = sent
+                    && self
+                        .flow
+                        .read_landed(self.session.as_ref(), &result, sent, Instant::now())
+                {
+                    self.keep_swept(window, cx);
+                }
+                self.apply_page(result, None, window, cx)
+            }
             Finish::AfterStop => match result {
                 Ok(_) => self.read_stopped(ReadKind::Stopped, cx),
-                Err(error) => self.apply_page(Err(error), window, cx),
+                Err(error) => self.apply_page(Err(error), None, window, cx),
             },
         }
     }
@@ -790,23 +971,31 @@ impl PostgresPane {
                 .as_ref()
                 .and_then(|page| page.paging.ask(Step::Refresh))
                 .unwrap_or_else(open);
-            self.load_page(index, ask, window, cx);
+            self.load_page(index, ask, How::Retry, window, cx);
         }
     }
 
     /// Shows a read's rows in the grid, keeping its selection, focus and
     /// column widths, or says why there are none.
+    /// `landed`: what a read of the key the cache found the page under
+    /// would have reported (see `flow::adjacent`).
     fn apply_page(
         &mut self,
-        result: Result<TablePage, ReadError>,
+        result: Result<Arc<TablePage>, ReadError>,
+        landed: Option<super::keyset::Landed>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(mut page) => {
+            Ok(page) => {
                 crate::metrics::mark("postgres page ready");
-                let paging = Paging::after_read(self.page.as_ref().map(|view| &view.paging), &page);
-                page.place(paging.position());
+                let paging = Paging::after_read_as(
+                    self.page.as_ref().map(|view| &view.paging),
+                    &page,
+                    landed,
+                );
+                let shown = page.clone();
+                let page = PlacedPage::new(page, paging.position());
                 let grid = if let Some(previous) = &self.page {
                     previous
                         .grid
@@ -815,12 +1004,17 @@ impl PostgresPane {
                 } else {
                     cx.new(|cx| GridPane::from_source(page, window, cx))
                 };
-                self.page = Some(PageView { grid, paging });
+                self.page = Some(PageView {
+                    grid,
+                    paging,
+                    shown,
+                });
                 let grid = self
                     .page
                     .as_ref()
                     .map(|page| page.grid.read(cx).focus_handle(cx));
                 cx.emit(PaneEvent::PageSettled(grid));
+                self.prefetch_due = true;
             }
             Err(error) if problem::read_ends_session(error.kind) => {
                 cx.emit(PaneEvent::PageSettled(None));
@@ -1189,7 +1383,27 @@ impl PostgresPane {
         } else {
             PageAsk::offset(offset)
         };
-        self.load_page(index, ask, window, cx);
+        self.load_page(index, ask, How::Open, window, cx);
+    }
+
+    /// What navigation did, prefetches in flight, and this project's cache.
+    pub(super) fn fixture_navigation(&self) -> (Navigation, usize, page_cache::Stats) {
+        (
+            self.flow.navigation(),
+            self.flow.in_flight(),
+            self.flow.cache_stats(),
+        )
+    }
+
+    /// Empties this project's page cache, so the next request reads.
+    pub fn fixture_forget_pages(&mut self) {
+        self.flow.forget_pages();
+    }
+
+    /// The app's cache: every project's bytes, and the most they held.
+    pub(super) fn fixture_cache_total() -> (usize, usize) {
+        let cache = page_cache::shared();
+        (cache.total_bytes(), cache.peak_bytes())
     }
 
     /// The open page's first row number (from 0) and its row count.
@@ -1391,7 +1605,7 @@ impl PostgresPane {
         if let (Some(index), Some(page)) = (self.selected_table, &self.page)
             && let Some(ask) = page.paging.ask(Step::Refresh)
         {
-            self.load_page(index, ask, window, cx);
+            self.load_page(index, ask, How::Step(Step::Refresh), window, cx);
         }
     }
 
@@ -1409,7 +1623,7 @@ impl PostgresPane {
             && let Some(ask) = page.paging.ask(step)
         {
             window.focus(&page.grid.read(cx).focus_handle(cx), cx);
-            self.load_page(index, ask, window, cx);
+            self.load_page(index, ask, How::Step(step), window, cx);
         }
     }
 
@@ -1441,7 +1655,13 @@ impl PostgresPane {
 }
 
 impl Render for PostgresPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The page drawn now is presented by the next frame: a prefetch
+        // starts then, never before the page is on screen, and never for a
+        // pane that is not drawn.
+        if std::mem::take(&mut self.prefetch_due) {
+            cx.on_next_frame(window, |pane, window, cx| pane.prefetch(window, cx));
+        }
         if let Some(id) = &self.profile_id {
             // Names this project and the tables on screen, so a benchmark can
             // tell the right content from any other frame.

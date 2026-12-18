@@ -6,16 +6,20 @@
 //! the session, running it off the UI thread, stopping it, and telling the
 //! result of the read in flight from a late one.
 
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use gpui_kit::Task;
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::cancel::StopRequest;
 use super::connection::{ReadConnection, ReadError, Session, TablePage, TableRef};
-use super::keyset::PageAsk;
+use super::keyset::{PageAsk, PageKey};
+use super::page_cache::Epoch;
 
 /// One page of one table of a live session.
 pub(super) struct PageRequest {
@@ -54,6 +58,194 @@ impl PageRequest {
                 "The PostgreSQL read worker stopped.",
             ))
         })
+    }
+}
+
+impl PageRequest {
+    /// The table the read is of.
+    pub fn table(&self) -> &TableRef {
+        &self.table
+    }
+
+    /// What the read asks for.
+    pub fn ask(&self) -> &PageAsk {
+        &self.ask
+    }
+
+    /// Starts the read as a prefetch (P2.1b.2) on the PostgreSQL runtime and
+    /// returns where its answer will be. Nothing can stop it and nothing
+    /// aborts it: the worker is detached and runs to its answer, which the
+    /// server bounds (`connection::SPECULATIVE_STATEMENT_TIMEOUT`). Stopping
+    /// it from the client would retire the connection under F1b, so an
+    /// obsolete prefetch is left to finish and its answer is dropped.
+    /// Dropping every receiver loses only the answer.
+    pub fn speculate(self, runtime: &Runtime) -> watch::Receiver<Option<Answer>> {
+        let Self { reader, table, ask } = self;
+        let (sender, receiver) = watch::channel(None);
+        drop(runtime.spawn(async move {
+            let result = reader
+                .read_page_speculatively(&table, &ask)
+                .await
+                .map(Arc::new);
+            let _ = sender.send(Some(Arc::new(result)));
+        }));
+        receiver
+    }
+}
+
+/// A read's answer, shared by everyone waiting for it.
+pub(super) type Answer = Arc<Result<Arc<TablePage>, ReadError>>;
+
+/// Waits for a flight's answer. The sender dropped without answering (the
+/// runtime shutting down) counts as a lost connection.
+pub(super) async fn answer(mut receiver: watch::Receiver<Option<Answer>>) -> Answer {
+    match receiver.wait_for(Option::is_some).await {
+        Ok(answer) => answer.clone().expect("waited for an answer"),
+        Err(_) => Arc::new(Err(ReadError::disconnected(
+            "The PostgreSQL read worker stopped.",
+        ))),
+    }
+}
+
+/// What a foreground read that joined a prefetch came to.
+pub(super) enum Joined {
+    /// The prefetch answered.
+    Answered(Answer),
+    /// The user stopped waiting. The prefetch carries on, and its answer
+    /// still goes to the cache.
+    Stopped,
+}
+
+/// Waits for the prefetch a foreground read joined, or for the user to
+/// stop waiting, whichever comes first. A stop is never sent to the server
+/// here: the prefetch is bounded, and cancelling it would retire the
+/// connection.
+pub(super) async fn join(
+    receiver: watch::Receiver<Option<Answer>>,
+    stop: &mut StopRequest,
+) -> Joined {
+    let mut answered = pin!(answer(receiver));
+    let mut listening = true;
+    poll_fn(|cx| {
+        if let Poll::Ready(answer) = answered.as_mut().poll(cx) {
+            return Poll::Ready(Joined::Answered(answer));
+        }
+        if listening {
+            match std::pin::Pin::new(&mut *stop).poll(cx) {
+                Poll::Ready(Ok(())) => return Poll::Ready(Joined::Stopped),
+                // Nobody can stop it any more: wait for the answer.
+                Poll::Ready(Err(_)) => listening = false,
+                Poll::Pending => {}
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Names one speculative read (prefetch) of a pane. Never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FlightId(u64);
+
+/// A prefetch in flight. `H` is what hands its answer over: the pane's
+/// GPUI task, or nothing in the tests, which await the answer themselves.
+pub(super) struct Flight<H> {
+    pub id: FlightId,
+    pub key: PageKey,
+    /// The cache partition's epoch when it was sent: its page is admitted
+    /// only if nothing was invalidated since.
+    pub epoch: Epoch,
+    /// The page on screen it was planned from: its neighbour.
+    pub origin: Option<Arc<TablePage>>,
+    receiver: watch::Receiver<Option<Answer>>,
+    /// Hands the answer to the pane. Dropping it drops only that: the read
+    /// itself runs on (see [`PageRequest::speculate`]).
+    _handle: H,
+}
+
+/// A pane's prefetches in flight, by the page they read: the single-flight
+/// table (P2.1b.2). At most [`Self::LIMIT`] at a time, so rapid navigation
+/// never builds a queue: a prefetch that cannot start is not queued; the
+/// pane decides again once the flight in progress lands.
+pub(super) struct Flights<H> {
+    last: u64,
+    flights: Vec<Flight<H>>,
+}
+
+impl<H> Default for Flights<H> {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            flights: Vec::new(),
+        }
+    }
+}
+
+impl<H> Flights<H> {
+    /// Prefetches in flight at once, per pane. The connection runs one read
+    /// at a time anyway (see `ReadConnection::supervised`).
+    pub const LIMIT: usize = 1;
+
+    /// Prefetches in flight now.
+    #[cfg(any(test, feature = "trace"))]
+    pub fn len(&self) -> usize {
+        self.flights.len()
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.flights.len() < Self::LIMIT
+    }
+
+    /// The prefetch reading `key`, if one is in flight.
+    pub fn find(&self, key: &PageKey) -> Option<&Flight<H>> {
+        self.flights.iter().find(|flight| flight.key == *key)
+    }
+
+    /// A receiver for the answer of the prefetch reading `key`: a request
+    /// for the same page joins it instead of reading it again.
+    pub fn subscribe(&self, key: &PageKey) -> Option<watch::Receiver<Option<Answer>>> {
+        self.find(key).map(|flight| flight.receiver.clone())
+    }
+
+    /// Registers a prefetch of `key`, sent under `epoch` from the page
+    /// `origin`, whose answer `receiver` will hold. `deliver` builds what
+    /// hands the answer over under the flight's id. The caller checks
+    /// [`Self::has_room`] and that `key` is not in flight already.
+    pub fn start(
+        &mut self,
+        key: PageKey,
+        epoch: Epoch,
+        origin: Option<Arc<TablePage>>,
+        receiver: watch::Receiver<Option<Answer>>,
+        deliver: impl FnOnce(FlightId, watch::Receiver<Option<Answer>>) -> H,
+    ) -> FlightId {
+        debug_assert!(self.has_room(), "too many prefetches in flight");
+        debug_assert!(self.find(&key).is_none(), "the page is already in flight");
+        self.last += 1;
+        let id = FlightId(self.last);
+        let handle = deliver(id, receiver.clone());
+        self.flights.push(Flight {
+            id,
+            key,
+            epoch,
+            origin,
+            receiver,
+            _handle: handle,
+        });
+        id
+    }
+
+    /// The flight `id` landed: it leaves the table. `None` if it was
+    /// abandoned meanwhile (its answer is then dropped).
+    pub fn finish(&mut self, id: FlightId) -> Option<Flight<H>> {
+        let index = self.flights.iter().position(|flight| flight.id == id)?;
+        Some(self.flights.swap_remove(index))
+    }
+
+    /// Forgets every flight: the session ended. Their reads run to their
+    /// answers on a connection that is closing, and nothing is delivered.
+    pub fn abandon(&mut self) {
+        self.flights.clear();
     }
 }
 

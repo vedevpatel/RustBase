@@ -27,6 +27,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::BytesMut;
 use tokio_postgres::SimpleQueryRow;
@@ -55,7 +56,7 @@ pub(super) const PINNED_STATEMENTS: usize = 6;
 
 /// A value as its type's complete text, with the type's oid. See the module
 /// documentation for why this is exact.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct TypedText {
     type_oid: u32,
     text: Box<str>,
@@ -408,9 +409,12 @@ impl PageKeys {
 /// the size the server measured, so a value cut to its preview is never
 /// taken for the value: such a row has no cursor, and paging from it falls
 /// back (see `keyset`).
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Shared, not copied: a page's cursors, the steps built from them and the
+/// page cache's keys (P2.1b.2) all hold the same allocation.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct CursorValues {
-    values: Box<[Option<TypedText>]>,
+    values: Arc<[Option<TypedText>]>,
 }
 
 /// Why a page boundary row has no cursor.
@@ -461,7 +465,7 @@ impl CursorValues {
         if size > MAX_KEY_BYTES {
             return Err(CursorProblem::TooLarge { bytes: size });
         }
-        let values: Box<[Option<TypedText>]> = parts
+        let values: Arc<[Option<TypedText>]> = parts
             .map(|(type_oid, text)| text.map(|text| TypedText::from_server(type_oid, text)))
             .collect();
         let sent: usize = values.iter().flatten().map(TypedText::heap_bytes).sum();
@@ -475,10 +479,12 @@ impl CursorValues {
         &self.values
     }
 
-    /// Heap bytes held.
-    #[cfg(all(test, feature = "trace"))]
+    /// Heap bytes held: the shared slice (with its reference counts) and
+    /// the texts. Counted whole by each holder, so a sum over holders can
+    /// only overstate what is retained.
     pub fn heap_bytes(&self) -> usize {
-        self.values.len() * std::mem::size_of::<Option<TypedText>>()
+        2 * std::mem::size_of::<usize>()
+            + self.values.len() * std::mem::size_of::<Option<TypedText>>()
             + self
                 .values
                 .iter()

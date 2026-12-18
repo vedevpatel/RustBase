@@ -875,6 +875,16 @@ impl MetadataCache {
         }
     }
 
+    /// The metadata kept for `table`, without counting a hit or a miss or
+    /// marking it used: what the page cache (P2.1b.2) compares a cached
+    /// page's metadata with before showing it.
+    pub fn peek(&self, table: &TableRef) -> Option<Arc<TableMeta>> {
+        self.entries
+            .iter()
+            .find(|entry| entry.oid == table.oid() && entry.meta.names(table))
+            .map(|entry| entry.meta.clone())
+    }
+
     /// Keeps `meta` for table `oid`, replacing what was kept, then drops the
     /// least recently used others until within the bounds.
     pub fn insert(&mut self, oid: u32, meta: Arc<TableMeta>) {

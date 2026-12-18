@@ -68,7 +68,19 @@ impl Paging {
     /// The state after `page` arrived, read from `previous` (the page on
     /// screen before, for the same table and view; `None` when the table
     /// was just opened).
+    #[cfg(test)]
     pub fn after_read(previous: Option<&Paging>, page: &TablePage) -> Self {
+        Self::after_read_as(previous, page, None)
+    }
+
+    /// [`Self::after_read`], for a page the cache found under a key next to
+    /// the one it was read by (P2.1b.2's adjacency): `landed` is what a read
+    /// of that key would have reported, so the place is counted the same.
+    pub fn after_read_as(
+        previous: Option<&Paging>,
+        page: &TablePage,
+        landed: Option<Landed>,
+    ) -> Self {
         let rows = page.row_count();
         let note = page.reset.map(|reset| match reset {
             Reset::ViewChanged => {
@@ -90,7 +102,7 @@ impl Paging {
                 keyset_capable: page.keyset_capable(),
             },
             Some(keyset) => {
-                let position = position(previous, keyset, rows);
+                let position = position(previous, landed.unwrap_or(keyset.landed), keyset, rows);
                 Mode::Keyset {
                     front: keyset.front.clone(),
                     back: keyset.back.clone(),
@@ -332,7 +344,12 @@ impl Paging {
 }
 
 /// The new page's place, from the page before and what the read did.
-fn position(previous: Option<&Paging>, keyset: &KeysetPage, rows: usize) -> Option<usize> {
+fn position(
+    previous: Option<&Paging>,
+    landed: Landed,
+    keyset: &KeysetPage,
+    rows: usize,
+) -> Option<usize> {
     if !keyset.before {
         return Some(0);
     }
@@ -340,7 +357,7 @@ fn position(previous: Option<&Paging>, keyset: &KeysetPage, rows: usize) -> Opti
         Some(paging) => (paging.position(), paging.rows),
         None => (None, 0),
     };
-    match keyset.landed {
+    match landed {
         Landed::First => Some(0),
         Landed::Last => None,
         Landed::After => before.map(|position| position + before_rows),

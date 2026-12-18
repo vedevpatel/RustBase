@@ -304,6 +304,32 @@ impl ViewSpec {
             && self.request == *request
     }
 
+    /// Whether `other` is the same view of the same table: the same
+    /// connection, relation, metadata and request. Two resolutions of one
+    /// view are separate allocations; a cursor from either means the same
+    /// place (P2.1b.2's page cache compares cursors this way).
+    pub fn same_view(&self, other: &ViewSpec) -> bool {
+        std::ptr::eq(self, other)
+            || (self.connection == other.connection
+                && self.oid == other.oid
+                && self.meta.same_as(&other.meta)
+                && self.request == other.request)
+    }
+
+    /// The metadata the view was resolved against.
+    pub fn meta(&self) -> &Arc<TableMeta> {
+        &self.meta
+    }
+
+    /// Heap bytes the view holds itself, in its shared allocation: not its
+    /// metadata, which is shared on its own.
+    pub fn heap_bytes(&self) -> usize {
+        2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<Self>()
+            + self.sort.len() * std::mem::size_of::<SortColumn>()
+            + self.request.ordering.0.len() * std::mem::size_of::<SortKey>()
+    }
+
     /// The sort columns as indexes into the metadata's columns, in order.
     pub fn sort_columns(&self) -> Vec<usize> {
         self.sort.iter().map(|sorted| sorted.column).collect()
@@ -352,7 +378,6 @@ impl Cursor {
         &self.view
     }
 
-    #[cfg(test)]
     pub fn values(&self) -> &CursorValues {
         &self.values
     }
@@ -490,6 +515,135 @@ impl PageAsk {
     #[cfg(any(test, feature = "trace"))]
     pub fn offset(offset: usize) -> Self {
         Self::new(Target::Offset(offset), ViewRequest::default())
+    }
+}
+
+/// Exactly which page a read asks for, as the page cache and the
+/// deduplication of in-flight reads (P2.1b.2) tell requests apart: the
+/// relation (by oid), the view (ordering, filter), the seek with its
+/// direction and inclusiveness, the cursor's typed values and the view it
+/// was read under, the rows passed over and the page size. Two keys are
+/// equal only when a read of either would send the same statement with the
+/// same parameters. The connection, role and project are the cache
+/// partition's (`page_cache::Scope`), and the metadata is checked against
+/// the session's current metadata on every lookup.
+#[derive(Clone, Debug)]
+pub(super) struct PageKey {
+    oid: u32,
+    view: ViewRequest,
+    target: Target,
+    rows: Option<usize>,
+}
+
+impl PageKey {
+    pub fn new(oid: u32, ask: &PageAsk) -> Self {
+        Self {
+            oid,
+            view: ask.view.clone(),
+            target: ask.target.clone(),
+            rows: ask.rows,
+        }
+    }
+
+    pub fn oid(&self) -> u32 {
+        self.oid
+    }
+
+    /// The keyset seek asked for, if any.
+    pub fn seek(&self) -> Option<&Seek> {
+        match &self.target {
+            Target::Keyset(seek) => Some(seek),
+            Target::Open | Target::Offset(_) => None,
+        }
+    }
+
+    /// Rows per page asked for, when not the table's own.
+    pub fn rows(&self) -> Option<usize> {
+        self.rows
+    }
+
+    /// The key of `seek` in the same table and view, with the same page
+    /// size.
+    pub fn sibling(&self, seek: Seek) -> Self {
+        Self {
+            oid: self.oid,
+            view: self.view.clone(),
+            target: Target::Keyset(seek),
+            rows: self.rows,
+        }
+    }
+
+    /// The cursor the read starts from, if any.
+    pub fn cursor(&self) -> Option<&Cursor> {
+        match &self.target {
+            Target::Keyset(seek) => seek.cursor(),
+            Target::Open | Target::Offset(_) => None,
+        }
+    }
+
+    /// Whether a page read for this key may be shown for a read of the view
+    /// on connection `connection`, whose table now has `meta`: a cursor read
+    /// under other metadata (or another view) would be reset by the server
+    /// read, so the cached answer to it is not the answer now.
+    pub fn valid_under(&self, connection: u64, meta: &TableMeta) -> bool {
+        self.cursor()
+            .is_none_or(|cursor| cursor.view().accepts(connection, meta, &self.view))
+    }
+
+    /// Heap bytes the key holds: the cursor's values (shared with the page
+    /// it came from, counted again here) and the ordering.
+    pub fn heap_bytes(&self) -> usize {
+        self.cursor().map_or(0, |cursor| cursor.values.heap_bytes())
+            + self.view.ordering.0.len() * std::mem::size_of::<SortKey>()
+    }
+
+    /// Which variant of [`Target`] and [`Seek`], with the rows passed over.
+    fn shape(&self) -> (u8, usize) {
+        match &self.target {
+            Target::Open => (0, 0),
+            Target::Offset(offset) => (1, *offset),
+            Target::Keyset(seek) => (
+                match seek {
+                    Seek::First => 2,
+                    Seek::Last => 3,
+                    Seek::After(_) => 4,
+                    Seek::AtOrAfter(_) => 5,
+                    Seek::Before(_) => 6,
+                    Seek::AtOrBefore(_) => 7,
+                    Seek::AfterSkipping(..) => 8,
+                    Seek::BeforeSkipping(..) => 9,
+                },
+                seek.skip(),
+            ),
+        }
+    }
+}
+
+impl PartialEq for PageKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.oid == other.oid
+            && self.rows == other.rows
+            && self.view == other.view
+            && self.shape() == other.shape()
+            && match (self.cursor(), other.cursor()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.values == b.values && a.view().same_view(b.view()),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for PageKey {}
+
+impl std::hash::Hash for PageKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.oid.hash(state);
+        self.rows.hash(state);
+        self.view.hash(state);
+        self.shape().hash(state);
+        if let Some(cursor) = self.cursor() {
+            cursor.values.hash(state);
+        }
     }
 }
 
