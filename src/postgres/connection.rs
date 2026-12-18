@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, MutexGuard, oneshot};
 use tokio::task::AbortHandle;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Config, SimpleQueryMessage, SimpleQueryRow, config::SslMode};
@@ -409,6 +409,16 @@ impl Session {
                 page_reads: AtomicU64::new(0),
                 #[cfg(test)]
                 lock_waits: std::sync::Mutex::default(),
+                #[cfg(test)]
+                lock_requests: AtomicU64::new(0),
+                #[cfg(test)]
+                executed: AtomicU64::new(0),
+                #[cfg(test)]
+                cancels: AtomicU64::new(0),
+                #[cfg(test)]
+                faults: LeaseFaults::default(),
+                #[cfg(test)]
+                hooks: LeaseHooks::default(),
             }),
             role,
             tables,
@@ -446,6 +456,20 @@ pub(super) struct ReadConnection {
     /// user's read spent behind a prefetch (P2.1b.2's benchmark).
     #[cfg(test)]
     pub lock_waits: std::sync::Mutex<Vec<(Budget, Duration)>>,
+    /// Reads that began to wait for the connection, counted before they
+    /// wait: the queue tests' synchronization.
+    #[cfg(test)]
+    pub lock_requests: AtomicU64,
+    /// Reads that sent their statements: leased the connection and ran.
+    #[cfg(test)]
+    pub executed: AtomicU64,
+    /// Cancel requests this connection started, stops and teardowns.
+    #[cfg(test)]
+    pub cancels: AtomicU64,
+    #[cfg(test)]
+    pub faults: LeaseFaults,
+    #[cfg(test)]
+    pub hooks: LeaseHooks,
 }
 
 /// What a failed read means, apart from its message. A timeout is not a lost
@@ -534,9 +558,9 @@ impl ReadError {
         }
     }
 
-    /// The user stopped waiting for a prefetch their read had joined
-    /// (P2.1b.2). Nothing was sent for this read, so nothing was cancelled,
-    /// and the session is kept.
+    /// The user stopped a read that was still waiting, for the connection
+    /// or for a prefetch it joined (P2.1b.2). Nothing was sent for this
+    /// read, so nothing was cancelled, and the session is kept.
     pub(super) fn stopped_waiting() -> Self {
         Self {
             message: "Stopped.".into(),
@@ -593,28 +617,50 @@ impl ReadConnection {
 
     /// Reads a page. `stop` stops it on the server, as the client deadline
     /// does; see the `cancel` module.
+    #[cfg(any(test, feature = "trace"))]
     pub async fn read_page(
         &self,
         table: &TableRef,
         ask: &PageAsk,
         stop: Option<StopRequest>,
     ) -> Result<TablePage, ReadError> {
-        self.read_ask_within(QUERY_TIMEOUT, table, ask, stop, Budget::Foreground)
+        self.read_page_by(Deadline::foreground(), table, ask, stop)
+            .await
+    }
+
+    /// [`Self::read_page`], within what is left of `deadline`: a request
+    /// that already spent part of its time (waiting for a prefetch it
+    /// joined) keeps one deadline in all.
+    pub async fn read_page_by(
+        &self,
+        deadline: Deadline,
+        table: &TableRef,
+        ask: &PageAsk,
+        stop: Option<StopRequest>,
+    ) -> Result<TablePage, ReadError> {
+        self.read_ask_within(deadline, table, ask, stop, Budget::Foreground)
             .await
     }
 
     /// Reads a page nobody has asked for yet (a prefetch, P2.1b.2). Nothing
     /// can stop it: the server ends any statement that runs longer than
     /// [`SPECULATIVE_STATEMENT_TIMEOUT`], with no cancel request from us, so
-    /// the session stays. The client deadline still applies, as a backstop
-    /// for a network that stops answering.
+    /// the session stays. That bound is per statement, not for the read as a
+    /// whole (see the constant); the client deadline still applies to the
+    /// whole read, as a backstop for a network that stops answering.
     pub async fn read_page_speculatively(
         &self,
         table: &TableRef,
         ask: &PageAsk,
     ) -> Result<TablePage, ReadError> {
-        self.read_ask_within(QUERY_TIMEOUT, table, ask, None, Budget::Speculative)
-            .await
+        self.read_ask_within(
+            Deadline::after(QUERY_TIMEOUT),
+            table,
+            ask,
+            None,
+            Budget::Speculative,
+        )
+        .await
     }
 
     /// Which connection this is (see `id`).
@@ -637,7 +683,7 @@ impl ReadConnection {
         stop: Option<StopRequest>,
     ) -> Result<TablePage, ReadError> {
         self.read_ask_within(
-            deadline,
+            Deadline::after(deadline),
             table,
             &PageAsk::offset(offset),
             stop,
@@ -648,7 +694,7 @@ impl ReadConnection {
 
     async fn read_ask_within(
         &self,
-        deadline: Duration,
+        deadline: Deadline,
         table: &TableRef,
         ask: &PageAsk,
         stop: Option<StopRequest>,
@@ -688,7 +734,7 @@ impl ReadConnection {
             });
         }
         self.supervised(
-            QUERY_TIMEOUT,
+            Deadline::foreground(),
             stop,
             Budget::Foreground,
             async |client, halt| read_value(client, &self.metadata, request, halt).await,
@@ -698,58 +744,116 @@ impl ReadConnection {
 
     /// Runs `read` on this connection's client under F1b's supervision:
     /// `stop` and `deadline` stop it on the server, and a read that ends in
-    /// an unknown state retires the connection (see `RetireOnDrop`).
+    /// an unknown state retires the connection (see [`Lease`]).
+    ///
+    /// The read first waits for the connection, which another read (a
+    /// prefetch, P2.1b.2) may hold. Nothing has been sent while it waits, so
+    /// whatever ends the wait sends nothing and leaves the connection as it
+    /// is: a stop ends it at once ([`ReadError::stopped_waiting`]), so does
+    /// the deadline, which counts the wait, and so does dropping the read.
+    /// Only once the connection is held is it checked for retirement (a read
+    /// ahead may have retired it) and leased; from then on F1b's rules apply.
     async fn supervised<T>(
         &self,
-        deadline: Duration,
+        deadline: Deadline,
         stop: Option<StopRequest>,
         #[cfg_attr(not(test), expect(unused_variables, reason = "measured by the tests"))]
         budget: Budget,
         read: impl AsyncFnOnce(&Client, &AtomicBool) -> Result<T, ReadError>,
     ) -> Result<T, ReadError> {
         if self.retired.load(Ordering::Acquire) {
-            return Err(ReadError::disconnected(
-                "The PostgreSQL connection has closed.",
-            ));
+            return Err(Self::closed());
         }
-        let mut guard = RetireOnDrop {
+        let mut stop = stop;
+        #[cfg(test)]
+        let waiting = Instant::now();
+        #[cfg(test)]
+        let mut deadline = deadline;
+        // Negative control: the guard F1b's rules hang on, armed before the
+        // wait, as it was (dropping a waiting read retired the connection).
+        #[cfg(test)]
+        let armed_early = self
+            .faults
+            .guard_while_waiting
+            .load(Ordering::Relaxed)
+            .then(|| WaitingGuard { connection: self });
+        let client = match self.wait_for_client(&mut stop, deadline).await {
+            Waited::Client(client) => client,
+            Waited::Stopped => {
+                #[cfg(test)]
+                std::mem::forget(armed_early);
+                return Err(ReadError::stopped_waiting());
+            }
+            Waited::TimedOut => {
+                #[cfg(test)]
+                std::mem::forget(armed_early);
+                return Err(deadline.expired());
+            }
+        };
+        #[cfg(test)]
+        {
+            std::mem::forget(armed_early);
+            self.lock_waits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((budget, waiting.elapsed()));
+            if let Some(hook) = self.hooks.take(&self.hooks.after_acquire) {
+                hook();
+            }
+            if self.faults.deadline_after_wait.load(Ordering::Relaxed) {
+                deadline = Deadline::after(deadline.budget);
+            }
+        }
+        // Checked again under the lock: a read ahead of this one may have
+        // retired the connection while this one waited, and it publishes
+        // that before it lets go of the lock (see `Lease`). Nothing is sent,
+        // nothing is cancelled, and the connection stays retired.
+        #[cfg(test)]
+        let checked = !self.faults.unchecked_under_lock.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let checked = true;
+        if checked && self.retired.load(Ordering::Acquire) {
+            return Err(Self::closed());
+        }
+        let mut lease = Lease {
             connection: self,
+            client: Some(client),
             keep: false,
             cancel_on_drop: true,
         };
-        #[cfg(test)]
-        let waiting = Instant::now();
-        let client = self.client.lock().await;
-        #[cfg(test)]
-        self.lock_waits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((budget, waiting.elapsed()));
-        let mut stop = stop;
-        // A stop that came while this read waited for the connection (behind
-        // a prefetch, P2.1b.2) ends it before anything is sent: no cancel can
-        // follow, so the session is kept.
+        // A stop that came as the wait ended, with the connection, ends the
+        // read before anything is sent: no cancel can follow, so the session
+        // is kept.
         if let Some(request) = stop.as_mut() {
             match request.try_recv() {
                 Ok(()) => {
-                    guard.keep = true;
-                    guard.cancel_on_drop = false;
+                    lease.keep = true;
+                    lease.cancel_on_drop = false;
                     return Err(ReadError::halted());
                 }
                 Err(oneshot::error::TryRecvError::Closed) => stop = None,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
         }
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            lease.keep = true;
+            lease.cancel_on_drop = false;
+            return Err(deadline.expired());
+        }
+        #[cfg(test)]
+        self.executed.fetch_add(1, Ordering::Relaxed);
+        let client = lease.client.as_deref().expect("leased until dropped");
         let halt = AtomicBool::new(false);
         let supervised = cancel::supervise(
-            read(&client, &halt),
+            read(client, &halt),
             &halt,
             stop,
-            deadline,
+            remaining,
             cancel::SETTLE_DEADLINE,
             |dispatch| {
                 // At most one cancel per read: none again if this is dropped.
-                guard.cancel_on_drop = false;
+                lease.cancel_on_drop = false;
                 self.deliver_cancel(dispatch)
             },
         )
@@ -763,8 +867,8 @@ impl ReadConnection {
                 // session is dropped before its read is) may still be
                 // running on the server, which never saw the close: it keeps
                 // its one teardown cancel.
-                guard.cancel_on_drop = closed;
-                guard.keep = !closed;
+                lease.cancel_on_drop = closed;
+                lease.keep = !closed;
                 result
             }
             Supervised::Stopped {
@@ -773,12 +877,54 @@ impl ReadConnection {
                 reusable,
                 undelivered,
             } => {
-                let recovered = reusable && cancel::recover(&client).await;
+                let recovered = reusable && cancel::recover(client).await;
                 let outcome = cancel::outcome(answered, reusable, undelivered, recovered);
-                guard.keep = outcome == StopOutcome::Recovered;
-                Err(ReadError::stopped(cause, outcome, deadline))
+                lease.keep = outcome == StopOutcome::Recovered;
+                Err(ReadError::stopped(cause, outcome, deadline.budget))
             }
         }
+    }
+
+    fn closed() -> ReadError {
+        ReadError::disconnected("The PostgreSQL connection has closed.")
+    }
+
+    /// Waits for the client, until a stop or the deadline, whichever comes
+    /// first. The lock wins a tie; the caller then checks for a stop again.
+    async fn wait_for_client(
+        &self,
+        stop: &mut Option<StopRequest>,
+        deadline: Deadline,
+    ) -> Waited<'_> {
+        #[cfg(test)]
+        self.lock_requests.fetch_add(1, Ordering::Release);
+        #[cfg(test)]
+        let (listen, timed) = (
+            !self.faults.stop_after_wait.load(Ordering::Relaxed),
+            !self.faults.deadline_after_wait.load(Ordering::Relaxed),
+        );
+        #[cfg(not(test))]
+        let (listen, timed) = (true, true);
+        let mut locking = pin!(self.client.lock());
+        let mut timer = pin!(tokio::time::sleep(deadline.remaining()));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(client) = locking.as_mut().poll(cx) {
+                return Poll::Ready(Waited::Client(client));
+            }
+            if listen && let Some(request) = stop.as_mut() {
+                match Pin::new(request).poll(cx) {
+                    Poll::Ready(Ok(())) => return Poll::Ready(Waited::Stopped),
+                    // Nobody can stop it any more.
+                    Poll::Ready(Err(_)) => *stop = None,
+                    Poll::Pending => {}
+                }
+            }
+            if timed && timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Waited::TimedOut);
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     /// What this session's metadata cache has done so far.
@@ -791,6 +937,8 @@ impl ReadConnection {
     /// completes (within its deadline) even if the read is dropped while it
     /// is on its way: a disconnect right after Stop must not cut it off.
     fn deliver_cancel(&self, dispatch: Arc<Dispatch>) -> impl Future<Output = Delivery> + use<> {
+        #[cfg(test)]
+        self.cancels.fetch_add(1, Ordering::Relaxed);
         let task = match (&self.cancel, runtime()) {
             (Some(target), Ok(runtime)) => {
                 let target = target.clone();
@@ -806,36 +954,172 @@ impl ReadConnection {
             }
         }
     }
-}
 
-/// Retires the connection unless the read ended in a known state: dropping a
-/// query future can leave an outstanding request on the wire, so the
-/// transport must not take another. A read dropped mid-statement (a
-/// disconnect, eviction or teardown) also gets one bounded cancel request,
-/// sent in the background, so the statement does not run on to the server's
-/// timeout. It holds only the cancel target, not the pane.
-struct RetireOnDrop<'a> {
-    connection: &'a ReadConnection,
-    keep: bool,
-    cancel_on_drop: bool,
-}
-
-impl Drop for RetireOnDrop<'_> {
-    fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        let connection = self.connection;
-        connection.retired.store(true, Ordering::Release);
-        connection.driver.abort();
-        if self.cancel_on_drop
-            && let Some(target) = connection.cancel.clone()
+    /// Retires the connection: no read will use it again. Published before
+    /// the client lock is released (see [`Lease`]).
+    fn retire(&self, cancel: bool) {
+        self.retired.store(true, Ordering::Release);
+        self.driver.abort();
+        if cancel
+            && let Some(target) = self.cancel.clone()
             && let Ok(runtime) = runtime()
         {
+            #[cfg(test)]
+            self.cancels.fetch_add(1, Ordering::Relaxed);
             runtime.spawn(async move {
                 target.deliver().await;
             });
         }
+    }
+}
+
+/// How waiting for the connection ended.
+enum Waited<'a> {
+    Client(MutexGuard<'a, Client>),
+    /// The user stopped the read.
+    Stopped,
+    /// The read's deadline passed.
+    TimedOut,
+}
+
+/// The client deadline of one foreground request, counted from when it was
+/// made: waiting for the connection, or for a prefetch the request joined,
+/// spends it as running does. After it, a stop takes at most
+/// [`cancel::SETTLE_DEADLINE`] and recovery [`cancel::RECOVERY_DEADLINE`]
+/// (F1b).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Deadline {
+    at: Instant,
+    /// The whole allowance, which the messages name.
+    budget: Duration,
+}
+
+impl Deadline {
+    pub fn after(budget: Duration) -> Self {
+        Self {
+            at: Instant::now() + budget,
+            budget,
+        }
+    }
+
+    /// A request of the user's: [`QUERY_TIMEOUT`] from now.
+    pub fn foreground() -> Self {
+        Self::after(QUERY_TIMEOUT)
+    }
+
+    /// What is left of it.
+    pub fn remaining(self) -> Duration {
+        self.at.saturating_duration_since(Instant::now())
+    }
+
+    /// It passed before anything was sent: nothing to cancel, and the
+    /// session is kept.
+    pub fn expired(self) -> ReadError {
+        ReadError::stopped(StopCause::Deadline, StopOutcome::Recovered, self.budget)
+    }
+}
+
+/// A read's hold on the connection, taken only once the client lock is held
+/// and the connection is known not to be retired. It retires the connection
+/// unless the read ended in a known state: dropping a query future can leave
+/// an outstanding request on the wire, so the transport must not take
+/// another. A read dropped mid-statement (a disconnect, eviction or
+/// teardown) also gets one bounded cancel request, sent in the background,
+/// so the statement does not run on to the server's timeout. It holds only
+/// the cancel target, not the pane.
+///
+/// Retirement is published before the lock is released, explicitly in
+/// `drop`: a read waiting for the lock sees it as soon as it holds the lock,
+/// and never runs on a retired connection. A read still waiting holds no
+/// lease, so dropping it retires nothing and cancels nothing: a cancel
+/// would reach whichever statement holds the connection, another read's.
+struct Lease<'a> {
+    connection: &'a ReadConnection,
+    /// Always `Some` until dropped.
+    client: Option<MutexGuard<'a, Client>>,
+    keep: bool,
+    cancel_on_drop: bool,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let connection = self.connection;
+        #[cfg(test)]
+        let late = connection
+            .faults
+            .release_before_retiring
+            .load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let late = false;
+        if !self.keep && !late {
+            connection.retire(self.cancel_on_drop);
+        }
+        drop(self.client.take());
+        #[cfg(test)]
+        if !self.keep
+            && let Some(hook) = connection.hooks.take(&connection.hooks.after_release)
+        {
+            hook();
+        }
+        if !self.keep && late {
+            connection.retire(self.cancel_on_drop);
+        }
+    }
+}
+
+/// Negative control (tests only): what dropping a read that waits for the
+/// connection did before the lease, when its guard was armed first.
+#[cfg(test)]
+struct WaitingGuard<'a> {
+    connection: &'a ReadConnection,
+}
+
+#[cfg(test)]
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.connection.retire(true);
+    }
+}
+
+/// Safeguards of the connection's queue, switched off one at a time by the
+/// negative controls to show the tests would catch their absence.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct LeaseFaults {
+    /// Arm the retiring guard before waiting for the connection.
+    pub guard_while_waiting: AtomicBool,
+    /// Skip the retirement check under the lock.
+    pub unchecked_under_lock: AtomicBool,
+    /// Release the lock before publishing retirement.
+    pub release_before_retiring: AtomicBool,
+    /// Hear a stop only once the connection is held.
+    pub stop_after_wait: AtomicBool,
+    /// Start the deadline only once the connection is held.
+    pub deadline_after_wait: AtomicBool,
+}
+
+/// One-shot test hooks at the points where reads hand the connection over.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct LeaseHooks {
+    /// Runs once, on the read that next acquires the client lock, before it
+    /// checks for retirement.
+    pub after_acquire: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, in the next lease that retires, right after it releases
+    /// the lock.
+    pub after_release: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(test)]
+impl LeaseHooks {
+    fn take(
+        &self,
+        hook: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        let _ = self;
+        hook.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -1257,9 +1541,16 @@ const BEGIN: &str = "START TRANSACTION READ ONLY";
 /// prefetch, P2.1b.2) before it cancels the statement itself. A statement
 /// the server times out ends with 57014 and no cancel request from us, so
 /// F1b keeps the session (architecture P2.R, point 4): a prefetch never
-/// costs the user their connection, and it holds the connection for at most
-/// this long per statement, plus the network.
-pub(super) const SPECULATIVE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+/// costs the user their connection.
+///
+/// It is PostgreSQL's `statement_timeout`, so it bounds each statement, not
+/// the read: since PostgreSQL 13 every statement of a multi-statement
+/// message gets its own timer, a read sends several (the rows transaction,
+/// the column check, a metadata read on a miss, one more read if the table
+/// changed), and time spent on the network or between statements is not
+/// counted. Nothing on the server bounds the whole read; the client
+/// deadline does (`read_page_speculatively`).
+pub(super) const SPECULATIVE_STATEMENT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The setting that applies it, inside the read's own transaction.
 fn speculative_timeout_setting() -> String {
@@ -1489,7 +1780,7 @@ impl TablePage {
     /// (see [`Self::load_keyset`]). Checks `halt` before each flight, so a
     /// stopped read sends nothing more. Each flight ends its own
     /// transaction; a read dropped mid-flight retires the connection
-    /// (`RetireOnDrop`).
+    /// (`Lease`).
     async fn load(
         client: &Client,
         cache: &std::sync::Mutex<MetadataCache>,
@@ -2414,6 +2705,9 @@ mod keyset_tests;
 #[cfg(test)]
 #[path = "page_flow_tests.rs"]
 mod page_flow_tests;
+#[cfg(test)]
+#[path = "queued_read_tests.rs"]
+mod queued_read_tests;
 
 #[cfg(test)]
 mod tests {

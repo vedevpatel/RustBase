@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::cancel::StopRequest;
-use super::connection::{ReadConnection, ReadError, Session, TablePage, TableRef};
+use super::connection::{Deadline, ReadConnection, ReadError, Session, TablePage, TableRef};
 use super::keyset::{PageAsk, PageKey};
 use super::page_cache::Epoch;
 
@@ -49,10 +49,22 @@ impl PageRequest {
         runtime: &Runtime,
         stop: StopRequest,
     ) -> Result<TablePage, ReadError> {
+        self.execute_by(runtime, stop, Deadline::foreground()).await
+    }
+
+    /// [`Self::execute`], within what is left of `deadline`.
+    pub async fn execute_by(
+        self,
+        runtime: &Runtime,
+        stop: StopRequest,
+        deadline: Deadline,
+    ) -> Result<TablePage, ReadError> {
         let Self { reader, table, ask } = self;
-        let worker = AbortOnDropHandle::new(
-            runtime.spawn(async move { reader.read_page(&table, &ask, Some(stop)).await }),
-        );
+        let worker = AbortOnDropHandle::new(runtime.spawn(async move {
+            reader
+                .read_page_by(deadline, &table, &ask, Some(stop))
+                .await
+        }));
         worker.await.unwrap_or_else(|_| {
             Err(ReadError::disconnected(
                 "The PostgreSQL read worker stopped.",
@@ -114,21 +126,30 @@ pub(super) enum Joined {
     /// The user stopped waiting. The prefetch carries on, and its answer
     /// still goes to the cache.
     Stopped,
+    /// The request's deadline passed first. As for a stop, the prefetch
+    /// carries on.
+    TimedOut,
 }
 
 /// Waits for the prefetch a foreground read joined, or for the user to
-/// stop waiting, whichever comes first. A stop is never sent to the server
-/// here: the prefetch is bounded, and cancelling it would retire the
-/// connection.
+/// stop waiting, or for the request's `deadline`, whichever comes first. A
+/// stop is never sent to the server here: the prefetch is bounded, and
+/// cancelling it would retire the connection. A request that reads the
+/// page itself afterwards does so within what is left of the same deadline.
 pub(super) async fn join(
     receiver: watch::Receiver<Option<Answer>>,
     stop: &mut StopRequest,
+    deadline: Deadline,
 ) -> Joined {
     let mut answered = pin!(answer(receiver));
+    let mut timer = pin!(tokio::time::sleep(deadline.remaining()));
     let mut listening = true;
     poll_fn(|cx| {
         if let Poll::Ready(answer) = answered.as_mut().poll(cx) {
             return Poll::Ready(Joined::Answered(answer));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Joined::TimedOut);
         }
         if listening {
             match std::pin::Pin::new(&mut *stop).poll(cx) {
@@ -461,6 +482,65 @@ mod tests {
         assert!(!reads.is_stopping());
         assert!(request.try_recv().is_err());
         assert_eq!(reads.finish(second), Finish::Apply);
+    }
+
+    /// A joined request waits for the prefetch within its own deadline,
+    /// and a stop ends the wait at once; the answer wins a tie. Control: the
+    /// same unanswered flight with time left is still waiting.
+    #[test]
+    fn a_joined_request_waits_within_its_deadline() {
+        use std::time::{Duration, Instant};
+        let runtime = super::super::connection::runtime().unwrap();
+        runtime.block_on(async {
+            let (_sender, receiver) = watch::channel(None);
+            let (_keep, mut stop) = oneshot::channel();
+            let started = Instant::now();
+            let joined = join(
+                receiver.clone(),
+                &mut stop,
+                Deadline::after(Duration::from_millis(50)),
+            )
+            .await;
+            let took = started.elapsed();
+            assert!(matches!(joined, Joined::TimedOut));
+            assert!(
+                took >= Duration::from_millis(50) && took < Duration::from_secs(1),
+                "{took:?}"
+            );
+            // Control: with time left, it is still waiting.
+            let waiting = tokio::time::timeout(
+                Duration::from_millis(100),
+                join(
+                    receiver.clone(),
+                    &mut stop,
+                    Deadline::after(Duration::from_secs(30)),
+                ),
+            )
+            .await;
+            assert!(waiting.is_err(), "an unanswered join ended");
+
+            let (stopper, mut stop) = oneshot::channel();
+            stopper.send(()).unwrap();
+            let joined = join(
+                receiver,
+                &mut stop,
+                Deadline::after(Duration::from_secs(30)),
+            )
+            .await;
+            assert!(matches!(joined, Joined::Stopped));
+
+            let (sender, receiver) = watch::channel(None);
+            sender
+                .send(Some(Arc::new(Err(ReadError::stopped_waiting()))))
+                .unwrap();
+            let (stopper, mut stop) = oneshot::channel();
+            stopper.send(()).unwrap();
+            let joined = join(receiver, &mut stop, Deadline::after(Duration::ZERO)).await;
+            assert!(
+                matches!(joined, Joined::Answered(_)),
+                "the answer lost a tie"
+            );
+        });
     }
 
     #[test]

@@ -18,8 +18,8 @@ use crate::theme::{size, space, text};
 use crate::ui::{icon, notice};
 
 use super::connection::{
-    self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, PlacedPage, ReadError,
-    ReadKind, Session, TablePage,
+    self, ConnectError, ConnectKind, ConnectReason, Deadline, Endpoint, Password, PlacedPage,
+    ReadError, ReadKind, Session, TablePage,
 };
 use super::keyset::{PageAsk, Target, ViewRequest};
 use super::page_cache;
@@ -728,10 +728,15 @@ impl PostgresPane {
             }
             Route::Join { receiver, fallback } => {
                 crate::metrics::mark("postgres page joined prefetch");
+                // One deadline for the request: waiting for the prefetch, and
+                // reading the page itself if the prefetch failed.
+                let deadline = Deadline::foreground();
                 self.reads.start(|id, mut stop| {
                     cx.spawn_in(window, async move |this, cx| {
-                        let (result, sent) = match page_read::join(receiver, &mut stop).await {
+                        let joined = page_read::join(receiver, &mut stop, deadline).await;
+                        let (result, sent) = match joined {
                             Joined::Stopped => (Err(ReadError::stopped_waiting()), None),
+                            Joined::TimedOut => (Err(deadline.expired()), None),
                             Joined::Answered(answer) => match &*answer {
                                 // The prefetch keeps its own page in the cache.
                                 Ok(page) => (Ok(page.clone()), None),
@@ -741,7 +746,7 @@ impl PostgresPane {
                                 // error shown is the server's answer to it.
                                 Err(_) => {
                                     let _ = this.update(cx, |pane, _| pane.flow.read_after_join());
-                                    let result = request.execute(runtime, stop).await;
+                                    let result = request.execute_by(runtime, stop, deadline).await;
                                     (result.map(Arc::new), Some(fallback))
                                 }
                             },
