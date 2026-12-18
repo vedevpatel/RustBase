@@ -250,7 +250,8 @@ export RUSTBASE_TEST_PG_PORT="$port" RUSTBASE_TEST_PG_CA="$fixture/ca.pem"
 if [[ $# -gt 0 ]]; then
     "$@"
 else
-    # The connection tests, and the typed identity tests (P2.1d) beside them.
+    # The connection tests, and the typed identity (P2.1d) and keyset
+    # pagination (P2.1b.1) tests beside them.
     cargo test --locked --color never postgres::connection:: -- --ignored | tee "$fixture/results"
     for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said \
         stops_an_executing_read_on_the_server stops_a_read_waiting_on_a_lock stop_races_with_normal_completion \
@@ -273,6 +274,16 @@ else
         traditional_inheritance_parents_have_no_identity declarative_partitions_keep_identity; do
         if ! grep -Fqx "test postgres::connection::identity_tests::$test ... ok" "$fixture/results"; then
             echo "Typed identity test did not pass: $test" >&2
+            exit 1
+        fi
+    done
+    # Keyset pagination (P2.1b.1).
+    for test in keyset_travel_matches_the_order_by_oracle keyset_negative_controls_fail_the_oracle \
+        keyset_reads_take_one_flight_when_warm keyset_pages_go_beyond_the_preview_limit \
+        ineligible_tables_keep_the_offset_preview oversized_cursors_never_move_the_reader \
+        keyset_follows_concurrent_changes keyset_plans_start_at_the_cursor; do
+        if ! grep -Fqx "test postgres::connection::keyset_tests::$test ... ok" "$fixture/results"; then
+            echo "Keyset pagination test did not pass: $test" >&2
             exit 1
         fi
     done

@@ -19,4 +19,6 @@
 
 #[cfg(all(test, feature = "trace"))]
 mod bench;
+#[cfg(all(test, feature = "trace"))]
+mod keyset_bench;
 pub(crate) mod relay;

@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::grid::{GridPane, GridSource, GridStatus};
+use crate::grid::{GridPane, GridStatus};
 use crate::theme::{size, space, text};
 use crate::ui::{icon, notice};
 
@@ -21,6 +21,7 @@ use super::connection::{
     self, ConnectError, ConnectKind, ConnectReason, Endpoint, Password, ReadError, ReadKind,
     Session, TablePage,
 };
+use super::keyset::{PageAsk, Target, ViewRequest};
 use super::page_read::{Finish, PageReads, PageRequest, ReadId};
 use super::problem::{self, Field, Problem};
 use crate::supabase::cache::{CachedTable, CatalogSnapshot};
@@ -28,10 +29,13 @@ use crate::supabase::credentials::SecretStore as _;
 use crate::supabase::keychain::AppSecrets;
 use crate::supabase::store::{Profile, now};
 use crate::supabase::workspace::Link;
+use paging::Paging;
+pub use paging::Step;
 
 mod dialog;
 #[cfg(feature = "trace")]
 mod fixture;
+pub(super) mod paging;
 mod sidebar;
 #[cfg(feature = "trace")]
 pub use fixture::run_fixture;
@@ -101,12 +105,8 @@ fn password_input(window: &mut Window, cx: &mut Context<InputState>) -> InputSta
 
 struct PageView {
     grid: Entity<GridPane>,
-    offset: usize,
-    rows: usize,
-    limit: usize,
-    has_more: bool,
-    ordered: bool,
-    preview_limit_reached: bool,
+    /// Where the page is and what each step reads next (P2.1b.1).
+    paging: Paging,
 }
 
 /// Tables seen the last time this project was online.
@@ -652,7 +652,7 @@ impl PostgresPane {
     fn load_page(
         &mut self,
         index: usize,
-        offset: usize,
+        ask: PageAsk,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -660,7 +660,7 @@ impl PostgresPane {
             return;
         }
         let Some(request) =
-            (self.session.as_ref()).and_then(|session| PageRequest::new(session, index, offset))
+            (self.session.as_ref()).and_then(|session| PageRequest::new(session, index, ask))
         else {
             return;
         };
@@ -706,7 +706,7 @@ impl PostgresPane {
         if let Some(on_open) = on_open {
             on_open(window, cx);
         }
-        self.load_page(index, 0, window, cx);
+        self.load_page(index, open(), window, cx);
     }
 
     /// Chooses a table in the drawer without a server: the same steps as the
@@ -785,8 +785,12 @@ impl PostgresPane {
     /// Reads the open table again after a read that did not finish.
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.selected_table {
-            let offset = self.page.as_ref().map_or(0, |page| page.offset);
-            self.load_page(index, offset, window, cx);
+            let ask = self
+                .page
+                .as_ref()
+                .and_then(|page| page.paging.ask(Step::Refresh))
+                .unwrap_or_else(open);
+            self.load_page(index, ask, window, cx);
         }
     }
 
@@ -799,14 +803,10 @@ impl PostgresPane {
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(page) => {
+            Ok(mut page) => {
                 crate::metrics::mark("postgres page ready");
-                let offset = page.offset;
-                let rows = page.row_count();
-                let limit = page.limit;
-                let has_more = page.has_more;
-                let ordered = page.ordered;
-                let preview_limit_reached = page.preview_limit_reached;
+                let paging = Paging::after_read(self.page.as_ref().map(|view| &view.paging), &page);
+                page.place(paging.position());
                 let grid = if let Some(previous) = &self.page {
                     previous
                         .grid
@@ -815,15 +815,7 @@ impl PostgresPane {
                 } else {
                     cx.new(|cx| GridPane::from_source(page, window, cx))
                 };
-                self.page = Some(PageView {
-                    offset,
-                    rows,
-                    limit,
-                    has_more,
-                    ordered,
-                    preview_limit_reached,
-                    grid,
-                });
+                self.page = Some(PageView { grid, paging });
                 let grid = self
                     .page
                     .as_ref()
@@ -1033,18 +1025,8 @@ impl PostgresPane {
         let quiet = |glyph: IconName| icon(glyph).size(px(24.)).text_color(theme.muted_foreground);
         let body = match &self.page {
             // The read worked and the table has nothing to show. Not a failure.
-            Some(page) if page.rows == 0 => {
-                let (title, detail) = if page.offset == 0 {
-                    (
-                        "No rows in this table",
-                        "The read succeeded. There are no rows to display.",
-                    )
-                } else {
-                    (
-                        "No rows on this page",
-                        "The read succeeded. Go back to see earlier rows.",
-                    )
-                };
+            Some(page) if page.paging.rows() == 0 => {
+                let (title, detail) = page.paging.empty_reason();
                 notice(
                     quiet(IconName::Table),
                     title,
@@ -1127,7 +1109,13 @@ impl PostgresPane {
         let kept_rows = self
             .outcome
             .filter(|_| self.page.is_some())
-            .map(problem::kept_rows_note);
+            .map(problem::kept_rows_note)
+            .or_else(|| {
+                self.page
+                    .as_ref()
+                    .and_then(|page| page.paging.note())
+                    .map(Into::into)
+            });
         v_flex()
             .size_full()
             .children(
@@ -1144,6 +1132,11 @@ impl PostgresPane {
             }))
             .child(body)
     }
+}
+
+/// The first page of a table just opened, in the default view.
+fn open() -> PageAsk {
+    PageAsk::new(Target::Open, ViewRequest::default())
 }
 
 /// What a state card's button does.
@@ -1182,6 +1175,29 @@ pub struct FixtureState {
 
 #[cfg(feature = "trace")]
 impl PostgresPane {
+    /// Opens table `index` (`offset` 0), or reads its OFFSET preview from
+    /// row `offset`, as the fixture's steps name pages.
+    pub fn load_at(
+        &mut self,
+        index: usize,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ask = if offset == 0 {
+            open()
+        } else {
+            PageAsk::offset(offset)
+        };
+        self.load_page(index, ask, window, cx);
+    }
+
+    /// The open page's first row number (from 0) and its row count.
+    pub fn fixture_place(&self) -> Option<(Option<usize>, usize)> {
+        let paging = &self.page.as_ref()?.paging;
+        Some((paging.position(), paging.rows()))
+    }
+
     pub fn fixture_state(&self, cx: &App) -> FixtureState {
         FixtureState {
             failure: self.failure,
@@ -1206,7 +1222,7 @@ impl PostgresPane {
             error: self.error.clone(),
             tables: self.session.as_ref().map_or(0, |s| s.tables.len()),
             open_table: self.page.is_some(),
-            rows: self.page.as_ref().map(|page| page.rows),
+            rows: self.page.as_ref().map(|page| page.paging.rows()),
         }
     }
 
@@ -1297,8 +1313,12 @@ pub struct Pages {
     pub label: String,
     /// Previous and next are shown only when the table has a stable order.
     pub paged: bool,
+    /// First and last are shown only when the table is paged by keyset.
+    pub ends: bool,
+    pub can_go_first: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub can_go_last: bool,
     pub limit_reached: bool,
 }
 
@@ -1310,17 +1330,17 @@ impl PostgresPane {
             .map(|session| format!("Verified TLS · {}", session.role));
         let busy = self.busy();
         let pages = self.page.as_ref().map(|page| {
-            let label = match (page.rows, page.ordered) {
-                (0, _) => "No visible rows".into(),
-                (rows, false) => format!("Rows 1–{rows} · unordered preview"),
-                (rows, true) => format!("Rows {}–{}", page.offset + 1, page.offset + rows),
-            };
+            let paging = &page.paging;
+            let can = |step| !busy && paging.can(step);
             Pages {
-                label,
-                paged: page.ordered,
-                can_go_back: !busy && page.offset > 0,
-                can_go_forward: !busy && page.has_more,
-                limit_reached: page.preview_limit_reached,
+                label: paging.label(),
+                paged: paging.paged(),
+                ends: paging.has_ends(),
+                can_go_first: can(Step::First) && !paging.at_start(),
+                can_go_back: can(Step::Previous),
+                can_go_forward: can(Step::Next),
+                can_go_last: can(Step::Last) && !paging.at_end(),
+                limit_reached: paging.preview_limit_reached(),
             }
         });
         let stopping = self.reads.is_stopping();
@@ -1337,7 +1357,15 @@ impl PostgresPane {
             reading: self.reads.is_pending() && !stopping,
             stopping,
             pages,
-            can_refresh: self.session.is_some() && !busy && self.selected_table.is_some(),
+            // A page whose edges have no cursors cannot be refreshed in
+            // place; the page note says so (`Paging::note`).
+            can_refresh: self.session.is_some()
+                && !busy
+                && self.selected_table.is_some()
+                && self
+                    .page
+                    .as_ref()
+                    .is_none_or(|page| page.paging.can(Step::Refresh)),
             can_save: self.session.is_some() && self.profile_id.is_none(),
             can_disconnect: self.session.is_some() || busy,
         }
@@ -1357,23 +1385,31 @@ impl PostgresPane {
         self.page.as_ref()?.grid.read(cx).selected_value()
     }
 
-    /// Reloads the open table where the reader is.
+    /// Reloads the open table where the reader is: from the first row on
+    /// screen, so the page stays where it was.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(index), Some(page)) = (self.selected_table, &self.page) {
-            let offset = page.offset;
-            self.load_page(index, offset, window, cx);
+        if let (Some(index), Some(page)) = (self.selected_table, &self.page)
+            && let Some(ask) = page.paging.ask(Step::Refresh)
+        {
+            self.load_page(index, ask, window, cx);
         }
     }
 
+    #[cfg(feature = "trace")]
     pub fn step_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(index), Some(page)) = (self.selected_table, &self.page) {
+        let step = if forward { Step::Next } else { Step::Previous };
+        self.go(step, window, cx);
+    }
+
+    /// Moves to another page of the open table, keeping the grid focused.
+    /// The page on screen stays until the new one arrives; nothing starts
+    /// while a read is in flight, so no answer can replace a newer one.
+    pub fn go(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(index), Some(page)) = (self.selected_table, &self.page)
+            && let Some(ask) = page.paging.ask(step)
+        {
             window.focus(&page.grid.read(cx).focus_handle(cx), cx);
-            let offset = if forward {
-                page.offset + page.limit
-            } else {
-                page.offset.saturating_sub(page.limit)
-            };
-            self.load_page(index, offset, window, cx);
+            self.load_page(index, ask, window, cx);
         }
     }
 

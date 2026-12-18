@@ -15,7 +15,9 @@ use gpui_kit::*;
 use crate::grid::{GridConfig, GridPane};
 use crate::launch::{Launch, LaunchEvent};
 use crate::layout::{Mode, SidebarState};
-use crate::postgres::{Endpoint, OnOpen, PaneEvent, PostgresPane, bind_catalog_keys, stop_label};
+use crate::postgres::{
+    Endpoint, OnOpen, PaneEvent, PostgresPane, Step, bind_catalog_keys, stop_label,
+};
 use crate::supabase;
 use crate::supabase::cache::{Cache, CatalogSnapshot};
 use crate::supabase::keychain::{AppSecrets, GpuiSecrets};
@@ -1270,7 +1272,7 @@ impl RustBase {
                        icon_name: IconName,
                        label: &'static str,
                        enabled: bool,
-                       forward: bool| {
+                       step: Step| {
                 let pane = pane.clone();
                 Button::new(id)
                     .ghost()
@@ -1279,7 +1281,7 @@ impl RustBase {
                     .disabled(!enabled)
                     .accessibility_label(label)
                     .on_click(move |_, window, cx| {
-                        pane.update(cx, |pane, cx| pane.step_page(forward, window, cx))
+                        pane.update(cx, |pane, cx| pane.go(step, window, cx))
                     })
             };
             h_flex()
@@ -1290,20 +1292,38 @@ impl RustBase {
                 .when(pages.limit_reached, |row| {
                     row.child("· Preview limit reached")
                 })
+                .when(pages.paged && pages.ends, |row| {
+                    row.child(nav(
+                        "postgres-first",
+                        IconName::ChevronFirst,
+                        "First page",
+                        pages.can_go_first,
+                        Step::First,
+                    ))
+                })
                 .when(pages.paged, |row| {
                     row.child(nav(
                         "postgres-previous",
                         IconName::ChevronLeft,
                         "Previous page",
                         pages.can_go_back,
-                        false,
+                        Step::Previous,
                     ))
                     .child(nav(
                         "postgres-next",
                         IconName::ChevronRight,
                         "Next page",
                         pages.can_go_forward,
-                        true,
+                        Step::Next,
+                    ))
+                })
+                .when(pages.paged && pages.ends, |row| {
+                    row.child(nav(
+                        "postgres-last",
+                        IconName::ChevronLast,
+                        "Last page",
+                        pages.can_go_last,
+                        Step::Last,
                     ))
                 })
         });

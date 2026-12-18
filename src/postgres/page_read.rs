@@ -15,23 +15,24 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::cancel::StopRequest;
 use super::connection::{ReadConnection, ReadError, Session, TablePage, TableRef};
+use super::keyset::PageAsk;
 
 /// One page of one table of a live session.
 pub(super) struct PageRequest {
     reader: Arc<ReadConnection>,
     table: TableRef,
-    offset: usize,
+    ask: PageAsk,
 }
 
 impl PageRequest {
-    /// The read of the session's table `index` from row `offset`, or `None`
-    /// when the session has no such table.
-    pub fn new(session: &Session, index: usize, offset: usize) -> Option<Self> {
+    /// The read of the page `ask` names in the session's table `index`, or
+    /// `None` when the session has no such table.
+    pub fn new(session: &Session, index: usize, ask: PageAsk) -> Option<Self> {
         let table = session.tables.get(index)?.clone();
         Some(Self {
             reader: session.reader.clone(),
             table,
-            offset,
+            ask,
         })
     }
 
@@ -44,13 +45,9 @@ impl PageRequest {
         runtime: &Runtime,
         stop: StopRequest,
     ) -> Result<TablePage, ReadError> {
-        let Self {
-            reader,
-            table,
-            offset,
-        } = self;
+        let Self { reader, table, ask } = self;
         let worker = AbortOnDropHandle::new(
-            runtime.spawn(async move { reader.read_page(&table, offset, Some(stop)).await }),
+            runtime.spawn(async move { reader.read_page(&table, &ask, Some(stop)).await }),
         );
         worker.await.unwrap_or_else(|_| {
             Err(ReadError::disconnected(

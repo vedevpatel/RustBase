@@ -1,8 +1,9 @@
 use super::cancel::{
     self, CancelTarget, Delivery, Dispatch, StopCause, StopOutcome, StopRequest, Supervised,
 };
+use super::keyset::{self, KeysetPage, PageAsk, Reset, Seek, Target, ViewRequest, ViewSpec};
 use super::metadata::{
-    MetadataCache, TableMeta, VALUE_CURSOR, columns_sql, same_table, table_name_sql,
+    MetadataCache, PAGE_CURSOR, TableMeta, VALUE_CURSOR, columns_sql, same_table, table_name_sql,
 };
 use super::problem::Field;
 use super::value::{
@@ -25,6 +26,7 @@ use postgres_native_tls::MakeTlsConnector;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::AbortHandle;
+use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Config, SimpleQueryMessage, SimpleQueryRow, config::SslMode};
 use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
@@ -38,7 +40,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// The server's own limit on one statement, set on every session.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TABLES: usize = 1_000;
-const MAX_PREVIEW_ROWS: usize = 10_000;
+/// Rows an OFFSET preview reaches. Keyset pages have no such limit.
+pub(super) const MAX_PREVIEW_ROWS: usize = 10_000;
 pub(super) const MAX_CELL_CHARS: usize = 512;
 
 const TABLES_SQL: &str = "
@@ -551,10 +554,18 @@ impl ReadError {
 }
 
 impl ReadConnection {
-    /// Reads a page that nothing but the client deadline stops.
+    /// Reads the OFFSET preview page from row `offset`, which nothing but
+    /// the client deadline stops.
     #[cfg(any(test, feature = "trace"))]
     pub async fn load_page(&self, table: &TableRef, offset: usize) -> Result<TablePage, ReadError> {
-        self.read_page(table, offset, None).await
+        self.read_page(table, &PageAsk::offset(offset), None).await
+    }
+
+    /// Reads the page `ask` names, which nothing but the client deadline
+    /// stops.
+    #[cfg(test)]
+    pub async fn load_view(&self, table: &TableRef, ask: &PageAsk) -> Result<TablePage, ReadError> {
+        self.read_page(table, ask, None).await
     }
 
     /// Reads a page. `stop` stops it on the server, as the client deadline
@@ -562,12 +573,13 @@ impl ReadConnection {
     pub async fn read_page(
         &self,
         table: &TableRef,
-        offset: usize,
+        ask: &PageAsk,
         stop: Option<StopRequest>,
     ) -> Result<TablePage, ReadError> {
-        self.read_within(QUERY_TIMEOUT, table, offset, stop).await
+        self.read_ask_within(QUERY_TIMEOUT, table, ask, stop).await
     }
 
+    #[cfg(test)]
     async fn read_within(
         &self,
         deadline: Duration,
@@ -575,8 +587,19 @@ impl ReadConnection {
         offset: usize,
         stop: Option<StopRequest>,
     ) -> Result<TablePage, ReadError> {
+        self.read_ask_within(deadline, table, &PageAsk::offset(offset), stop)
+            .await
+    }
+
+    async fn read_ask_within(
+        &self,
+        deadline: Duration,
+        table: &TableRef,
+        ask: &PageAsk,
+        stop: Option<StopRequest>,
+    ) -> Result<TablePage, ReadError> {
         self.supervised(deadline, stop, async |client, halt| {
-            TablePage::load(client, &self.metadata, table, offset, halt, self.id).await
+            TablePage::load(client, &self.metadata, table, ask, halt, self.id).await
         })
         .await
     }
@@ -1121,19 +1144,20 @@ pub(super) struct TablePage {
     )]
     keys: Option<PageKeys>,
     /// The `ReadConnection` that read the page.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
-        )
-    )]
     connection: u64,
     pub offset: usize,
     pub limit: usize,
     pub has_more: bool,
     pub ordered: bool,
     pub preview_limit_reached: bool,
+    /// What a keyset read found beside its rows; `None` for an OFFSET page.
+    pub keyset: Option<KeysetPage>,
+    /// Why the read did not follow its request as asked.
+    pub reset: Option<Reset>,
+    /// Whether `offset` is the first row's place in the table, so rows can
+    /// be numbered. A keyset page's place is known only when the reader
+    /// came from the first page (see `browser::paging`).
+    numbered: bool,
     /// How long turning the server's rows into cells took, after the last
     /// response arrived. Measured for the latency harness only.
     #[cfg(all(test, feature = "trace"))]
@@ -1302,6 +1326,9 @@ impl TablePage {
             has_more: false,
             ordered: true,
             preview_limit_reached: false,
+            keyset: None,
+            reset: None,
+            numbered: true,
             #[cfg(test)]
             decode_time: Duration::ZERO,
             #[cfg(test)]
@@ -1311,15 +1338,17 @@ impl TablePage {
 
     /// Reads one page: one flight when the session has the table's
     /// metadata, two when it must read it first, and one more if the flight
-    /// finds the metadata changed (see `metadata`). Checks `halt` before
-    /// each flight, so a stopped read sends nothing more. Each flight ends
-    /// its own transaction; a read dropped mid-flight retires the connection
+    /// finds the metadata changed (see `metadata`). A keyset read that finds
+    /// nothing in its direction takes one more, from that end of the table
+    /// (see [`Self::load_keyset`]). Checks `halt` before each flight, so a
+    /// stopped read sends nothing more. Each flight ends its own
+    /// transaction; a read dropped mid-flight retires the connection
     /// (`RetireOnDrop`).
     async fn load(
         client: &Client,
         cache: &std::sync::Mutex<MetadataCache>,
         table: &TableRef,
-        offset: usize,
+        ask: &PageAsk,
         halt: &AtomicBool,
         connection: u64,
     ) -> Result<Self, ReadError> {
@@ -1330,139 +1359,237 @@ impl TablePage {
                 Ok(())
             }
         };
-        let fail = |error: ReadError| {
-            lock(cache).invalidate(table.oid);
-            Err(error)
-        };
         halted()?;
-        #[cfg(test)]
-        let mut flights = 0;
+        let mut flights = 0u8;
         let cached = lock(cache).get(table);
         let mut meta = match cached {
             Some(meta) => meta,
             None => {
-                #[cfg(test)]
-                {
-                    flights += 1;
-                }
+                flights += 1;
                 let columns = read_columns(client, table.oid)
                     .await
                     .map_err(|err| ReadError::postgres("Could not list columns", err))?;
                 Arc::new(TableMeta::new(table, &columns)?)
             }
         };
+        if let Target::Offset(offset) = ask.target {
+            // Never clamped or read in another order: a position past the
+            // preview, or in a sorted or filtered view, is refused.
+            if offset >= MAX_PREVIEW_ROWS || ask.view != ViewRequest::default() {
+                return Err(ReadError::position_refused());
+            }
+        }
+        let mut reset = None;
+        let mut plan = Plan::decide(connection, &meta, ask, &mut reset);
         let mut reread = false;
-        let (result, offset, page_rows) = loop {
-            let offset = if meta.ordered {
-                offset.min(MAX_PREVIEW_ROWS - 1)
-            } else {
-                0
-            };
-            let page_rows = meta.limit.min(MAX_PREVIEW_ROWS - offset);
+        // A keyset read that found nothing in its direction reads once more,
+        // from that end; never twice.
+        let mut followed = false;
+        loop {
             halted()?;
-            #[cfg(test)]
-            {
-                flights += 1;
-            }
-            let Flight { rows, columns } = read_flight(
-                client,
-                &rows_batch(&meta, table.oid, page_rows + 1, offset),
-                &read_only(&columns_sql(table.oid)),
-            )
-            .await;
-            // Without the columns the rows cannot be checked. The rows'
-            // own error, if they failed too, says more.
-            let (columns, rows) = match (columns, rows) {
-                (Ok(columns), rows) => (columns, rows),
-                (Err(_), Err(err)) => return fail(ReadError::postgres("Could not load rows", err)),
-                (Err(err), Ok(_)) => {
-                    return fail(ReadError::postgres("Could not list columns", err));
+            flights = flights.saturating_add(1);
+            let (rows, size_column) = match &plan {
+                Plan::Offset(asked) => {
+                    // Below the preview limit: checked above, and a fallback
+                    // reads from 0.
+                    let offset = if meta.ordered { *asked } else { 0 };
+                    let page_rows = meta.limit.min(MAX_PREVIEW_ROWS - offset);
+                    let flight = read_flight(
+                        client,
+                        &rows_batch(&meta, table.oid, page_rows + 1, offset),
+                        &read_only(&columns_sql(table.oid)),
+                    )
+                    .await;
+                    match checked(flight, &meta, table, cache)? {
+                        Checked::Rows(rows) => {
+                            lock(cache).insert(table.oid, meta.clone());
+                            return Ok(Self::offset_page(
+                                meta, &rows, offset, page_rows, connection, reset, flights,
+                            ));
+                        }
+                        Checked::Changed(changed) => {
+                            if reread {
+                                return Err(columns_changed());
+                            }
+                            meta = changed;
+                            reread = true;
+                            // Decided again from the request, under the new
+                            // metadata: a table that gained a key since it
+                            // was cached pages by keyset now.
+                            reset = None;
+                            plan = Plan::decide(connection, &meta, ask, &mut reset);
+                            continue;
+                        }
+                    }
+                }
+                Plan::Keyset { view, seek } => {
+                    let page_rows = ask.page_rows().unwrap_or(meta.limit);
+                    let query = keyset::page_query(view, seek);
+                    let (declare, size_column) = meta.keyset_select(
+                        &view.sort_columns(),
+                        query.predicate.as_deref(),
+                        &query.order,
+                        page_rows + 1,
+                        query.skip,
+                    );
+                    let flight = keyset_flight(
+                        client,
+                        &declare,
+                        &query.params(),
+                        &format!(
+                            "FETCH ALL FROM {PAGE_CURSOR}; {}",
+                            table_name_sql(table.oid)
+                        ),
+                        &read_only(&columns_sql(table.oid)),
+                    )
+                    .await;
+                    match checked(flight, &meta, table, cache)? {
+                        Checked::Rows(rows) => (rows, size_column),
+                        Checked::Changed(changed) => {
+                            if reread {
+                                return Err(columns_changed());
+                            }
+                            meta = changed;
+                            reread = true;
+                            // Decided again under the new metadata: a cursor
+                            // read under other metadata is not accepted, so
+                            // the view starts again (`ViewSpec::accepts`).
+                            reset = None;
+                            plan = Plan::decide(connection, &meta, ask, &mut reset);
+                            continue;
+                        }
+                    }
                 }
             };
-            // Rows from whatever table has the name now, not the one the
-            // metadata is for: never shown, whatever its columns.
-            if let Ok((_, name)) = &rows
-                && !same_table(name, table)
-            {
-                lock(cache).invalidate(table.oid);
-                return Err(ReadError {
-                    message: "This table was renamed, moved or replaced after the table \
-                              list was read. Reconnect to list the tables again."
-                        .into(),
-                    reconnect: false,
-                    kind: ReadKind::Rejected,
-                });
-            }
-            if !meta.matches(&columns) {
-                // The rows were read with a query built for other columns:
-                // whatever came back, it is not shown. Read once more with
-                // the columns as they are now.
-                lock(cache).invalidate(table.oid);
-                if reread {
-                    return Err(ReadError {
-                        message: "The table's columns changed while it was being read. \
-                                  Refresh to try again."
-                            .into(),
-                        reconnect: false,
-                        kind: ReadKind::Rejected,
-                    });
+            let Plan::Keyset { view, seek } = &plan else {
+                unreachable!("an OFFSET read returns above");
+            };
+            let page_rows = ask.page_rows().unwrap_or(meta.limit);
+            let backward = seek.backward();
+            let more = rows.len() > page_rows;
+            // Nothing in the read's direction, though it did not start from
+            // an end: the rows that way were deleted. Show the page at that
+            // end instead of an empty one. A backward read that reaches the
+            // start with less than a page shows just those rows: the rows
+            // after them are the page the reader came from, and showing
+            // them again would repeat rows.
+            let restart = match seek {
+                Seek::After(_) | Seek::AtOrAfter(_) | Seek::AfterSkipping(..)
+                    if rows.is_empty() =>
+                {
+                    Some(Seek::Last)
                 }
-                meta = Arc::new(TableMeta::new(table, &columns)?);
-                reread = true;
+                Seek::Before(_) | Seek::AtOrBefore(_) | Seek::BeforeSkipping(..)
+                    if rows.is_empty() =>
+                {
+                    Some(Seek::First)
+                }
+                _ => None,
+            };
+            if let Some(restart) = restart
+                && !followed
+            {
+                followed = true;
+                plan = Plan::Keyset {
+                    view: view.clone(),
+                    seek: restart,
+                };
                 continue;
             }
-            match rows {
-                Ok((rows, _)) => break (rows, offset, page_rows),
-                Err(err) => return fail(ReadError::postgres("Could not load rows", err)),
+            lock(cache).insert(table.oid, meta.clone());
+            let mut page: Vec<&SimpleQueryRow> = rows.iter().take(page_rows).collect();
+            if backward {
+                page.reverse();
             }
-        };
-        lock(cache).insert(table.oid, meta.clone());
+            let (before, after) = if backward {
+                (more, !matches!(seek, Seek::Last))
+            } else {
+                (!matches!(seek, Seek::First), more)
+            };
+            let cursor = |row: &&SimpleQueryRow| view.cursor(row, size_column);
+            let first = page.first().map(cursor);
+            let last = page.last().map(cursor);
+            // The nearest cursor to each end. Usually the end row's own; a
+            // row whose sort values are over 8 KiB has none, and the search
+            // goes inward (bounded by the page).
+            let anchor = |index: usize, made: &Option<Result<_, _>>| {
+                made.as_ref()
+                    .and_then(|made: &Result<_, _>| made.as_ref().ok())
+                    .map(|cursor: &keyset::Cursor| (index, cursor.clone()))
+            };
+            let last_index = page.len().saturating_sub(1);
+            let front = anchor(0, &first).or_else(|| {
+                page.iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(index, row)| cursor(row).ok().map(|made| (index, made)))
+            });
+            let back = anchor(last_index, &last).or_else(|| {
+                page.iter()
+                    .enumerate()
+                    .rev()
+                    .skip(1)
+                    .find_map(|(index, row)| cursor(row).ok().map(|made| (index, made)))
+            });
+            let keyset = KeysetPage {
+                landed: seek.landed(),
+                before,
+                after,
+                #[cfg(test)]
+                first,
+                #[cfg(test)]
+                last,
+                front,
+                back,
+            };
+            #[cfg(all(test, feature = "trace"))]
+            let decoding = std::time::Instant::now();
+            let (cells, keys) = decode(&meta, &page);
+            return Ok(Self {
+                limit: page_rows,
+                meta,
+                rows: cells,
+                keys,
+                connection,
+                offset: 0,
+                has_more: after,
+                ordered: true,
+                preview_limit_reached: false,
+                keyset: Some(keyset),
+                reset,
+                numbered: true,
+                #[cfg(all(test, feature = "trace"))]
+                decode_time: decoding.elapsed(),
+                #[cfg(test)]
+                flights,
+            });
+        }
+    }
+
+    /// An OFFSET page from `result`, the rows of a read of `page_rows` + 1
+    /// rows from `offset`.
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "flights are counted for tests")
+    )]
+    fn offset_page(
+        meta: Arc<TableMeta>,
+        result: &[SimpleQueryRow],
+        offset: usize,
+        page_rows: usize,
+        connection: u64,
+        reset: Option<Reset>,
+        flights: u8,
+    ) -> Self {
         #[cfg(all(test, feature = "trace"))]
         let decoding = std::time::Instant::now();
         let ordered = meta.ordered;
         let more_rows = ordered && result.len() > page_rows;
         let preview_limit_reached = more_rows && offset + page_rows == MAX_PREVIEW_ROWS;
         let has_more = more_rows && !preview_limit_reached;
-        let width = meta.columns.len();
-        let result = &result[..result.len().min(page_rows)];
-        let rows = result
-            .iter()
-            .map(|row| {
-                (0..width)
-                    .map(|index| match row.get(index) {
-                        Some(text) => preview(text),
-                        None => Cell::Null,
-                    })
-                    .collect()
-            })
-            .collect();
-        // The keys, complete, are in the key columns' own places; then come
-        // `xmin` and the key's size (see `TableMeta::build`). Only when the
-        // rows can be identified: an ordered table whose `xmin` the role
-        // cannot read has neither.
-        let keys = meta.read_only.is_none().then(|| {
-            let text = result
-                .iter()
-                .flat_map(|row| {
-                    meta.key
-                        .iter()
-                        .map(|&index| row.get(index).map_or(0, str::len))
-                })
-                .sum();
-            let mut keys = PageKeys::with_capacity(meta.key_types(), result.len(), text);
-            for row in result {
-                // Never past the row's end: a missing column is a missing
-                // key, not a panic.
-                let extra = |index| row.try_get(index).ok().flatten();
-                keys.push(
-                    meta.key.iter().map(|&index| extra(index)),
-                    extra(width),
-                    extra(width + 1),
-                );
-            }
-            keys
-        });
-        Ok(Self {
+        let page: Vec<&SimpleQueryRow> = result.iter().take(page_rows).collect();
+        let (rows, keys) = decode(&meta, &page);
+        Self {
             limit: meta.limit,
             meta,
             rows,
@@ -1472,12 +1599,228 @@ impl TablePage {
             has_more,
             ordered,
             preview_limit_reached,
+            keyset: None,
+            reset,
+            numbered: true,
             #[cfg(all(test, feature = "trace"))]
             decode_time: decoding.elapsed(),
             #[cfg(test)]
             flights,
-        })
+        }
     }
+}
+
+/// How a read goes about its request, decided against the table's current
+/// metadata.
+enum Plan {
+    Offset(usize),
+    Keyset { view: Arc<ViewSpec>, seek: Seek },
+}
+
+impl Plan {
+    /// `ask` against `meta`, as read on connection `connection`. Notes in
+    /// `reset` why the read cannot do what was asked: a cursor from another
+    /// view, or a table that can no longer be paged by keyset.
+    fn decide(
+        connection: u64,
+        meta: &Arc<TableMeta>,
+        ask: &PageAsk,
+        reset: &mut Option<Reset>,
+    ) -> Self {
+        let seek = match &ask.target {
+            Target::Offset(offset) => return Self::Offset(*offset),
+            Target::Open => None,
+            Target::Keyset(seek) => Some(seek),
+        };
+        if let Some(cursor) = seek.and_then(Seek::cursor) {
+            if cursor.view().accepts(connection, meta, &ask.view) {
+                return Self::Keyset {
+                    view: cursor.view().clone(),
+                    seek: seek.expect("a cursor has a seek").clone(),
+                };
+            }
+            *reset = Some(Reset::ViewChanged);
+        }
+        match ViewSpec::resolve(connection, meta, &ask.view) {
+            Ok(view) => Self::Keyset {
+                view: Arc::new(view),
+                seek: match seek {
+                    Some(Seek::Last) if reset.is_none() => Seek::Last,
+                    _ => Seek::First,
+                },
+            },
+            Err(why) => {
+                if seek.is_some() {
+                    *reset = Some(Reset::Fallback(why));
+                }
+                Self::Offset(0)
+            }
+        }
+    }
+}
+
+/// What a flight's answers say: rows read under metadata that still holds,
+/// or the table's new metadata, under which the rows mean nothing.
+enum Checked {
+    Rows(Vec<SimpleQueryRow>),
+    Changed(Arc<TableMeta>),
+}
+
+/// Checks a flight's rows against the metadata the query was built from
+/// and the table it named (see `TablePage::load`).
+fn checked(
+    flight: Flight,
+    meta: &TableMeta,
+    table: &TableRef,
+    cache: &std::sync::Mutex<MetadataCache>,
+) -> Result<Checked, ReadError> {
+    let fail = |error: ReadError| {
+        lock(cache).invalidate(table.oid);
+        Err(error)
+    };
+    let Flight { rows, columns } = flight;
+    // Without the columns the rows cannot be checked. The rows' own error,
+    // if they failed too, says more.
+    let (columns, rows) = match (columns, rows) {
+        (Ok(columns), rows) => (columns, rows),
+        (Err(_), Err(err)) => return fail(ReadError::postgres("Could not load rows", err)),
+        (Err(err), Ok(_)) => return fail(ReadError::postgres("Could not list columns", err)),
+    };
+    // Rows from whatever table has the name now, not the one the metadata
+    // is for: never shown, whatever its columns.
+    if let Ok((_, name)) = &rows
+        && !same_table(name, table)
+    {
+        lock(cache).invalidate(table.oid);
+        return Err(ReadError {
+            message: "This table was renamed, moved or replaced after the table list was read. \
+                      Reconnect to list the tables again."
+                .into(),
+            reconnect: false,
+            kind: ReadKind::Rejected,
+        });
+    }
+    if !meta.matches(&columns) {
+        // The rows were read with a query built for other columns: whatever
+        // came back, it is not shown. The caller reads once more with the
+        // columns as they are now.
+        lock(cache).invalidate(table.oid);
+        return Ok(Checked::Changed(Arc::new(TableMeta::new(table, &columns)?)));
+    }
+    match rows {
+        Ok((rows, _)) => Ok(Checked::Rows(rows)),
+        Err(err) => fail(ReadError::postgres("Could not load rows", err)),
+    }
+}
+
+/// A read by position that would land somewhere other than asked: past
+/// the OFFSET preview's limit, or in a view whose order OFFSET would not
+/// keep. Nothing is read; the page on screen stays.
+impl ReadError {
+    fn position_refused() -> Self {
+        Self {
+            message: "Rows that far in are not read by position. Use First or Last.".into(),
+            reconnect: false,
+            kind: ReadKind::Rejected,
+        }
+    }
+}
+
+fn columns_changed() -> ReadError {
+    ReadError {
+        message: "The table's columns changed while it was being read. Refresh to try again."
+            .into(),
+        reconnect: false,
+        kind: ReadKind::Rejected,
+    }
+}
+
+/// Turns a page's rows, in the order shown, into cells, and their keys
+/// into the page's key buffers. Rows are laid out as `TableMeta::select`
+/// and `TableMeta::keyset_select` send them: previews, then `xmin` and the
+/// key's size. The keys, complete, are in the key columns' own places; only
+/// when the rows can be identified (an ordered table whose `xmin` the role
+/// cannot read has neither).
+fn decode(meta: &TableMeta, result: &[&SimpleQueryRow]) -> (Vec<Vec<Cell>>, Option<PageKeys>) {
+    let width = meta.columns.len();
+    let rows = result
+        .iter()
+        .map(|row| {
+            (0..width)
+                .map(|index| match row.get(index) {
+                    Some(text) => preview(text),
+                    None => Cell::Null,
+                })
+                .collect()
+        })
+        .collect();
+    let keys = meta.read_only.is_none().then(|| {
+        let text = result
+            .iter()
+            .flat_map(|row| {
+                meta.key
+                    .iter()
+                    .map(|&index| row.get(index).map_or(0, str::len))
+            })
+            .sum();
+        let mut keys = PageKeys::with_capacity(meta.key_types(), result.len(), text);
+        for row in result {
+            // Never past the row's end: a missing column is a missing key,
+            // not a panic.
+            let extra = |index| row.try_get(index).ok().flatten();
+            keys.push(
+                meta.key.iter().map(|&index| extra(index)),
+                extra(width),
+                extra(width + 1),
+            );
+        }
+        keys
+    });
+    (rows, keys)
+}
+
+/// Sends a keyset read's two transactions together, in one flight, and
+/// waits for all their answers (see [`read_flight`] for the second):
+///
+/// 1. `START TRANSACTION READ ONLY` and the pinned settings; then DECLARE of
+///    [`PAGE_CURSOR`] with the cursor's values as typed parameters (the
+///    extended protocol, the only way to send parameters; it runs only
+///    inside a transaction block, so if START failed it fails too, rather
+///    than reading outside it); then `check`: FETCH from it and the name the
+///    table's oid has, under the cursor's lock; then COMMIT.
+/// 2. `columns`, the column metadata, and its COMMIT.
+async fn keyset_flight(
+    client: &Client,
+    declare: &str,
+    params: &[(&(dyn ToSql + Sync), Type)],
+    check: &str,
+    columns: &str,
+) -> Flight {
+    let begin = format!("{BEGIN}; {PINNED_SETTINGS}");
+    let (begun, (declared, (fetched, (commit, columns)))) = join(
+        client.simple_query(&begin),
+        join(
+            client.execute_typed(declare, params),
+            join(
+                client.simple_query(check),
+                join(
+                    client.batch_execute("COMMIT"),
+                    run_read_only(client, columns),
+                ),
+            ),
+        ),
+    )
+    .await;
+    let rows = (|| {
+        begun?;
+        declared?;
+        let mut statements = statements_of(fetched?);
+        commit?;
+        let table = statements.pop().unwrap_or_default();
+        Ok((statements.pop().unwrap_or_default(), table))
+    })();
+    let columns = columns.map(|mut statements| statements.pop().unwrap_or_default());
+    Flight { rows, columns }
 }
 
 /// What one value load needs, made from a page by
@@ -1665,6 +2008,27 @@ async fn read_value(
     .or_else(|_| changed("PostgreSQL answered the value load unexpectedly."))
 }
 
+impl TablePage {
+    /// Whether this table can be paged by keyset in the default view: its
+    /// rows can be identified and its key ordered (see `keyset`).
+    pub fn keyset_capable(&self) -> bool {
+        ViewSpec::resolve(self.connection, &self.meta, &ViewRequest::default()).is_ok()
+    }
+
+    /// The metadata the page was read with, for the benchmarks.
+    #[cfg(all(test, feature = "trace"))]
+    pub fn meta(&self) -> &Arc<TableMeta> {
+        &self.meta
+    }
+
+    /// Where the page's first row is in the table, when that is known:
+    /// rows are then numbered from it, and otherwise not numbered at all.
+    pub fn place(&mut self, position: Option<usize>) {
+        self.numbered = position.is_some();
+        self.offset = position.unwrap_or(0);
+    }
+}
+
 impl GridSource for TablePage {
     fn row_count(&self) -> usize {
         self.rows.len()
@@ -1692,6 +2056,10 @@ impl GridSource for TablePage {
 
     fn row_offset(&self) -> usize {
         self.offset
+    }
+
+    fn numbered(&self) -> bool {
+        self.numbered
     }
 
     fn column_width(&self, col: usize) -> f32 {
@@ -1763,6 +2131,11 @@ pub(super) type Password = Zeroizing<Vec<u8>>;
 #[cfg(test)]
 #[path = "identity_tests.rs"]
 mod identity_tests;
+
+/// Keyset pagination against a real server (P2.1b.1).
+#[cfg(test)]
+#[path = "keyset_tests.rs"]
+mod keyset_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2632,7 +3005,7 @@ mod tests {
     ) -> tokio::task::JoinHandle<Result<TablePage, ReadError>> {
         let reader = session.reader.clone();
         let table = table_named(session, table).clone();
-        tokio::spawn(async move { reader.read_page(&table, 0, stop).await })
+        tokio::spawn(async move { reader.read_page(&table, &PageAsk::offset(0), stop).await })
     }
 
     /// Prints n, p50, p95 (nearest rank) and the extremes.
@@ -3243,6 +3616,7 @@ mod tests {
                 let table = table_named(&session, "sleepy").clone();
                 let stopped = {
                     let client = session.reader.client.lock().await;
+                    let ask = PageAsk::offset(0);
                     let halt = AtomicBool::new(false);
                     let (stop, request) = oneshot::channel();
                     let supervised = cancel::supervise(
@@ -3250,7 +3624,7 @@ mod tests {
                             &client,
                             &session.reader.metadata,
                             &table,
-                            0,
+                            &ask,
                             &halt,
                             session.reader.id,
                         ),

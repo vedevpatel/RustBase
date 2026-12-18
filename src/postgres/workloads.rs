@@ -221,16 +221,17 @@ fn browses_representative_workloads() {
         assert_eq!((events.offset, events.row_count()), (9_900, 100));
         assert_eq!(events.cell(99, 0), Cell::Text("10000".into()));
         assert!(!events.has_more && events.preview_limit_reached);
-        let beyond = time(
-            "events: offset past the limit is clamped",
-            "analytics.events",
-            150_000,
-        )
-        .await
-        .2;
-        assert_eq!(beyond.offset, 9_999);
-        assert_eq!(beyond.row_count(), 1);
-        assert_eq!(beyond.cell(0, 0), Cell::Text("10000".into()));
+        // An offset past the limit is refused, never moved to another page
+        // (P2.1b.1 review: it used to be clamped to row 10,000).
+        let events_table = session.tables[index("analytics.events")].clone();
+        let beyond = session.reader.load_page(&events_table, 150_000).await;
+        assert!(
+            beyond
+                .as_ref()
+                .is_err_and(|error| error.message.contains("not read by position")),
+            "{:?}",
+            beyond.map(|page| (page.offset, page.row_count()))
+        );
 
         // No primary key: an unordered preview of the first page only.
         let (label, took, views) = time(

@@ -29,6 +29,7 @@ use std::error::Error;
 use std::fmt;
 
 use bytes::BytesMut;
+use tokio_postgres::SimpleQueryRow;
 use tokio_postgres::types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked};
 
 /// A complete row key larger than this, as its pinned text, leaves the row
@@ -401,6 +402,98 @@ impl PageKeys {
     }
 }
 
+/// The exact sort values of one row at a page boundary, in the view's sort
+/// order: what a keyset cursor compares against (P2.1b.1). `None` is SQL
+/// NULL. Made only from what the server sent for one row, checked against
+/// the size the server measured, so a value cut to its preview is never
+/// taken for the value: such a row has no cursor, and paging from it falls
+/// back (see `keyset`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CursorValues {
+    values: Box<[Option<TypedText>]>,
+}
+
+/// Why a page boundary row has no cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorProblem {
+    /// Its sort values are larger than [`MAX_KEY_BYTES`] together.
+    TooLarge { bytes: usize },
+    /// The server did not send them all, or they do not add up to the size
+    /// it measured.
+    Unavailable,
+}
+
+impl CursorValues {
+    /// The sort values of `row`, a row the server sent under
+    /// [`PINNED_SETTINGS`]: `(type oid, column)` per sort column, in sort
+    /// order, and in column `size` the server's own byte count of them all.
+    /// Only a server row can make a cursor: nothing outside tokio-postgres
+    /// can make a `SimpleQueryRow`, and [`Self::from_server`] is private.
+    pub fn from_row(
+        row: &SimpleQueryRow,
+        parts: impl Iterator<Item = (u32, usize)>,
+        size: usize,
+    ) -> Result<Self, CursorProblem> {
+        let text = |index: usize| row.try_get(index).ok().flatten();
+        Self::from_server(
+            parts.map(|(type_oid, index)| (type_oid, text(index))),
+            text(size),
+        )
+    }
+
+    /// The same, from the row's texts, for tests that need a server's
+    /// answer without a server.
+    #[cfg(test)]
+    pub fn from_texts<'a>(
+        parts: impl Iterator<Item = (u32, Option<&'a str>)>,
+        size: Option<&str>,
+    ) -> Result<Self, CursorProblem> {
+        Self::from_server(parts, size)
+    }
+
+    fn from_server<'a>(
+        parts: impl Iterator<Item = (u32, Option<&'a str>)>,
+        size: Option<&str>,
+    ) -> Result<Self, CursorProblem> {
+        let size: usize = size
+            .and_then(|size| size.parse().ok())
+            .ok_or(CursorProblem::Unavailable)?;
+        if size > MAX_KEY_BYTES {
+            return Err(CursorProblem::TooLarge { bytes: size });
+        }
+        let values: Box<[Option<TypedText>]> = parts
+            .map(|(type_oid, text)| text.map(|text| TypedText::from_server(type_oid, text)))
+            .collect();
+        let sent: usize = values.iter().flatten().map(TypedText::heap_bytes).sum();
+        if sent != size {
+            return Err(CursorProblem::Unavailable);
+        }
+        Ok(Self { values })
+    }
+
+    pub fn values(&self) -> &[Option<TypedText>] {
+        &self.values
+    }
+
+    /// Heap bytes held.
+    #[cfg(all(test, feature = "trace"))]
+    pub fn heap_bytes(&self) -> usize {
+        self.values.len() * std::mem::size_of::<Option<TypedText>>()
+            + self
+                .values
+                .iter()
+                .flatten()
+                .map(TypedText::heap_bytes)
+                .sum::<usize>()
+    }
+}
+
+impl fmt::Debug for CursorValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.values.iter()).finish()
+    }
+}
+
 /// What loading one value by key found.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ValueOutcome {
@@ -463,6 +556,16 @@ impl TypedText {
     /// controls, which must show the server refusing or missing it.
     pub fn forged(type_oid: u32, text: &str) -> Self {
         Self::from_server(type_oid, text)
+    }
+}
+
+#[cfg(test)]
+impl CursorValues {
+    /// Values the server did not send, for the negative controls.
+    pub fn forged(values: Vec<Option<TypedText>>) -> Self {
+        Self {
+            values: values.into(),
+        }
     }
 }
 
