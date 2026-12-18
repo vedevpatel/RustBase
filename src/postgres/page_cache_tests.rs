@@ -59,6 +59,10 @@ impl Weigh for Page {
     fn same_version(&self, other: &Self) -> bool {
         self.version == other.version
     }
+
+    fn same_read(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -605,4 +609,127 @@ fn a_joined_prefetch_counts_as_used() {
     setup.cache.invalidate_table(project, 1);
     let stats = setup.cache.stats(project);
     assert_eq!((stats.prefetched_used, stats.prefetched_unused), (1, 0));
+}
+
+/// Admits `page` under `key`, read at `read_at`, at `now`.
+fn admit_at(
+    setup: &mut Setup,
+    key: Key,
+    page: Arc<Page>,
+    read_at: Instant,
+    now: Instant,
+) -> Admission {
+    let epoch = setup.cache.epoch(setup.project);
+    setup
+        .cache
+        .admit(setup.project, &setup.scope, key, page, read_at, epoch, now)
+}
+
+/// Files `page` under `key` as an alias, at `now`.
+fn alias_at(setup: &mut Setup, key: Key, page: Arc<Page>, now: Instant) -> Admission {
+    let epoch = setup.cache.epoch(setup.project);
+    setup
+        .cache
+        .admit_alias(setup.project, &setup.scope, key, page, epoch, now)
+}
+
+fn found_at(setup: &mut Setup, key: &Key, now: Instant) -> Option<&'static str> {
+    setup
+        .cache
+        .lookup(setup.project, &setup.scope, key, now, |_| true)
+        .map(|page| page.label)
+}
+
+/// An alias files a page the cache holds under a second key (the step back
+/// to it). It keeps the page's own read time, so neither it nor the hits
+/// on it make the page last longer; and it is admitted only while the page
+/// is held and fresh, so an invalidation, expiry or eviction takes the
+/// page's eligibility with it: a page still on screen (the origin of the
+/// next step) is never filed again. Control: without the rule, a page a
+/// Refresh dropped comes back through its alias.
+#[test]
+fn an_alias_needs_its_page_held_and_fresh_and_keeps_its_age() {
+    let mut setup = Setup::new(limits(1 << 20, usize::MAX, 64 * KIB));
+    let t0 = setup.t0;
+    let at = |seconds| t0 + Duration::from_secs(seconds);
+
+    // Held: admitted, with the page's read time, not the alias's.
+    let shown = Page::new("on screen", KIB);
+    admit_at(&mut setup, key(1, 1), shown.clone(), t0, t0);
+    assert_eq!(
+        alias_at(&mut setup, key(1, 2), shown.clone(), at(20)),
+        Admission::Admitted
+    );
+    assert_eq!(found_at(&mut setup, &key(1, 2), at(29)), Some("on screen"));
+    assert_eq!(
+        found_at(&mut setup, &key(1, 2), at(30)),
+        None,
+        "the alias outlived its page's read"
+    );
+
+    // Expired (though it would still be on screen): not filed again.
+    let old = Page::new("expired", KIB);
+    admit_at(&mut setup, key(2, 1), old.clone(), t0, t0);
+    assert_eq!(
+        alias_at(&mut setup, key(2, 2), old, at(30)),
+        Admission::Stale
+    );
+    assert_eq!(found_at(&mut setup, &key(2, 2), at(1)), None);
+
+    // Never held (an oversized page, or one evicted): not filed.
+    assert_eq!(
+        alias_at(&mut setup, key(3, 1), Page::new("never held", KIB), t0),
+        Admission::Stale
+    );
+
+    // Invalidated: Refresh dropped it, and the page stays on screen. The
+    // next step lands under the new epoch; its alias of that page is refused.
+    let refreshed = |ignore_origin: bool| {
+        let mut setup = Setup::new(limits(1 << 20, usize::MAX, 64 * KIB));
+        setup.cache.faults.ignore_origin = ignore_origin;
+        let shown = Page::new("before Refresh", KIB);
+        let t0 = setup.t0;
+        let at = |seconds| t0 + Duration::from_secs(seconds);
+        admit_at(&mut setup, key(1, 1), shown.clone(), t0, t0);
+        setup.cache.invalidate_table(setup.project, 1);
+        let now = at(1);
+        admit_at(&mut setup, key(1, 2), Page::new("next", KIB), now, now);
+        let admitted = alias_at(&mut setup, key(1, 3), shown, now);
+        (admitted, found_at(&mut setup, &key(1, 3), now))
+    };
+    assert_eq!(refreshed(false), (Admission::Stale, None));
+    assert_eq!(
+        refreshed(true),
+        (Admission::Admitted, Some("before Refresh")),
+        "negative control: the dropped page did not come back"
+    );
+}
+
+/// A page never replaces a newer read of the same key: an alias of an
+/// older page, or a late read, would show older rows for longer than the
+/// newer page's age. Control: allowed to, the older page is served.
+#[test]
+fn an_older_read_never_replaces_a_newer_one() {
+    let run = |replace_newer: bool| {
+        let mut setup = Setup::new(limits(1 << 20, usize::MAX, 64 * KIB));
+        setup.cache.faults.replace_newer = replace_newer;
+        let t0 = setup.t0;
+        let at = |seconds| t0 + Duration::from_secs(seconds);
+        let t5 = at(5);
+        let older = Page::new("older", KIB);
+        admit_at(&mut setup, key(1, 1), older.clone(), t0, t0);
+        admit_at(&mut setup, key(1, 2), Page::new("newer", KIB), t5, t5);
+        let aliased = alias_at(&mut setup, key(1, 2), older, at(6));
+        let late = admit_at(&mut setup, key(1, 2), Page::new("late", KIB), t0, at(6));
+        (aliased, late, found_at(&mut setup, &key(1, 2), at(6)))
+    };
+    assert_eq!(
+        run(false),
+        (Admission::Stale, Admission::Stale, Some("newer"))
+    );
+    assert_ne!(
+        run(true).2,
+        Some("newer"),
+        "negative control: the newer page stayed"
+    );
 }

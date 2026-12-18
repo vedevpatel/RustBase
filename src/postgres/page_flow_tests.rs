@@ -158,6 +158,53 @@ impl Pane {
         Ok(source)
     }
 
+    /// A Refresh that fails, as a stop does: the request drops the table's
+    /// cached pages, its read is stopped before anything is sent, and the
+    /// page on screen stays (the pane lands nothing after a stop).
+    async fn fail_refresh(&mut self) {
+        let how = How::Step(Step::Refresh);
+        let (ask, table) = (self.ask(how), self.table());
+        let route = self.flow.route(
+            &self.session,
+            &table,
+            &ask,
+            how,
+            self.page.as_ref(),
+            Instant::now(),
+        );
+        assert!(matches!(route, Route::Read(_)), "Refresh did not read");
+        let (stop, request) = tokio::sync::oneshot::channel();
+        stop.send(()).unwrap();
+        let error = match self
+            .session
+            .reader
+            .read_page(&table, &ask, Some(request))
+            .await
+        {
+            Ok(_) => panic!("the stopped Refresh read rows"),
+            Err(error) => error,
+        };
+        assert_eq!((error.kind, error.reconnect), (ReadKind::Stopped, false));
+    }
+
+    /// The label of the first row on screen.
+    fn first_label(&self) -> String {
+        self.page.as_ref().unwrap().cell(0, 1).raw().into_owned()
+    }
+
+    /// Where the step `how` would come from at `now`, without taking it.
+    fn route_at(&mut self, how: How, now: Instant) -> Source {
+        let (ask, table) = (self.ask(how), self.table());
+        match self
+            .flow
+            .route(&self.session, &table, &ask, how, self.page.as_ref(), now)
+        {
+            Route::Hit(_) => Source::Cache,
+            Route::Join { .. } => Source::Joined,
+            Route::Read(_) => Source::Server,
+        }
+    }
+
     async fn read(&self, table: &TableRef, ask: &PageAsk) -> Result<Arc<TablePage>, ReadError> {
         self.session
             .reader
@@ -500,45 +547,6 @@ fn a_timed_out_prefetch_keeps_the_session_and_is_never_shown() {
         pane.show(How::Step(Step::Refresh)).await.unwrap();
         pane.show(How::Step(Step::Next)).await.unwrap();
         assert!(pane.prefetch().is_some(), "prefetching never resumed");
-    });
-}
-
-/// A stop that comes while the user's read waits behind a prefetch ends it
-/// before anything is sent: the session is kept.
-#[test]
-#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
-fn a_stop_while_waiting_behind_a_prefetch_keeps_the_session() {
-    run(async {
-        let owner = owner().await;
-        provision(&owner, "p21b2_stop", 500).await;
-        let mut pane = Pane::open("p21b2_stop", "t").await;
-        let pid = backend_pid(&pane.session).await;
-        let locker = super::tests::owner().await;
-        locker
-            .batch_execute("BEGIN; LOCK TABLE p21b2_stop.t IN ACCESS EXCLUSIVE MODE")
-            .await
-            .unwrap();
-        let flight = pane.prefetch().unwrap();
-        let (stop, request) = tokio::sync::oneshot::channel();
-        let reader = pane.session.reader.clone();
-        let table = pane.table();
-        let user = tokio::spawn(async move {
-            reader
-                .read_page(
-                    &table,
-                    &PageAsk::new(Target::Open, ViewRequest::default()),
-                    Some(request),
-                )
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        stop.send(()).unwrap();
-        let error = user.await.unwrap().err().expect("the stopped read");
-        assert_eq!((error.kind, error.reconnect), (ReadKind::Stopped, false));
-        assert_eq!(pane.land(flight).await.0, Landed::Failed);
-        locker.batch_execute("ROLLBACK").await.unwrap();
-        assert_eq!(backend_pid(&pane.session).await, pid);
-        assert!(!pane.session.reader.retired.load(Relaxed));
     });
 }
 
@@ -922,5 +930,178 @@ fn real_pages_are_charged_what_they_hold() {
         );
         // The adjacency rule needs a whole origin page; this one is.
         assert!(adjacent(&key(Target::Open), &page, &page).is_none());
+    });
+}
+
+/// After the table's pages are invalidated, the page still on screen from
+/// before is never cached again: not through the adjacency the next step
+/// records from it (its origin), whether that step is the user's read or a
+/// prefetch in flight. Each case changes row 1 on the server, steps on from
+/// the old page and back, and must see the change. Covered: a failed
+/// (stopped) Refresh, a refusal (revoked SELECT), a prefetch sent before
+/// the invalidation, a schema change, and, as the control that the steps do
+/// exercise the adjacency, the same steps with no invalidation (the old page
+/// comes back from the cache, as it may within its age) and after a
+/// successful Refresh (the new page comes back).
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn an_old_page_on_screen_is_never_cached_again_after_an_invalidation() {
+    run(async {
+        let owner = owner().await;
+        let change = async |label: &str| {
+            owner
+                .batch_execute(&format!(
+                    "UPDATE p21b2_origin.t SET label = '{label}' WHERE id = 1"
+                ))
+                .await
+                .unwrap();
+        };
+        provision(&owner, "p21b2_origin", 500).await;
+        let next_and_back = async |pane: &mut Pane| {
+            let next = pane.show(How::Step(Step::Next)).await.unwrap();
+            let back = pane.show(How::Step(Step::Previous)).await.unwrap();
+            assert_eq!(pane.ids(), ids(1, 100));
+            (next, back, pane.first_label())
+        };
+        let quiet = async || {
+            let mut pane = Pane::open("p21b2_origin", "t").await;
+            pane.flow.prefetcher().set_enabled(false);
+            pane
+        };
+
+        // Control: no invalidation. The old page is the origin of Next, so
+        // Previous finds it in the cache (unchanged, within its age).
+        let mut pane = quiet().await;
+        change("control").await;
+        assert_eq!(
+            next_and_back(&mut pane).await,
+            (Source::Server, Source::Cache, "row 1".into()),
+            "the steps did not exercise the adjacency"
+        );
+
+        // A failed Refresh: the old page stays on screen, but is not filed
+        // again by the step from it.
+        let mut pane = quiet().await;
+        change("after a failed Refresh").await;
+        pane.fail_refresh().await;
+        assert_eq!(
+            pane.first_label(),
+            "control",
+            "the old page left the screen"
+        );
+        assert_eq!(
+            next_and_back(&mut pane).await,
+            (
+                Source::Server,
+                Source::Server,
+                "after a failed Refresh".into()
+            )
+        );
+
+        // A refusal: Refresh is refused, the old page stays on screen; once
+        // access is back, nothing from before comes back.
+        let mut pane = quiet().await;
+        owner
+            .batch_execute("REVOKE SELECT ON p21b2_origin.t FROM rustbase_reader")
+            .await
+            .unwrap();
+        let error = pane.show(How::Step(Step::Refresh)).await.unwrap_err();
+        assert_eq!(error.kind, ReadKind::Rejected);
+        owner
+            .batch_execute("GRANT SELECT ON p21b2_origin.t TO rustbase_reader")
+            .await
+            .unwrap();
+        change("after a refusal").await;
+        assert_eq!(
+            next_and_back(&mut pane).await,
+            (Source::Server, Source::Server, "after a refusal".into())
+        );
+
+        // A prefetch in flight from the old page, landing after a failed
+        // Refresh: refused, and so is any alias it would have recorded.
+        let mut pane = Pane::open("p21b2_origin", "t").await;
+        let flight = pane.prefetch().unwrap();
+        pane.fail_refresh().await;
+        assert_eq!(pane.land(flight).await.0, Landed::Discarded);
+        pane.flow.prefetcher().set_enabled(false);
+        change("after a prefetch").await;
+        assert_eq!(
+            next_and_back(&mut pane).await,
+            (Source::Server, Source::Server, "after a prefetch".into())
+        );
+
+        // A successful Refresh: the new page is on screen and cached, and
+        // it is what the step back finds.
+        let mut pane = quiet().await;
+        change("refreshed").await;
+        pane.show(How::Step(Step::Refresh)).await.unwrap();
+        assert_eq!(
+            next_and_back(&mut pane).await,
+            (Source::Server, Source::Cache, "refreshed".into())
+        );
+
+        // A schema change: the old page (two columns) stays on screen
+        // through a failed Refresh; every page shown afterwards, the step
+        // from the old page included, has the new columns.
+        let mut pane = quiet().await;
+        owner
+            .batch_execute("ALTER TABLE p21b2_origin.t ADD COLUMN extra text DEFAULT 'x'")
+            .await
+            .unwrap();
+        pane.fail_refresh().await;
+        assert_eq!(pane.page.as_ref().unwrap().column_count(), 2);
+        for step in [Step::Next, Step::Next, Step::Previous, Step::Previous] {
+            if pane.paging.as_ref().unwrap().ask(step).is_none() {
+                continue;
+            }
+            pane.show(How::Step(step)).await.unwrap();
+            assert_eq!(
+                pane.page.as_ref().unwrap().column_count(),
+                3,
+                "a page read under the old columns came back after {step:?}"
+            );
+        }
+        owner
+            .batch_execute("ALTER TABLE p21b2_origin.t DROP COLUMN extra")
+            .await
+            .unwrap();
+    });
+}
+
+/// Expired pages are never served, whatever is on screen: the page shown
+/// keeps nothing alive. A prefetched next page and the alias back to the
+/// page on screen are both found within their age, and both read again
+/// after it; an expired entry is dropped when it is found.
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn expired_pages_and_their_aliases_are_never_served() {
+    run(async {
+        let owner = owner().await;
+        provision(&owner, "p21b2_expiry", 500).await;
+        let mut pane = Pane::open("p21b2_expiry", "t").await;
+        let flight = pane.prefetch().unwrap();
+        assert_eq!(pane.land(flight).await.0, Landed::Kept);
+        pane.flow.prefetcher().set_enabled(false);
+        let later = Instant::now() + crate::postgres::page_cache::MAX_AGE;
+        // The first page is on screen; its next page is cached.
+        assert_eq!(
+            pane.route_at(How::Step(Step::Next), Instant::now()),
+            Source::Cache
+        );
+        assert_eq!(pane.route_at(How::Step(Step::Next), later), Source::Server);
+        // Dropped when found expired: read again, and now on screen, with
+        // the alias back to the first page.
+        assert_eq!(
+            pane.show(How::Step(Step::Next)).await.unwrap(),
+            Source::Server
+        );
+        let back = How::Step(Step::Previous);
+        assert_eq!(pane.route_at(back, Instant::now()), Source::Cache);
+        assert_eq!(pane.route_at(back, later), Source::Server);
+        assert_eq!(
+            pane.route_at(back, Instant::now()),
+            Source::Server,
+            "an expired alias stayed"
+        );
     });
 }

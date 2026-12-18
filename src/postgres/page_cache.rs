@@ -16,7 +16,10 @@
 //!
 //! **Freshness.** A page is served for at most [`MAX_AGE`] after its read was
 //! *sent* (the server's snapshot is no older than that). Expired pages are
-//! never served and are swept away. Nothing is revalidated in the
+//! never served and are swept away. Nothing resets that clock: a hit, an
+//! alias (the same page filed under another key) and a page admitted again
+//! all keep the original read's time, and a page never replaces a newer
+//! read of the same key. Nothing is revalidated in the
 //! background: a hit costs nothing on the network, and Refresh is the way to
 //! ask the server again. See `docs/page-cache.md` for the policy and the
 //! longest a change or a revoked permission can stay hidden.
@@ -25,7 +28,11 @@
 //! read, a session ending) moves the partition's epoch on. A read records the
 //! epoch when it is sent, and its page is admitted only if the epoch has not
 //! moved since: a read that was already in flight cannot put back what an
-//! invalidation removed.
+//! invalidation removed. An alias (see [`PageCaches::admit_alias`]) files a
+//! page the cache already holds under another key, so it is admitted only
+//! while the cache still holds that page fresh: an invalidation removes the
+//! page, and with it any later alias of it, such as one made from the same
+//! page still on screen.
 //!
 //! **Memory.** Bytes are counted from what is actually retained: each page's
 //! own heap (cells' text by capacity, row vectors, keys, cursor values), its
@@ -59,7 +66,7 @@ pub(super) const GLOBAL_BUDGET: usize = 64 << 20;
 /// about 80 text columns.
 pub(super) const MAX_ENTRY: usize = 8 << 20;
 /// How long after its read was sent a page may be shown from the cache.
-pub(super) const MAX_AGE: Duration = Duration::from_secs(30);
+pub(super) const MAX_AGE: Duration = Duration::from_secs(15);
 
 /// What the cache needs to know about the pages it keeps.
 pub(super) trait Weigh {
@@ -70,6 +77,9 @@ pub(super) trait Weigh {
     /// Whether `other` was read under the same metadata: a cached page of a
     /// table read again under other metadata is dropped.
     fn same_version(&self, other: &Self) -> bool;
+    /// Whether `other` is this very page, from the same read, whatever key
+    /// it is filed under.
+    fn same_read(&self, other: &Self) -> bool;
 }
 
 /// What the cache needs to know about the keys it finds pages by.
@@ -139,6 +149,10 @@ pub(super) struct Faults {
     pub ignore_entry_limit: bool,
     /// Never evict.
     pub no_eviction: bool,
+    /// Admit aliases whether or not their page is still held.
+    pub ignore_origin: bool,
+    /// Let a page replace a newer read of the same key.
+    pub replace_newer: bool,
 }
 
 /// What became of a page offered to the cache.
@@ -147,7 +161,9 @@ pub(super) enum Admission {
     Admitted,
     /// Larger than [`Limits::entry`]: never kept.
     Oversized,
-    /// Read before an invalidation, or under another scope: not kept.
+    /// Read before an invalidation, or under another scope, or older than
+    /// the page already kept for its key; for an alias, its page is no
+    /// longer held: not kept.
     Stale,
     /// Already past [`Limits::max_age`].
     Expired,
@@ -485,6 +501,47 @@ impl<K: CacheKey, P: Weigh> PageCaches<K, P> {
         admitted
     }
 
+    /// Files `page`, which the partition already holds (fresh, under
+    /// another key), under `key` too: an adjacency (`browser::flow`), made
+    /// when a read lands from the page on screen. Keeps the held page's
+    /// original read time. Refused (`Stale`) unless the page is held and
+    /// fresh at `now`: a page an invalidation removed, or one that expired
+    /// or was evicted, is not brought back through a page still on screen.
+    /// Otherwise as [`Self::admit`], `epoch` being the landing read's.
+    pub fn admit_alias(
+        &mut self,
+        project: ProjectId,
+        scope: &Scope,
+        key: K,
+        page: Arc<P>,
+        epoch: Epoch,
+        now: Instant,
+    ) -> Admission {
+        let max_age = self.limits.max_age;
+        #[cfg(test)]
+        let ignore_origin = self.faults.ignore_origin;
+        #[cfg(not(test))]
+        let ignore_origin = false;
+        let held = self.partitions.get(&project).and_then(|partition| {
+            partition
+                .entries
+                .values()
+                .filter(|entry| entry.page.same_read(&page))
+                .map(|entry| entry.read_at)
+                .find(|read_at| now.saturating_duration_since(*read_at) < max_age)
+        });
+        let read_at = match (held, ignore_origin) {
+            (Some(read_at), _) => read_at,
+            // Negative control: the time the caller would have passed.
+            (None, true) => now,
+            (None, false) => {
+                self.partition(project).stats.stale += 1;
+                return Admission::Stale;
+            }
+        };
+        self.offer(project, scope, key, page, read_at, epoch, now, false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn offer(
         &mut self,
@@ -542,6 +599,17 @@ impl<K: CacheKey, P: Weigh> PageCaches<K, P> {
         if bytes + partition.new_shared(&page) > entry_limit {
             partition.stats.oversized += 1;
             return Admission::Oversized;
+        }
+        #[cfg(test)]
+        let replace_newer = faults.replace_newer;
+        #[cfg(not(test))]
+        let replace_newer = false;
+        if !replace_newer
+            && let Some(old) = partition.index.get(&key)
+            && partition.entries[old].read_at > read_at
+        {
+            partition.stats.stale += 1;
+            return Admission::Stale;
         }
         let table = key.table();
         let mut dropped = Vec::new();
@@ -763,6 +831,10 @@ impl Weigh for Cached {
 
     fn same_version(&self, other: &Self) -> bool {
         self.page.meta().same_as(other.page.meta())
+    }
+
+    fn same_read(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.page, &other.page)
     }
 }
 

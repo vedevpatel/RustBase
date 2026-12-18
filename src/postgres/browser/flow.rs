@@ -287,15 +287,14 @@ impl<H> PageFlow<H> {
                     now,
                 ) == Admission::Admitted;
                 if kept && let Some(((key, landed), origin)) = alias {
-                    cache.admit(
+                    cache.admit_alias(
                         self.project,
                         &scope,
                         key,
                         Arc::new(Cached {
-                            page: origin.clone(),
+                            page: origin,
                             landed: Some(landed),
                         }),
-                        origin.read_at,
                         sent.epoch,
                         now,
                     );
@@ -407,15 +406,14 @@ impl<H> PageFlow<H> {
                 );
                 if admitted == Admission::Admitted {
                     if let Some(((key, landed), origin)) = alias {
-                        cache.admit(
+                        cache.admit_alias(
                             self.project,
                             &scope,
                             key,
                             Arc::new(Cached {
-                                page: origin.clone(),
+                                page: origin,
                                 landed: Some(landed),
                             }),
-                            origin.read_at,
                             flight.epoch,
                             now,
                         );
@@ -481,7 +479,10 @@ impl<H> PageFlow<H> {
 /// Only exact steps qualify: no skipping across oversized rows, no restart
 /// from an end, no reset, and `origin` exactly a page of the size the key
 /// reads. The alias is as fresh as `origin`'s own read, and is served with
-/// the direction the step's own read would have reported.
+/// the direction the step's own read would have reported. It is kept only
+/// while the cache still holds `origin` fresh (`PageCaches::admit_alias`):
+/// a page on screen that an invalidation dropped, or that expired, is never
+/// filed again.
 pub(in crate::postgres) fn adjacent(
     key: &PageKey,
     page: &TablePage,

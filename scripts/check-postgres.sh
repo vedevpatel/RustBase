@@ -290,12 +290,22 @@ else
     # Page cache, prefetching and deduplication (P2.1b.2).
     for test in sequential_and_reversed_navigation_reuse_cached_pages a_request_for_a_page_in_flight_joins_it \
         refresh_is_authoritative_even_during_a_prefetch a_timed_out_prefetch_keeps_the_session_and_is_never_shown \
-        a_stop_while_waiting_behind_a_prefetch_keeps_the_session a_revoked_permission_drops_the_tables_pages_once_a_read_sees_it \
+        a_revoked_permission_drops_the_tables_pages_once_a_read_sees_it \
         a_schema_change_drops_the_tables_pages_once_a_read_sees_it pages_never_cross_connections_or_panes \
         oversized_cursor_steps_are_cached_by_their_own_keys rapid_navigation_never_queues_prefetches \
-        real_pages_are_charged_what_they_hold; do
+        real_pages_are_charged_what_they_hold an_old_page_on_screen_is_never_cached_again_after_an_invalidation \
+        expired_pages_and_their_aliases_are_never_served; do
         if ! grep -Fqx "test postgres::connection::page_flow_tests::$test ... ok" "$fixture/results"; then
             echo "Page cache test did not pass: $test" >&2
+            exit 1
+        fi
+    done
+    # Reads queued behind a prefetch (P2.1b.2 review).
+    for test in dropping_a_waiting_read_retires_nothing_and_cancels_nothing \
+        a_read_queued_behind_a_retiring_prefetch_never_runs stop_is_heard_while_waiting_and_spares_the_prefetch \
+        the_deadline_counts_the_wait_for_the_connection; do
+        if ! grep -Fqx "test postgres::connection::queued_read_tests::$test ... ok" "$fixture/results"; then
+            echo "Queued read test did not pass: $test" >&2
             exit 1
         fi
     done
