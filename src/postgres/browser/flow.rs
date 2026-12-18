@@ -15,9 +15,11 @@
 //! the pane decides again (from the page then on screen) when the flight in
 //! progress lands. A prefetch already running is never cancelled (that
 //! would retire the connection under F1b); a read of the user's for the
-//! same page joins it, and any other read waits for it on the connection,
-//! for at most the server's statement timeout per statement plus the
-//! network (`connection::SPECULATIVE_STATEMENT_TIMEOUT`).
+//! same page joins it, and any other read waits for it on the connection:
+//! the server's statement timeout bounds each of the prefetch's statements
+//! (`connection::SPECULATIVE_STATEMENT_TIMEOUT`), the network adds to it,
+//! and the waiting read's Stop and client deadline apply while it waits
+//! (`ReadConnection::supervised`).
 
 use std::sync::Arc;
 use std::time::Instant;
