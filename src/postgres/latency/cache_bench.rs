@@ -117,12 +117,12 @@ struct Pane {
 }
 
 impl Pane {
-    fn new(mode: Mode, session: Session) -> Self {
+    fn new(mode: Mode, session: Arc<Session>) -> Self {
         let mut flow = PageFlow::new();
         flow.begin_session(&session);
         Self {
             mode,
-            session: Arc::new(session),
+            session,
             live: Arc::new(Mutex::new(Live {
                 flow,
                 paging: None,
@@ -365,6 +365,9 @@ struct Bench {
     rng: SplitMix64,
     records: Vec<Value>,
     rtt: u64,
+    /// One session per mode at this RTT, shared by its workloads (each has
+    /// its own pane and cache partition). Cold opens run first.
+    sessions: [Option<Arc<Session>>; 2],
 }
 
 impl Bench {
@@ -372,11 +375,16 @@ impl Bench {
         self.relay.snapshot()
     }
 
-    async fn session(&self, fixture: &Fixture) -> Session {
-        Session::connect(&fixture.endpoint(self.relay.port()), &fixture.password)
-            .await
-            .unwrap()
-            .0
+    async fn session(&mut self, fixture: &Fixture, mode: Mode) -> Arc<Session> {
+        let slot = &mut self.sessions[mode as usize];
+        if slot.is_none() {
+            let session = Session::connect(&fixture.endpoint(self.relay.port()), &fixture.password)
+                .await
+                .unwrap()
+                .0;
+            *slot = Some(Arc::new(session));
+        }
+        slot.clone().unwrap()
     }
 
     /// Runs `workload` in both modes, in a seeded order.
@@ -387,7 +395,8 @@ impl Bench {
             [Mode::On, Mode::Off]
         };
         for mode in modes {
-            let pane = Pane::new(mode, self.session(fixture).await);
+            let session = self.session(fixture, mode).await;
+            let pane = Pane::new(mode, session);
             let mut run = Run::default();
             let before = (self.snapshot(), pane.reads(), pane.waits(0).0);
             steps(self, &pane, &mut run).await;
@@ -681,6 +690,7 @@ async fn run_all() {
             rng: SplitMix64(seed ^ rtt),
             records: Vec::new(),
             rtt,
+            sessions: [None, None],
         };
         bench.both(&fixture, "cold_open", cold_open).await;
         bench.both(&fixture, "sequential_500", sequential_500).await;
