@@ -157,6 +157,8 @@ pub(super) struct Flight<H> {
     pub epoch: Epoch,
     /// The page on screen it was planned from: its neighbour.
     pub origin: Option<Arc<TablePage>>,
+    /// A request of the user's joined it: its page was used.
+    pub joined: bool,
     receiver: watch::Receiver<Option<Answer>>,
     /// Hands the answer to the pane. Dropping it drops only that: the read
     /// itself runs on (see [`PageRequest::speculate`]).
@@ -203,8 +205,10 @@ impl<H> Flights<H> {
 
     /// A receiver for the answer of the prefetch reading `key`: a request
     /// for the same page joins it instead of reading it again.
-    pub fn subscribe(&self, key: &PageKey) -> Option<watch::Receiver<Option<Answer>>> {
-        self.find(key).map(|flight| flight.receiver.clone())
+    pub fn subscribe(&mut self, key: &PageKey) -> Option<watch::Receiver<Option<Answer>>> {
+        let flight = self.flights.iter_mut().find(|flight| flight.key == *key)?;
+        flight.joined = true;
+        Some(flight.receiver.clone())
     }
 
     /// Registers a prefetch of `key`, sent under `epoch` from the page
@@ -229,6 +233,7 @@ impl<H> Flights<H> {
             key,
             epoch,
             origin,
+            joined: false,
             receiver,
             _handle: handle,
         });

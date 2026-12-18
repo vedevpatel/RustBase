@@ -407,6 +407,8 @@ impl Session {
                 metadata: std::sync::Mutex::default(),
                 #[cfg(test)]
                 page_reads: AtomicU64::new(0),
+                #[cfg(test)]
+                lock_waits: std::sync::Mutex::default(),
             }),
             role,
             tables,
@@ -440,6 +442,10 @@ pub(super) struct ReadConnection {
     /// the deduplication tests count (P2.1b.2).
     #[cfg(test)]
     pub page_reads: AtomicU64,
+    /// How long each read waited for the connection, by budget: the time a
+    /// user's read spent behind a prefetch (P2.1b.2's benchmark).
+    #[cfg(test)]
+    pub lock_waits: std::sync::Mutex<Vec<(Budget, Duration)>>,
 }
 
 /// What a failed read means, apart from its message. A timeout is not a lost
@@ -650,7 +656,7 @@ impl ReadConnection {
     ) -> Result<TablePage, ReadError> {
         #[cfg(test)]
         self.page_reads.fetch_add(1, Ordering::Relaxed);
-        self.supervised(deadline, stop, async |client, halt| {
+        self.supervised(deadline, stop, budget, async |client, halt| {
             TablePage::load(client, &self.metadata, table, ask, halt, self.id, budget).await
         })
         .await
@@ -681,9 +687,12 @@ impl ReadConnection {
                 kind: ReadKind::Rejected,
             });
         }
-        self.supervised(QUERY_TIMEOUT, stop, async |client, halt| {
-            read_value(client, &self.metadata, request, halt).await
-        })
+        self.supervised(
+            QUERY_TIMEOUT,
+            stop,
+            Budget::Foreground,
+            async |client, halt| read_value(client, &self.metadata, request, halt).await,
+        )
         .await
     }
 
@@ -694,6 +703,8 @@ impl ReadConnection {
         &self,
         deadline: Duration,
         stop: Option<StopRequest>,
+        #[cfg_attr(not(test), expect(unused_variables, reason = "measured by the tests"))]
+        budget: Budget,
         read: impl AsyncFnOnce(&Client, &AtomicBool) -> Result<T, ReadError>,
     ) -> Result<T, ReadError> {
         if self.retired.load(Ordering::Acquire) {
@@ -706,7 +717,14 @@ impl ReadConnection {
             keep: false,
             cancel_on_drop: true,
         };
+        #[cfg(test)]
+        let waiting = Instant::now();
         let client = self.client.lock().await;
+        #[cfg(test)]
+        self.lock_waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((budget, waiting.elapsed()));
         let mut stop = stop;
         // A stop that came while this read waited for the connection (behind
         // a prefetch, P2.1b.2) ends it before anything is sent: no cancel can

@@ -571,6 +571,7 @@ fn prefetched_pages_count_as_used_once_or_as_wasted() {
             now,
             epoch,
             now,
+            false,
         );
     }
     setup.admit(key(1, 3), Page::new("read", KIB));
@@ -584,4 +585,24 @@ fn prefetched_pages_count_as_used_once_or_as_wasted() {
         (1, 1),
         "{stats:?}"
     );
+}
+
+#[test]
+fn a_joined_prefetch_counts_as_used() {
+    let mut setup = Setup::new(limits(1 << 20, usize::MAX, 64 * KIB));
+    let (project, scope, now) = (setup.project, setup.scope.clone(), setup.t0);
+    let epoch = setup.cache.epoch(project);
+    setup.cache.admit_prefetched(
+        project,
+        &scope,
+        key(1, 1),
+        Page::new("joined", KIB),
+        now,
+        epoch,
+        now,
+        true,
+    );
+    setup.cache.invalidate_table(project, 1);
+    let stats = setup.cache.stats(project);
+    assert_eq!((stats.prefetched_used, stats.prefetched_unused), (1, 0));
 }

@@ -403,6 +403,7 @@ impl<H> PageFlow<H> {
                     page.read_at,
                     flight.epoch,
                     now,
+                    flight.joined,
                 );
                 if admitted == Admission::Admitted {
                     if let Some(((key, landed), origin)) = alias {

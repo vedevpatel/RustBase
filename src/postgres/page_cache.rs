@@ -459,7 +459,8 @@ impl<K: CacheKey, P: Weigh> PageCaches<K, P> {
     }
 
     /// [`Self::admit`], for a page a prefetch read: counted as used when it
-    /// is first served, and as wasted if it leaves unserved.
+    /// is first served (`joined`: a request already waited for it), and as
+    /// wasted if it leaves unserved.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_prefetched(
         &mut self,
@@ -470,8 +471,18 @@ impl<K: CacheKey, P: Weigh> PageCaches<K, P> {
         read_at: Instant,
         epoch: Epoch,
         now: Instant,
+        joined: bool,
     ) -> Admission {
-        self.offer(project, scope, key, page, read_at, epoch, now, true)
+        let admitted = self.offer(project, scope, key, page, read_at, epoch, now, true);
+        if joined && admitted == Admission::Admitted {
+            let partition = self.partitions.get_mut(&project).expect("admitted into it");
+            let newest = partition.lru.values().next_back().copied();
+            if let Some(entry) = newest.and_then(|id| partition.entries.get_mut(&id)) {
+                entry.served = true;
+                partition.stats.prefetched_used += 1;
+            }
+        }
+        admitted
     }
 
     #[allow(clippy::too_many_arguments)]
