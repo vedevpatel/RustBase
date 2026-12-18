@@ -11,7 +11,9 @@
 //!
 //! Settings: `RUSTBASE_CACHE_OUT` (directory, required),
 //! `RUSTBASE_CACHE_RTTS` (default `0,20,50,100,200`), `RUSTBASE_CACHE_SEED`
-//! (default 42; seeds the RTT order and every interval between actions).
+//! (default 42; seeds the RTT order and every interval between actions),
+//! `RUSTBASE_CACHE_WORKLOADS` (comma-separated names: only those, at every
+//! RTT given; default: the full set, each at the RTTs it is defined for).
 //! Run it through `scripts/bench-cache.sh`. Nothing here asserts on timing.
 
 use std::fmt::Write as _;
@@ -27,7 +29,7 @@ use crate::grid::GridSource as _;
 use crate::postgres::browser::flow::{How, PageFlow, Route};
 use crate::postgres::browser::paging::{Paging, Step};
 use crate::postgres::connection::{
-    Budget, Endpoint, Password, ReadError, Session, TablePage, observe, runtime,
+    Budget, Endpoint, Password, ReadError, ReadKind, Session, TablePage, observe, runtime,
 };
 use crate::postgres::keyset::{PageAsk, Target, ViewRequest};
 use crate::postgres::page_cache;
@@ -47,6 +49,8 @@ const PROVISION: &str = "
     INSERT INTO p21b2_bench.items
     SELECT i, 'SKU-' || lpad(i::text, 8, '0'), i % 17, (i % 10000) / 100.0, 'item note ' || i
     FROM generate_series(1, 50000) AS i;
+    CREATE TABLE p21b2_bench.blocked (id integer PRIMARY KEY, name text);
+    INSERT INTO p21b2_bench.blocked SELECT i, 'name ' || i FROM generate_series(1, 300) AS i;
     CREATE TABLE p21b2_bench.other (id integer PRIMARY KEY, name text);
     INSERT INTO p21b2_bench.other SELECT i, 'name ' || i FROM generate_series(1, 300) AS i;
     CREATE TABLE p21b2_bench.cold1 (id integer PRIMARY KEY, a text, b integer);
@@ -368,6 +372,10 @@ struct Bench {
     /// One session per mode at this RTT, shared by its workloads (each has
     /// its own pane and cache partition). Cold opens run first.
     sessions: [Option<Arc<Session>>; 2],
+    /// The tables' owner, directly (not through the relay): takes locks.
+    owner: Arc<tokio_postgres::Client>,
+    /// `RUSTBASE_CACHE_WORKLOADS`, if set.
+    only: Option<Vec<String>>,
 }
 
 impl Bench {
@@ -387,6 +395,13 @@ impl Bench {
         slot.clone().unwrap()
     }
 
+    /// Whether `workload` runs: listed, or `default` when nothing is.
+    fn selected(&self, workload: &str, default: bool) -> bool {
+        self.only
+            .as_ref()
+            .map_or(default, |only| only.iter().any(|name| name == workload))
+    }
+
     /// Runs `workload` in both modes, in a seeded order.
     async fn both(&mut self, fixture: &Fixture, workload: &'static str, steps: Workload) {
         let modes = if self.rng.next().is_multiple_of(2) {
@@ -394,7 +409,18 @@ impl Bench {
         } else {
             [Mode::On, Mode::Off]
         };
-        for mode in modes {
+        self.modes(fixture, workload, steps, &modes).await;
+    }
+
+    /// Runs `workload` in `modes`, in that order.
+    async fn modes(
+        &mut self,
+        fixture: &Fixture,
+        workload: &'static str,
+        steps: Workload,
+        modes: &[Mode],
+    ) {
+        for &mode in modes {
             let session = self.session(fixture, mode).await;
             let pane = Pane::new(mode, session);
             let mut run = Run::default();
@@ -606,6 +632,99 @@ fn long_session<'a>(
     })
 }
 
+/// A prefetch blocked on a lock holds the connection until the server's
+/// speculative statement timeout ends it (P2.1b.2 review). Ten trials,
+/// alternately: a read of the user's of another table sent behind it (how
+/// long it took in all, and that it succeeded), and the same read stopped
+/// while it waits (how long until the stop was acknowledged). After each,
+/// the session reads again, on the same connection. The pane's mode does
+/// not matter: run it once.
+fn blocked_prefetch<'a>(
+    bench: &'a mut Bench,
+    pane: &'a Pane,
+    run: &'a mut Run,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + 'a>> {
+    Box::pin(async move {
+        let reader = pane.session.reader.clone();
+        let blocked = pane.session.tables[pane.index("blocked")].clone();
+        let other = pane.session.tables[pane.index("other")].clone();
+        let open = PageAsk::new(Target::Open, ViewRequest::default());
+        // Warm both tables' metadata: each read is then one flight.
+        reader.read_page(&other, &open, None).await.unwrap();
+        reader.read_page(&blocked, &open, None).await.unwrap();
+        let connection = reader.id();
+        let (mut stops, mut prefetches) = (Vec::new(), Vec::new());
+        let (mut timeouts, mut failures, mut unexpected) = (0, 0, Vec::new());
+        for trial in 0..10 {
+            bench
+                .owner
+                .batch_execute("BEGIN; LOCK TABLE p21b2_bench.blocked IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let started = Instant::now();
+            let prefetch = {
+                let (reader, blocked, open) = (reader.clone(), blocked.clone(), open.clone());
+                tokio::spawn(async move { reader.read_page_speculatively(&blocked, &open).await })
+            };
+            // The user acts once the prefetch is blocked on the server: its
+            // statements take half a round trip to arrive (seeded margin).
+            tokio::time::sleep(
+                Duration::from_millis(bench.rtt / 2) + between(&mut bench.rng, 20, 40),
+            )
+            .await;
+            if trial % 2 == 1 {
+                let (stop, request) = tokio::sync::oneshot::channel();
+                let requested = reader.lock_requests.load(Relaxed);
+                let user = {
+                    let (reader, other, open) = (reader.clone(), other.clone(), open.clone());
+                    tokio::spawn(
+                        async move { reader.read_page(&other, &open, Some(request)).await },
+                    )
+                };
+                while reader.lock_requests.load(Relaxed) == requested {
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+                let asked = Instant::now();
+                let _ = stop.send(());
+                let stopped = user.await.unwrap();
+                stops.push(ms(asked.elapsed()));
+                if !stopped.is_err_and(|error| error.kind == ReadKind::Stopped) {
+                    failures += 1;
+                }
+            } else {
+                let asked = Instant::now();
+                let result = reader.read_page(&other, &open, None).await;
+                run.latencies.push(ms(asked.elapsed()));
+                run.sources.push("server");
+                if result.is_err() {
+                    failures += 1;
+                }
+            }
+            match prefetch.await.unwrap() {
+                Err(error) if error.kind == ReadKind::ServerCancelled => timeouts += 1,
+                Err(error) => unexpected.push(error.message),
+                Ok(_) => unexpected.push("the prefetch read its page".into()),
+            }
+            prefetches.push(ms(started.elapsed()));
+            bench.owner.batch_execute("ROLLBACK").await.unwrap();
+            // The speculative timeout cost nothing: the same connection reads.
+            let again = reader.read_page(&other, &open, None).await;
+            if again.is_err() || reader.id() != connection {
+                failures += 1;
+            }
+        }
+        run.extra.insert("stop_ack_ms".into(), json!(stops));
+        run.extra
+            .insert("prefetch_end_ms".into(), json!(prefetches));
+        run.extra
+            .insert("speculative_timeouts".into(), json!(timeouts));
+        run.extra
+            .insert("foreground_failures".into(), json!(failures));
+        run.extra
+            .insert("unexpected_prefetch_outcomes".into(), json!(unexpected));
+    })
+}
+
 struct Fixture {
     port: u16,
     ca: PathBuf,
@@ -661,6 +780,12 @@ async fn run_all() {
         .map(|rtt| rtt.trim().parse().unwrap())
         .collect();
     let seed: u64 = var("RUSTBASE_CACHE_SEED").map_or(42, |seed| seed.parse().unwrap());
+    let only: Option<Vec<String>> = var("RUSTBASE_CACHE_WORKLOADS").map(|names| {
+        names
+            .split(',')
+            .map(|name| name.trim().to_owned())
+            .collect()
+    });
     let fixture = Fixture::from_env();
     let owner = observe::connect_as(
         "rustbase_owner",
@@ -673,6 +798,7 @@ async fn run_all() {
     .unwrap();
     let provisioning = Instant::now();
     owner.batch_execute(PROVISION).await.unwrap();
+    let owner = Arc::new(owner);
     let provisioning = provisioning.elapsed();
     let mut order = SplitMix64(seed);
     for index in (1..rtts.len()).rev() {
@@ -691,29 +817,35 @@ async fn run_all() {
             records: Vec::new(),
             rtt,
             sessions: [None, None],
+            owner: owner.clone(),
+            only: only.clone(),
         };
-        bench.both(&fixture, "cold_open", cold_open).await;
-        bench.both(&fixture, "sequential_500", sequential_500).await;
-        bench.both(&fixture, "sequential_100", sequential_100).await;
-        bench.both(&fixture, "rapid", rapid).await;
-        bench
-            .both(&fixture, "matching_in_flight", matching_in_flight)
-            .await;
-        bench
-            .both(&fixture, "repeated_refresh", repeated_refresh)
-            .await;
-        if rtt == 50 || rtt == 200 {
-            bench.both(&fixture, "idle", idle).await;
-            bench
-                .both(
-                    &fixture,
-                    "unrelated_during_prefetch",
-                    unrelated_during_prefetch,
-                )
-                .await;
+        let every: [(&'static str, Workload, bool); 6] = [
+            ("cold_open", cold_open, true),
+            ("sequential_500", sequential_500, true),
+            ("sequential_100", sequential_100, true),
+            ("rapid", rapid, true),
+            ("matching_in_flight", matching_in_flight, true),
+            ("repeated_refresh", repeated_refresh, true),
+        ];
+        let some: [(&'static str, Workload, bool); 3] = [
+            ("idle", idle, rtt == 50 || rtt == 200),
+            (
+                "unrelated_during_prefetch",
+                unrelated_during_prefetch,
+                rtt == 50 || rtt == 200,
+            ),
+            ("long_session", long_session, rtt == 0),
+        ];
+        for (name, workload, default) in every.into_iter().chain(some) {
+            if bench.selected(name, default) {
+                bench.both(&fixture, name, workload).await;
+            }
         }
-        if rtt == 0 {
-            bench.both(&fixture, "long_session", long_session).await;
+        if bench.selected("blocked_prefetch", rtt == 50 || rtt == 200) {
+            bench
+                .modes(&fixture, "blocked_prefetch", blocked_prefetch, &[Mode::On])
+                .await;
         }
         records.extend(bench.records);
     }

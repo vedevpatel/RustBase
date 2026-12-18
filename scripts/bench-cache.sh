@@ -10,7 +10,8 @@
 # its tables (timed on its own) and writes raw.jsonl; this script then
 # writes results.md. machine.txt records the machine and its power state.
 # Settings: RUSTBASE_CACHE_RTTS (default 0,20,50,100,200),
-# RUSTBASE_CACHE_SEED (default 42); POSTGRES_BIN or POSTGRES_IMAGE as for
+# RUSTBASE_CACHE_SEED (default 42), RUSTBASE_CACHE_WORKLOADS (comma-separated
+# names, to run only those); POSTGRES_BIN or POSTGRES_IMAGE as for
 # check-postgres.sh. Headless: no window is opened.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -67,12 +68,15 @@ for r in sorted(rows, key=lambda r: (r["workload"], r["rtt_ms"], r["mode"])):
         f'{r["prefetches"]} / {r["prefetch_used"]} / {r["prefetch_unused"]} | '
         f'{r["bytes_down"] / 1024:.0f} | {r["foreground_waits"]} ({fmt(r["wait_max_ms"])}) |'
     )
-extras = [r for r in rows if any(k in r for k in ("alone_ms", "idle_reads_first_2s", "app_peak_bytes", "path"))]
+extras = [r for r in rows if any(k in r for k in ("alone_ms", "idle_reads_first_2s", "app_peak_bytes", "path",
+                                                  "stop_ack_ms"))]
 lines.append("")
 for r in extras:
     keep = {k: r[k] for k in ("alone_ms", "idle_reads_first_2s", "idle_reads_next_1s",
                                "app_peak_bytes", "cache_peak_bytes", "evicted", "page_bytes",
-                               "page_cells", "path") if k in r}
+                               "page_cells", "path", "stop_ack_ms", "prefetch_end_ms",
+                               "speculative_timeouts", "foreground_failures",
+                               "unexpected_prefetch_outcomes") if k in r}
     lines.append(f'- {r["workload"]} {r["rtt_ms"]} ms {r["mode"]}: {json.dumps(keep)}')
 (out / "results.md").write_text("\n".join(lines) + "\n")
 print("\n".join(lines))
