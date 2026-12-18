@@ -36,7 +36,7 @@ use crate::grid::CellKind;
 /// in a simple query, with the reads' other statements (see
 /// `connection::read_only`), so the oid is written into it.
 pub(super) fn columns_sql(oid: u32) -> String {
-    format!(
+    compact(&format!(
         "
     WITH primary_key AS (
         SELECT array_agg(k.attnum ORDER BY k.position) AS columns
@@ -115,7 +115,25 @@ pub(super) fn columns_sql(oid: u32) -> String {
       AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
     ORDER BY a.attnum
 "
-    )
+    ))
+}
+
+/// `sql` without its `--` comments, each run of whitespace made one space.
+/// The column query goes with every read (P2.1a), so its comments and
+/// indentation would cost bytes every time. Only for SQL written here, whose
+/// string literals hold neither `--` nor runs of whitespace.
+fn compact(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    for line in sql.lines() {
+        let code = line.split_once("--").map_or(line, |(code, _)| code);
+        for word in code.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// The schema and name table `oid` has now: no row once it is dropped.
@@ -958,6 +976,18 @@ mod tests {
             info("label", "text", None),
             info("code", "bpchar", None),
         ]
+    }
+
+    #[test]
+    fn the_column_query_is_sent_without_comments_or_indentation() {
+        let sql = columns_sql(42);
+        assert!(!sql.contains("--") && !sql.contains("  ") && !sql.contains('\n'));
+        assert!(sql.starts_with("WITH primary_key AS ( SELECT array_agg"));
+        assert!(sql.contains("i.indrelid = 42::oid") && sql.ends_with("ORDER BY a.attnum"));
+        assert_eq!(
+            compact("SELECT 1 -- one\n  FROM t -- table\n\n WHERE x = 'a b'"),
+            "SELECT 1 FROM t WHERE x = 'a b'"
+        );
     }
 
     #[test]
