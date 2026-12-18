@@ -1,15 +1,21 @@
 use super::cancel::{
     self, CancelTarget, Delivery, Dispatch, StopCause, StopOutcome, StopRequest, Supervised,
 };
-use super::metadata::{MetadataCache, TableMeta, columns_sql, same_table, table_name_sql};
+use super::metadata::{
+    MetadataCache, TableMeta, VALUE_CURSOR, columns_sql, same_table, table_name_sql,
+};
 use super::problem::Field;
+use super::value::{
+    PINNED_SETTINGS, PINNED_STATEMENTS, PageKeys, ReadOnlyReason, RowKey, RowVersion, ValueLimit,
+    ValueOutcome, value_outcome,
+};
 use std::fs::File;
 use std::future::poll_fn;
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,7 +39,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TABLES: usize = 1_000;
 const MAX_PREVIEW_ROWS: usize = 10_000;
-const MAX_CELL_CHARS: usize = 512;
+pub(super) const MAX_CELL_CHARS: usize = 512;
 
 const TABLES_SQL: &str = "
     SELECT c.oid, n.nspname::text, c.relname::text
@@ -390,6 +396,7 @@ impl Session {
                 })??;
         let session = Self {
             reader: Arc::new(ReadConnection {
+                id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
                 client: Mutex::new(client),
                 driver: driver.abort_handle(),
                 retired: AtomicBool::new(false),
@@ -409,7 +416,13 @@ impl Session {
     }
 }
 
+/// Numbers each `ReadConnection` the process opens; never reused.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct ReadConnection {
+    /// Which connection this is, so that a page's keys are never used on
+    /// another one, as after a reconnect or a role change.
+    id: u64,
     client: Mutex<Client>,
     driver: AbortHandle,
     retired: AtomicBool,
@@ -562,6 +575,52 @@ impl ReadConnection {
         offset: usize,
         stop: Option<StopRequest>,
     ) -> Result<TablePage, ReadError> {
+        self.supervised(deadline, stop, async |client, halt| {
+            TablePage::load(client, &self.metadata, table, offset, halt, self.id).await
+        })
+        .await
+    }
+
+    /// Loads one column's complete value from the row with exactly the key
+    /// `request` names (see [`TablePage::value_request`]), in one flight.
+    /// Stops and deadlines work as for a page (F1b); a request from a page
+    /// another connection read is refused before anything is sent.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+        )
+    )]
+    pub async fn load_value(
+        &self,
+        request: &ValueRequest,
+        stop: Option<StopRequest>,
+    ) -> Result<ValueOutcome, ReadError> {
+        if request.connection != self.id {
+            return Err(ReadError {
+                message: "This page was read on a connection that has since been replaced. \
+                          Refresh it first."
+                    .into(),
+                reconnect: false,
+                kind: ReadKind::Rejected,
+            });
+        }
+        self.supervised(QUERY_TIMEOUT, stop, async |client, halt| {
+            read_value(client, &self.metadata, request, halt).await
+        })
+        .await
+    }
+
+    /// Runs `read` on this connection's client under F1b's supervision:
+    /// `stop` and `deadline` stop it on the server, and a read that ends in
+    /// an unknown state retires the connection (see `RetireOnDrop`).
+    async fn supervised<T>(
+        &self,
+        deadline: Duration,
+        stop: Option<StopRequest>,
+        read: impl AsyncFnOnce(&Client, &AtomicBool) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(ReadError::disconnected(
                 "The PostgreSQL connection has closed.",
@@ -575,7 +634,7 @@ impl ReadConnection {
         let client = self.client.lock().await;
         let halt = AtomicBool::new(false);
         let supervised = cancel::supervise(
-            TablePage::load(&client, &self.metadata, table, offset, &halt),
+            read(&client, &halt),
             &halt,
             stop,
             deadline,
@@ -1051,6 +1110,25 @@ pub(super) struct TablePage {
     /// The columns, shared with the session's metadata cache.
     meta: Arc<TableMeta>,
     rows: Vec<Vec<Cell>>,
+    /// Each row's complete key and version, when the table's rows can be
+    /// identified; kept apart from the previews in `rows`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+        )
+    )]
+    keys: Option<PageKeys>,
+    /// The `ReadConnection` that read the page.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+        )
+    )]
+    connection: u64,
     pub offset: usize,
     pub limit: usize,
     pub has_more: bool,
@@ -1082,8 +1160,19 @@ fn read_only(statements: &str) -> String {
     format!("{BEGIN}; {statements}")
 }
 
-/// Sends `batch`, from [`read_only`], and its COMMIT together, and returns
-/// the rows of each statement after the BEGIN. If any statement fails, the
+/// [`read_only`], for statements that read values: the transaction pins
+/// how values are written first ([`PINNED_SETTINGS`], D9), so their text
+/// does not depend on the session's settings.
+fn read_values(statements: &str) -> String {
+    format!("{BEGIN}; {PINNED_SETTINGS}; {statements}")
+}
+
+/// The statements a [`read_values`] batch runs before its own.
+const VALUES_PREAMBLE: usize = 1 + PINNED_STATEMENTS;
+
+/// Sends `batch`, from [`read_only`] or [`read_values`], and its COMMIT
+/// together, and returns the rows of each statement after the BEGIN and
+/// any pinned settings. If any statement fails, the
 /// server skips the rest of the batch, and the COMMIT ends the transaction
 /// instead of committing it. Text results: the row query's columns are text
 /// already, and the catalog's are read as text (see `metadata`).
@@ -1091,20 +1180,31 @@ async fn run_read_only(
     client: &Client,
     batch: &str,
 ) -> Result<Vec<Vec<SimpleQueryRow>>, tokio_postgres::Error> {
+    let pinned = batch
+        .strip_prefix(BEGIN)
+        .and_then(|rest| rest.strip_prefix("; "))
+        .is_some_and(|rest| rest.starts_with(PINNED_SETTINGS));
+    let preamble = if pinned { VALUES_PREAMBLE } else { 1 };
     let (answer, commit) = join(client.simple_query(batch), client.batch_execute("COMMIT")).await;
+    let mut statements = statements_of(answer?);
+    commit?;
+    // The BEGIN's, and the settings', before the first statement.
+    statements.drain(..preamble.min(statements.len()));
+    Ok(statements)
+}
+
+/// Splits a simple query's answer into each statement's rows.
+fn statements_of(answer: Vec<SimpleQueryMessage>) -> Vec<Vec<SimpleQueryRow>> {
     let mut statements = vec![Vec::new()];
-    for message in answer? {
+    for message in answer {
         match message {
             SimpleQueryMessage::Row(row) => statements.last_mut().expect("never empty").push(row),
             SimpleQueryMessage::CommandComplete(_) => statements.push(Vec::new()),
             _ => {}
         }
     }
-    commit?;
-    // The BEGIN's, and the empty one after the last statement.
     statements.pop();
-    statements.remove(0);
-    Ok(statements)
+    statements
 }
 
 /// The answers to one flight of a page read; see [`read_flight`].
@@ -1117,7 +1217,7 @@ struct Flight {
 /// The batch that reads a page's rows: the rows, then the name the table's
 /// oid has, in one read-only transaction (see [`read_only`]).
 fn rows_batch(meta: &TableMeta, oid: u32, fetch: usize, offset: usize) -> String {
-    read_only(&format!(
+    read_values(&format!(
         "{}; {}",
         meta.select(fetch, offset),
         table_name_sql(oid)
@@ -1195,6 +1295,8 @@ impl TablePage {
         Self {
             meta: Arc::new(TableMeta::synthetic()),
             rows: (1..=3).map(|n| vec![Cell::Text(n.to_string())]).collect(),
+            keys: None,
+            connection: 0,
             offset: 0,
             limit: 100,
             has_more: false,
@@ -1219,6 +1321,7 @@ impl TablePage {
         table: &TableRef,
         offset: usize,
         halt: &AtomicBool,
+        connection: u64,
     ) -> Result<Self, ReadError> {
         let halted = || {
             if halt.load(Ordering::Acquire) {
@@ -1321,9 +1424,9 @@ impl TablePage {
         let preview_limit_reached = more_rows && offset + page_rows == MAX_PREVIEW_ROWS;
         let has_more = more_rows && !preview_limit_reached;
         let width = meta.columns.len();
+        let result = &result[..result.len().min(page_rows)];
         let rows = result
             .iter()
-            .take(page_rows)
             .map(|row| {
                 (0..width)
                     .map(|index| match row.get(index) {
@@ -1333,10 +1436,38 @@ impl TablePage {
                     .collect()
             })
             .collect();
+        // The keys, complete, are in the key columns' own places; then come
+        // `xmin` and the key's size (see `TableMeta::build`). Only when the
+        // rows can be identified: an ordered table whose `xmin` the role
+        // cannot read has neither.
+        let keys = meta.read_only.is_none().then(|| {
+            let text = result
+                .iter()
+                .flat_map(|row| {
+                    meta.key
+                        .iter()
+                        .map(|&index| row.get(index).map_or(0, str::len))
+                })
+                .sum();
+            let mut keys = PageKeys::with_capacity(meta.key_types(), result.len(), text);
+            for row in result {
+                // Never past the row's end: a missing column is a missing
+                // key, not a panic.
+                let extra = |index| row.try_get(index).ok().flatten();
+                keys.push(
+                    meta.key.iter().map(|&index| extra(index)),
+                    extra(width),
+                    extra(width + 1),
+                );
+            }
+            keys
+        });
         Ok(Self {
             limit: meta.limit,
             meta,
             rows,
+            keys,
+            connection,
             offset,
             has_more,
             ordered,
@@ -1347,6 +1478,191 @@ impl TablePage {
             flights,
         })
     }
+}
+
+/// What one value load needs, made from a page by
+/// [`TablePage::value_request`]: the row's key and version, the column, and
+/// the metadata and connection the page was read with, so that a key is
+/// only ever used against the table, the columns and the connection it was
+/// read from.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+    )
+)]
+pub(super) struct ValueRequest {
+    connection: u64,
+    meta: Arc<TableMeta>,
+    key: RowKey,
+    version: RowVersion,
+    column: usize,
+    limit: ValueLimit,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+    )
+)]
+impl TablePage {
+    /// Why no row of this page can be identified, if none can.
+    pub fn read_only(&self) -> Option<ReadOnlyReason> {
+        self.meta.read_only
+    }
+
+    /// Row `row`'s complete key, or why it has none.
+    pub fn row_key(&self, row: usize) -> Result<RowKey, ReadOnlyReason> {
+        match (&self.keys, self.meta.read_only) {
+            (_, Some(reason)) => Err(reason),
+            (Some(keys), None) => keys.key(row),
+            (None, None) => Err(ReadOnlyReason::KeyUnavailable),
+        }
+    }
+
+    /// Row `row`'s version (`xmin`) as read, when its table can be
+    /// identified.
+    pub fn row_version(&self, row: usize) -> Option<RowVersion> {
+        self.keys.as_ref()?.version(row)
+    }
+
+    /// Heap bytes the page's keys and versions hold.
+    pub fn key_bytes(&self) -> usize {
+        self.keys.as_ref().map_or(0, PageKeys::heap_bytes)
+    }
+
+    /// The request to load column `col` of row `row` in full, up to
+    /// `limit`, or why that row cannot be identified.
+    pub fn value_request(
+        &self,
+        row: usize,
+        col: usize,
+        limit: ValueLimit,
+    ) -> Result<ValueRequest, ReadOnlyReason> {
+        let key = self.row_key(row)?;
+        let version = self
+            .row_version(row)
+            .ok_or(ReadOnlyReason::KeyUnavailable)?;
+        Ok(ValueRequest {
+            connection: self.connection,
+            meta: self.meta.clone(),
+            key,
+            version,
+            column: col,
+            limit,
+        })
+    }
+}
+
+/// Sends a value load's four messages (see [`read_value`]), `begin` first,
+/// and returns the rows of the third: the value, the table's name and its
+/// columns. The first error is the one returned; the others follow from it.
+async fn value_flight(
+    client: &Client,
+    begin: &str,
+    request: &ValueRequest,
+) -> Result<Vec<Vec<SimpleQueryRow>>, tokio_postgres::Error> {
+    let meta = &request.meta;
+    let declare = meta.value_cursor(request.column, request.limit.bytes());
+    let check = format!(
+        "FETCH ALL FROM {VALUE_CURSOR}; {}; {}",
+        table_name_sql(meta.oid),
+        columns_sql(meta.oid)
+    );
+    let params = request.key.params();
+    let (begun, (declared, (checked, commit))) = join(
+        client.simple_query(begin),
+        join(
+            client.execute_typed(&declare, &params),
+            join(client.simple_query(&check), client.batch_execute("COMMIT")),
+        ),
+    )
+    .await;
+    begun?;
+    declared?;
+    let statements = statements_of(checked?);
+    commit?;
+    Ok(statements)
+}
+
+/// Loads `request`'s value in one flight of four messages:
+///
+/// 1. `START TRANSACTION READ ONLY` and the pinned settings.
+/// 2. DECLARE of a cursor over the row, with the key as typed parameters
+///    (extended protocol: the only way to send parameters). It runs only
+///    inside a transaction block, so if 1 failed it fails too, rather than
+///    reading outside the read-only transaction.
+/// 3. FETCH from it, then the name the table's oid has and its columns,
+///    while the cursor's lock on the table is held: a table renamed,
+///    replaced or changed since the page was read is noticed, and its
+///    value never returned.
+/// 4. COMMIT, which ends the transaction however 1–3 went.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+    )
+)]
+async fn read_value(
+    client: &Client,
+    cache: &std::sync::Mutex<MetadataCache>,
+    request: &ValueRequest,
+    halt: &AtomicBool,
+) -> Result<ValueOutcome, ReadError> {
+    if halt.load(Ordering::Acquire) {
+        return Err(ReadError::halted());
+    }
+    let meta = &request.meta;
+    let oid = meta.oid;
+    let changed = |message: &str| {
+        lock(cache).invalidate(oid);
+        Err(ReadError {
+            message: message.into(),
+            reconnect: false,
+            kind: ReadKind::Rejected,
+        })
+    };
+    let failed = |err| {
+        lock(cache).invalidate(oid);
+        Err(ReadError::postgres("Could not load the value", err))
+    };
+    let statements =
+        match value_flight(client, &format!("{BEGIN}; {PINNED_SETTINGS}"), request).await {
+            Ok(statements) => statements,
+            Err(err) => return failed(err),
+        };
+    let [rows, name, columns] = &statements[..] else {
+        return changed("PostgreSQL answered the value load unexpectedly.");
+    };
+    if !meta.named_by(name) {
+        return changed(
+            "This table was renamed, moved or replaced after the page was read. Reconnect to \
+             list the tables again.",
+        );
+    }
+    if !meta.matches(columns) {
+        return changed(
+            "The table's columns, key or inheritance changed after the page was read. Refresh \
+             it first.",
+        );
+    }
+    let row = match &rows[..] {
+        [] => return Ok(ValueOutcome::Missing),
+        [row] => row,
+        _ => return changed("More than one row has this key. Nothing was loaded."),
+    };
+    value_outcome(
+        |index| row.get(index),
+        meta.columns[request.column].type_oid,
+        &request.key,
+        request.version,
+        request.limit,
+    )
+    .or_else(|_| changed("PostgreSQL answered the value load unexpectedly."))
 }
 
 impl GridSource for TablePage {
@@ -1443,6 +1759,11 @@ fn preview(text: &str) -> Cell {
 
 pub(super) type Password = Zeroizing<Vec<u8>>;
 
+/// Typed identity and full values against a real server (P2.1d).
+#[cfg(test)]
+#[path = "identity_tests.rs"]
+mod identity_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1494,7 +1815,7 @@ mod tests {
         assert_eq!(order.into_inner(), [0, 1, 2, 3]);
     }
 
-    fn fixture_endpoint() -> Endpoint {
+    pub(super) fn fixture_endpoint() -> Endpoint {
         Endpoint {
             host: "localhost".into(),
             port: std::env::var("RUSTBASE_TEST_PG_PORT")
@@ -1507,7 +1828,7 @@ mod tests {
         }
     }
 
-    fn fixture_password() -> Password {
+    pub(super) fn fixture_password() -> Password {
         Password::new(
             std::env::var("RUSTBASE_TEST_PG_PASSWORD")
                 .unwrap()
@@ -2053,7 +2374,7 @@ mod tests {
         });
     }
 
-    fn table_named<'a>(session: &'a Session, name: &str) -> &'a TableRef {
+    pub(super) fn table_named<'a>(session: &'a Session, name: &str) -> &'a TableRef {
         session
             .tables
             .iter()
@@ -2215,7 +2536,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn backend_pid(session: &Session) -> i32 {
+    pub(super) async fn backend_pid(session: &Session) -> i32 {
         let client = session.reader.client.lock().await;
         client
             .query_one("SELECT pg_backend_pid()", &[])
@@ -2235,7 +2556,7 @@ mod tests {
     /// Polls backend `pid` until `matches` holds, and returns how long that
     /// took. The observation is the synchronization: no fixed sleep decides
     /// whether a check passes.
-    async fn await_backend(
+    pub(super) async fn await_backend(
         observer: &Client,
         pid: i32,
         what: &str,
@@ -2255,7 +2576,7 @@ mod tests {
         }
     }
 
-    fn running(table: &'static str) -> impl Fn(Option<&observe::Activity>) -> bool {
+    pub(super) fn running(table: &'static str) -> impl Fn(Option<&observe::Activity>) -> bool {
         move |activity| activity.is_some_and(|activity| activity.running(table))
     }
 
@@ -2925,7 +3246,14 @@ mod tests {
                     let halt = AtomicBool::new(false);
                     let (stop, request) = oneshot::channel();
                     let supervised = cancel::supervise(
-                        TablePage::load(&client, &session.reader.metadata, &table, 0, &halt),
+                        TablePage::load(
+                            &client,
+                            &session.reader.metadata,
+                            &table,
+                            0,
+                            &halt,
+                            session.reader.id,
+                        ),
                         &halt,
                         Some(request),
                         QUERY_TIMEOUT,
@@ -3216,7 +3544,7 @@ mod tests {
 
     // ---- P2.1a: metadata cache and single-flight reads ----
 
-    fn schema_endpoint() -> Endpoint {
+    pub(super) fn schema_endpoint() -> Endpoint {
         Endpoint {
             database: "rustbase_schema".into(),
             ..fixture_endpoint()
@@ -3225,7 +3553,7 @@ mod tests {
 
     /// The owner of `rustbase_schema`'s tables, who changes them under the
     /// reader.
-    async fn owner() -> Client {
+    pub(super) async fn owner() -> Client {
         let endpoint = fixture_endpoint();
         observe::connect_as(
             "rustbase_owner",
@@ -3244,7 +3572,7 @@ mod tests {
             .collect()
     }
 
-    fn cells_of(page: &TablePage) -> Vec<Vec<Cell>> {
+    pub(super) fn cells_of(page: &TablePage) -> Vec<Vec<Cell>> {
         (0..page.row_count())
             .map(|row| {
                 (0..page.column_count())

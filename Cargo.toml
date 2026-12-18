@@ -14,6 +14,9 @@ gpui-pre = { version = "=0.3.16", optional = true, features = ["profiler"] }
 native-tls = "0.2"
 postgres-native-tls = "0.5"
 tokio-postgres = "0.7"
+# Already in the build (1.12.2, through tokio-postgres); named directly for
+# the buffer `ToSql` writes typed parameters into. No features of its own.
+bytes = { version = "1.12.2", default-features = false }
 zeroize = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -29,6 +32,11 @@ dirs = "6"
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
 # also run without instrumentation.
 trace = ["dep:gpui-pre", "tokio/net", "tokio/io-util"]
+# Never enabled in a build: scripts/check-negative-controls.sh turns each on
+# and requires the compile errors it causes (a preview can never become a
+# key or a value).
+negative-control-preview-as-key = []
+negative-control-key-from-parts = []
 
 [dev-dependencies]
 tempfile = "3.27.0"

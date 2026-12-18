@@ -46,6 +46,10 @@ THEORETICAL = {
     "page.refresh": 1,
     "page.switch": 2,
     "page.reopen": 1,
+    # P2.1d: a full value by key is one flight (BEGIN and settings, DECLARE
+    # with the key's parameters, FETCH and the checks, COMMIT, pipelined).
+    "value.orders": 1,
+    "value.users": 1,
 }
 # Operations whose round trips are known exactly: they calibrate the relay.
 CALIBRATION = ("calibrate.query", "calibrate.sequential5", "calibrate.pipelined5", "calibrate.large")

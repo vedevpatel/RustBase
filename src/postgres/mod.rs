@@ -4,8 +4,14 @@ mod connection;
 #[cfg(test)]
 mod latency;
 mod metadata;
+#[cfg(any(
+    feature = "negative-control-preview-as-key",
+    feature = "negative-control-key-from-parts"
+))]
+mod negative_controls;
 mod page_read;
 mod problem;
+mod value;
 #[cfg(test)]
 mod workloads;
 
