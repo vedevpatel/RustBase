@@ -35,6 +35,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features trace -- -D warnings
+      - run: scripts/check-negative-controls.sh
 
   test:
     runs-on: macos-latest

@@ -12,6 +12,7 @@
 use std::time::{Duration, Instant};
 
 use super::connection::{Endpoint, Password, Session};
+use super::value::{FullValue, ReadOnlyReason, ValueLimit, ValueOutcome};
 use crate::grid::{Cell, CellKind, GridSource};
 
 /// 300 tenant tables, 4 `app` tables, 6 `analytics` tables (a partitioned
@@ -258,6 +259,67 @@ fn browses_representative_workloads() {
         let (_, _, leaf) = time("", "analytics.measurements_2025_02", 0).await;
         assert_eq!(leaf.column_count(), 3);
         assert_eq!(leaf.row_count(), 100);
+
+        // Typed identity (P2.1d): every row of every keyed shape has its
+        // complete key in declared order, and a value loads by it.
+        let reader = session.reader.clone();
+        let full = async |page: &super::connection::TablePage, row, col| {
+            let request = page.value_request(row, col, ValueLimit::Inline).unwrap();
+            match reader.load_value(&request, None).await.unwrap() {
+                ValueOutcome::Loaded {
+                    value: FullValue::Text(text),
+                    changed: false,
+                    ..
+                } => text.as_str().to_owned(),
+                other => panic!("{other:?}"),
+            }
+        };
+        for (page, parts) in [
+            (&users, 1),
+            (&orders, 1),
+            (&items, 2),
+            (&parent, 2),
+            (&leaf, 2),
+        ] {
+            assert_eq!(page.read_only(), None);
+            for row in 0..page.row_count() {
+                let key = page.row_key(row).unwrap();
+                assert_eq!(key.parts().len(), parts);
+                assert!(page.row_version(row).is_some());
+            }
+        }
+        let user = users.row_key(0).unwrap();
+        assert_eq!(
+            user.parts()[0].as_str(),
+            "00000000-0000-4000-8000-000000001389"
+        );
+        assert_eq!(
+            full(&orders, 0, 4).await,
+            "USD",
+            "char(3), unpadded at its length"
+        );
+        assert_eq!(full(&orders, 0, 2).await, "paid");
+        assert_eq!(
+            full(&users, 0, 6).await,
+            "{\"plan\": \"free\", \"provider\": \"email\"}"
+        );
+        let item = items.row_key(0).unwrap();
+        let texts: Vec<_> = item.parts().iter().map(|part| part.as_str()).collect();
+        assert_eq!(texts, ["51", "1"]);
+        assert_eq!(full(&parent, 0, 0).await, "1");
+        // The whole document behind a 512-character preview.
+        let body = full(&documents, 0, 2).await;
+        assert!(body.chars().count() > 512);
+        assert!(body.starts_with(&*documents.cell(0, 2).raw()));
+        assert_eq!(views.read_only(), Some(ReadOnlyReason::NoPrimaryKey));
+        eprintln!(
+            "page key memory, 100 rows: users (uuid) {} B, orders (int8) {} B, \
+             order_items (2 parts) {} B, measurements (2 parts) {} B",
+            users.key_bytes(),
+            orders.key_bytes(),
+            items.key_bytes(),
+            parent.key_bytes()
+        );
 
         // A table from the middle of a 300-table catalog.
         let (label, took, small) = time(

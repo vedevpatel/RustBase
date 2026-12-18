@@ -73,7 +73,9 @@ if [[ -n "${POSTGRES_IMAGE:-}" ]]; then
         docker logs --tail 20 "$container" >&2
         exit 1
     fi
-    fixture_psql=(docker exec -i --env RUSTBASE_TEST_PG_PASSWORD "$container" psql -U postgres)
+    # Supabase's image keeps superuser rights for supabase_admin:
+    # POSTGRES_ADMIN_USER=supabase_admin with POSTGRES_IMAGE=supabase/postgres:….
+    fixture_psql=(docker exec -i --env RUSTBASE_TEST_PG_PASSWORD "$container" psql -U "${POSTGRES_ADMIN_USER:-postgres}")
 else
     initdb -D "$fixture/data" --auth-local=trust --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
     port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -248,7 +250,8 @@ export RUSTBASE_TEST_PG_PORT="$port" RUSTBASE_TEST_PG_CA="$fixture/ca.pem"
 if [[ $# -gt 0 ]]; then
     "$@"
 else
-    cargo test --locked --color never postgres::connection::tests:: -- --ignored | tee "$fixture/results"
+    # The connection tests, and the typed identity tests (P2.1d) beside them.
+    cargo test --locked --color never postgres::connection:: -- --ignored | tee "$fixture/results"
     for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said \
         stops_an_executing_read_on_the_server stops_a_read_waiting_on_a_lock stop_races_with_normal_completion \
         ambiguous_delivery_never_exposes_the_next_query normal_cancel_connections_close_or_reset \
@@ -260,6 +263,15 @@ else
         a_failed_start_runs_nothing_after_it a_replaced_table_is_never_read_as_the_original; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2
+            exit 1
+        fi
+    done
+    for test in every_key_type_round_trips_exactly full_values_load_exactly values_are_read_under_pinned_settings \
+        composite_keys_keep_their_declared_order key_size_limits_and_truncation value_size_limits_hold_on_the_server \
+        loads_follow_what_happened_since_the_page_was_read a_value_load_never_reads_outside_its_transaction \
+        a_value_load_stops_like_a_read keyless_tables_stay_read_only_and_keys_stay_small; do
+        if ! grep -Fqx "test postgres::connection::identity_tests::$test ... ok" "$fixture/results"; then
+            echo "Typed identity test did not pass: $test" >&2
             exit 1
         fi
     done

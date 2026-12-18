@@ -29,6 +29,7 @@ use std::sync::Arc;
 use tokio_postgres::SimpleQueryRow;
 
 use super::connection::{ReadError, ReadKind, TableRef};
+use super::value::{MAX_KEY_BYTES, ReadOnlyReason};
 use crate::grid::CellKind;
 
 /// One row per readable column of table `oid`, in column order. Sent as text
@@ -54,7 +55,9 @@ pub(super) fn columns_sql(oid: u32) -> String {
            END,
            CASE WHEN coalesce(base.typnamespace, t.typnamespace) = 'pg_catalog'::regnamespace
                 THEN coalesce(base.typname, t.typname)::text
-           END
+           END,
+           a.attnum, a.atttypid,
+           has_column_privilege(a.attrelid, 'xmin', 'SELECT')
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN LATERAL (
@@ -86,11 +89,25 @@ pub(super) fn table_name_sql(oid: u32) -> String {
 /// the metadata is for. Names are unique within a schema, so a table that
 /// still has the name is the one the name finds.
 pub(super) fn same_table(rows: &[SimpleQueryRow], table: &TableRef) -> bool {
+    named(rows, table.schema(), table.name())
+}
+
+fn named(rows: &[SimpleQueryRow], schema: &str, name: &str) -> bool {
     match rows {
-        [row] => row.get(0) == Some(table.schema()) && row.get(1) == Some(table.name()),
+        [row] => row.get(0) == Some(schema) && row.get(1) == Some(name),
         _ => false,
     }
 }
+
+/// The cursor a value load reads through; see `TableMeta::value_cursor`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+    )
+)]
+pub(super) const VALUE_CURSOR: &str = "rustbase_value";
 
 /// Tables a session keeps metadata for.
 pub(super) const MAX_ENTRIES: usize = 64;
@@ -108,6 +125,12 @@ pub(super) struct ColumnInfo<'a> {
     pub numeric: bool,
     /// 1-based position in the primary key.
     pub key_position: Option<i32>,
+    /// `pg_attribute.attnum`: stays with the column through renames, and a
+    /// column dropped and added again under its name gets a new one.
+    pub attnum: i16,
+    /// `pg_attribute.atttypid`: the column's own type, a domain or an enum
+    /// included.
+    pub type_oid: u32,
 }
 
 impl<'a> ColumnInfo<'a> {
@@ -119,16 +142,36 @@ impl<'a> ColumnInfo<'a> {
             key_position: row.get(2).and_then(|position| position.parse().ok()),
             type_name: row.get(4).unwrap_or_default(),
             base_type: row.get(5),
+            attnum: row
+                .get(6)
+                .and_then(|attnum| attnum.parse().ok())
+                .unwrap_or(0),
+            type_oid: row.get(7).and_then(|oid| oid.parse().ok()).unwrap_or(0),
         }
     }
 }
 
-/// How many columns the primary key has, from [`columns_sql`]'s rows.
-fn key_len(rows: &[SimpleQueryRow]) -> i32 {
-    rows.first()
-        .and_then(|row| row.get(3))
-        .and_then(|len| len.parse().ok())
-        .unwrap_or(0)
+/// What [`columns_sql`] says of the table as a whole, repeated on each row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TableInfo {
+    /// How many columns the primary key has, readable or not.
+    pub key_len: i32,
+    /// Whether the role may read `xmin`, the row version. A role granted
+    /// only some columns may not.
+    pub versioned: bool,
+}
+
+impl TableInfo {
+    fn from_rows(rows: &[SimpleQueryRow]) -> Self {
+        let first = rows.first();
+        Self {
+            key_len: first
+                .and_then(|row| row.get(3))
+                .and_then(|len| len.parse().ok())
+                .unwrap_or(0),
+            versioned: first.and_then(|row| row.get(8)) == Some("t"),
+        }
+    }
 }
 
 pub(super) struct Column {
@@ -140,6 +183,8 @@ pub(super) struct Column {
     base_type: Option<Box<str>>,
     numeric: bool,
     key_position: Option<i32>,
+    pub attnum: i16,
+    pub type_oid: u32,
 }
 
 impl Column {
@@ -152,6 +197,8 @@ impl Column {
             base_type: info.base_type.map(Into::into),
             numeric: info.numeric,
             key_position: info.key_position,
+            attnum: info.attnum,
+            type_oid: info.type_oid,
         }
     }
 
@@ -162,6 +209,21 @@ impl Column {
             base_type: self.base_type.as_deref(),
             numeric: self.numeric,
             key_position: self.key_position,
+            attnum: self.attnum,
+            type_oid: self.type_oid,
+        }
+    }
+
+    /// The column's complete text, as `source.<name>`: its type's text, but
+    /// `character(n)` through its output function, so its padding survives
+    /// (see `preview_expression`), and NULL kept apart from empty text.
+    fn full_text(&self, name: &str) -> String {
+        if self.blank_padded() {
+            format!(
+                "CASE WHEN source.{name} IS NULL THEN NULL ELSE format('%s', source.{name}) END"
+            )
+        } else {
+            format!("source.{name}::text")
         }
     }
 
@@ -174,10 +236,25 @@ impl Column {
 
 /// A table's readable columns and the row query built from them.
 pub(super) struct TableMeta {
+    /// The table's oid: its identity, which its name is not.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+        )
+    )]
+    pub oid: u32,
     pub columns: Box<[Column]>,
-    /// How many columns the primary key has, readable or not.
-    key_len: i32,
-    /// Rows come in primary key order, so OFFSET pages are stable.
+    table: TableInfo,
+    /// The primary key's columns, as indexes into `columns`, in the key's
+    /// declared order. Empty when rows cannot be identified.
+    pub key: Box<[usize]>,
+    /// Why rows cannot be identified, when they cannot.
+    pub read_only: Option<ReadOnlyReason>,
+    /// Rows come in primary key order, so OFFSET pages are stable. Then each
+    /// row also brings its key, complete, its `xmin` and its key's size (see
+    /// [`Self::build`]).
     pub ordered: bool,
     /// Rows per page.
     pub limit: usize,
@@ -193,22 +270,32 @@ impl TableMeta {
     /// Metadata from [`columns_sql`]'s rows for `table`.
     pub fn new(table: &TableRef, rows: &[SimpleQueryRow]) -> Result<Self, ReadError> {
         Self::build(
+            table.oid(),
             table.schema(),
             table.name(),
             rows.iter()
                 .map(ColumnInfo::from_row)
                 .map(Column::new)
                 .collect(),
-            key_len(rows),
+            TableInfo::from_rows(rows),
         )
     }
 
+    /// The row query: each column's preview, and for a table whose rows can
+    /// be identified, three things more. Each key column is sent complete
+    /// in its preview's place when the whole key is within
+    /// [`MAX_KEY_BYTES`], so a short key costs no more bytes than its
+    /// preview did. Then the row's `xmin`, then the key's size, measured on
+    /// the server, so an oversized key is never sent and never taken for
+    /// complete.
     pub(super) fn build(
+        oid: u32,
         schema: &str,
         name: &str,
         columns: Box<[Column]>,
-        key_len: i32,
+        table: TableInfo,
     ) -> Result<Self, ReadError> {
+        let key_len = table.key_len;
         if columns.is_empty() {
             return Err(ReadError {
                 message: "This table has no readable columns.".into(),
@@ -223,6 +310,29 @@ impl TableMeta {
             .collect();
         key.sort_unstable();
         let ordered = key_len > 0 && key.len() == key_len as usize;
+        let read_only = if key_len == 0 {
+            Some(ReadOnlyReason::NoPrimaryKey)
+        } else if !ordered {
+            Some(ReadOnlyReason::KeyNotReadable)
+        } else if !table.versioned {
+            Some(ReadOnlyReason::VersionNotReadable)
+        } else {
+            None
+        };
+        // The primary key's columns in declared order: what pages are
+        // ordered by whenever the key is readable.
+        let ordering: Vec<usize> = if ordered {
+            key.iter().map(|&(_, index)| index).collect()
+        } else {
+            Vec::new()
+        };
+        // Rows are identified only with a complete key and their version.
+        let identified = read_only.is_none();
+        let key: Box<[usize]> = if identified {
+            ordering.clone().into()
+        } else {
+            Box::default()
+        };
         // Bound the number of cells as well as the per-cell preview. Regular
         // tables get 100 rows; very wide tables get smaller pages.
         let limit = (6_400 / columns.len()).clamp(1, 100);
@@ -233,15 +343,23 @@ impl TableMeta {
         let previews = names
             .iter()
             .zip(columns.iter())
-            .map(|(name, column)| {
-                super::connection::preview_expression(name, column.blank_padded())
-            })
+            .enumerate()
+            .map(
+                |(index, (name, column))| match key.iter().position(|&k| k == index) {
+                    Some(part) => format!(
+                        "CASE WHEN key_size.bytes <= {MAX_KEY_BYTES} THEN key_text.k{part} \
+                     ELSE left(key_text.k{part}, {}) END",
+                        super::connection::MAX_CELL_CHARS + 1
+                    ),
+                    None => super::connection::preview_expression(name, column.blank_padded()),
+                },
+            )
             .collect::<Vec<_>>()
             .join(", ");
         let order = if ordered {
-            let keys = key
-                .into_iter()
-                .map(|(_, index)| format!("source.{}", names[index]))
+            let keys = ordering
+                .iter()
+                .map(|&index| format!("source.{}", names[index]))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(" ORDER BY {keys}")
@@ -251,22 +369,137 @@ impl TableMeta {
         // Apply the page boundary before formatting large values, so rows
         // skipped by OFFSET never pass through the text preview conversion.
         let readable_columns = names.join(", ");
-        let select_head = format!(
-            "SELECT {previews} FROM (
-                SELECT {readable_columns} FROM {}.{} AS source{order}",
+        let relation = format!(
+            "{}.{}",
             super::connection::identifier(schema),
             super::connection::identifier(name),
         );
+        let (select_head, select_tail) = if identified {
+            let texts = key
+                .iter()
+                .map(|&index| columns[index].full_text(&names[index]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let parts = (0..key.len())
+                .map(|part| format!("k{part}"))
+                .collect::<Vec<_>>();
+            let size = parts
+                .iter()
+                .map(|part| format!("octet_length(key_text.{part})"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            (
+                format!(
+                    "SELECT {previews}, source.xmin::text, key_size.bytes FROM (
+                SELECT {readable_columns}, source.xmin FROM {relation} AS source{order}"
+                ),
+                format!(
+                    "\n             ) AS source
+             CROSS JOIN LATERAL (SELECT {texts}) AS key_text({})
+             CROSS JOIN LATERAL (SELECT {size}) AS key_size(bytes){order}",
+                    parts.join(", ")
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "SELECT {previews} FROM (
+                SELECT {readable_columns} FROM {relation} AS source{order}"
+                ),
+                format!("\n             ) AS source{order}"),
+            )
+        };
         Ok(Self {
+            oid,
             columns,
-            key_len,
+            table,
+            key,
+            read_only,
             ordered,
             limit,
             select_head: select_head.into(),
-            select_tail: format!("\n             ) AS source{order}").into(),
+            select_tail: select_tail.into(),
             schema: schema.into(),
             name: name.into(),
         })
+    }
+
+    /// Declares [`VALUE_CURSOR`] over the row whose key is `$1`, `$2` … (in
+    /// key order, typed text of each key column's type), selecting column
+    /// `column`'s complete text when it is at most `limit` bytes, its size,
+    /// the row's `xmin` and its key as text, to compare with the key asked
+    /// for. At most two rows, so that more than one is noticed.
+    ///
+    /// A cursor, because DECLARE can only run inside a transaction block:
+    /// sent as its own message after the read-only transaction's START, it
+    /// refuses to run when that START failed, instead of reading outside it
+    /// (see `connection::read_only`). Equality is `pg_catalog`'s, whatever
+    /// the search path. Values reach the server only as parameters.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+        )
+    )]
+    pub fn value_cursor(&self, column: usize, limit: usize) -> String {
+        let names: Vec<_> = self
+            .columns
+            .iter()
+            .map(|column| super::connection::identifier(&column.name))
+            .collect();
+        let keys = self
+            .key
+            .iter()
+            .map(|&index| self.columns[index].full_text(&names[index]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let predicate = self
+            .key
+            .iter()
+            .enumerate()
+            .map(|(part, &index)| {
+                format!(
+                    "source.{} OPERATOR(pg_catalog.=) ${}",
+                    names[index],
+                    part + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        format!(
+            "DECLARE {VALUE_CURSOR} NO SCROLL CURSOR FOR \
+             SELECT CASE WHEN octet_length(full_value.content) <= {limit} \
+                         THEN full_value.content END, \
+                    octet_length(full_value.content), source.xmin::text, {keys} \
+             FROM {}.{} AS source \
+             CROSS JOIN LATERAL (SELECT {}) AS full_value(content) \
+             WHERE {predicate} LIMIT 2",
+            super::connection::identifier(&self.schema),
+            super::connection::identifier(&self.name),
+            self.columns[column].full_text(&names[column]),
+        )
+    }
+
+    /// Whether `rows`, from [`table_name_sql`] for [`Self::oid`], name the
+    /// table this metadata's queries name.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "P2.1d is read-only groundwork; P2.1e is the first caller"
+        )
+    )]
+    pub fn named_by(&self, rows: &[SimpleQueryRow]) -> bool {
+        named(rows, &self.schema, &self.name)
+    }
+
+    /// Key columns' type oids, in key order.
+    pub fn key_types(&self) -> Box<[u32]> {
+        self.key
+            .iter()
+            .map(|&index| self.columns[index].type_oid)
+            .collect()
     }
 
     /// The row query for `fetch` rows from `offset`. The bounds are written
@@ -286,15 +519,18 @@ impl TableMeta {
     /// revoked, or a key changed, would change the query or what the page
     /// shows. Borrows the rows' text, so a match allocates nothing.
     pub fn matches(&self, rows: &[SimpleQueryRow]) -> bool {
-        self.matches_infos(key_len(rows), rows.iter().map(ColumnInfo::from_row))
+        self.matches_infos(
+            TableInfo::from_rows(rows),
+            rows.iter().map(ColumnInfo::from_row),
+        )
     }
 
     fn matches_infos<'a>(
         &self,
-        key_len: i32,
+        table: TableInfo,
         infos: impl ExactSizeIterator<Item = ColumnInfo<'a>>,
     ) -> bool {
-        key_len == self.key_len
+        table == self.table
             && infos.len() == self.columns.len()
             && infos
                 .zip(self.columns.iter())
@@ -320,6 +556,7 @@ impl TableMeta {
             .sum();
         std::mem::size_of::<Self>()
             + columns
+            + self.key.len() * std::mem::size_of::<usize>()
             + self.select_head.len()
             + self.select_tail.len()
             + self.schema.len()
@@ -335,8 +572,14 @@ impl TableMeta {
             base_type: Some("int8"),
             numeric: true,
             key_position: Some(1),
+            attnum: 1,
+            type_oid: 20,
         });
-        Self::build("public", "synthetic", Box::new([id]), 1).expect("one column")
+        let table = TableInfo {
+            key_len: 1,
+            versioned: true,
+        };
+        Self::build(0, "public", "synthetic", Box::new([id]), table).expect("one column")
     }
 }
 
@@ -478,15 +721,22 @@ mod tests {
             base_type: Some(type_name),
             numeric: type_name == "int4",
             key_position: key,
+            attnum: 1,
+            type_oid: 25,
         }
     }
 
     fn table_meta(schema: &str, name: &str, infos: &[ColumnInfo<'_>], key_len: i32) -> TableMeta {
+        let table = TableInfo {
+            key_len,
+            versioned: true,
+        };
         TableMeta::build(
+            7,
             schema,
             name,
             infos.iter().copied().map(Column::new).collect(),
-            key_len,
+            table,
         )
         .unwrap()
     }
@@ -504,24 +754,71 @@ mod tests {
         let meta = table_meta("Demo Space", "a\"b", &orders(), 1);
         assert!(meta.ordered);
         assert_eq!(meta.limit, 100);
-        // The query main sent, with `$1` and `$2` replaced by the bounds.
+        // P2.1a's query, with the key sent complete in its preview's place
+        // when it fits, then `xmin` and the key's size.
         assert_eq!(
             meta.select(101, 200),
+            "SELECT CASE WHEN key_size.bytes <= 8192 THEN key_text.k0 \
+             ELSE left(key_text.k0, 513) END, left(source.\"label\"::text, 513), \
+             left(CASE WHEN source.\"code\" IS NULL THEN NULL ELSE format('%s', source.\"code\") \
+             END, 513), source.xmin::text, key_size.bytes FROM (
+                SELECT \"id\", \"label\", \"code\", source.xmin FROM \"Demo Space\".\"a\"\"b\" \
+             AS source ORDER BY source.\"id\" LIMIT 101 OFFSET 200
+             ) AS source
+             CROSS JOIN LATERAL (SELECT source.\"id\"::text) AS key_text(k0)
+             CROSS JOIN LATERAL (SELECT octet_length(key_text.k0)) AS key_size(bytes) \
+             ORDER BY source.\"id\""
+        );
+        assert_eq!((meta.key.as_ref(), meta.read_only), (&[0][..], None));
+        // A keyless table's query is the one main sent, with `$1` and `$2`
+        // replaced by the bounds: no keys, no `xmin`.
+        let keyless = table_meta("s", "t", &orders()[1..], 0);
+        assert_eq!(
+            keyless.select(101, 0),
+            "SELECT left(source.\"label\"::text, 513), \
+             left(CASE WHEN source.\"code\" IS NULL THEN NULL ELSE format('%s', source.\"code\") \
+             END, 513) FROM (
+                SELECT \"label\", \"code\" FROM \"s\".\"t\" AS source LIMIT 101 OFFSET 0
+             ) AS source"
+        );
+        assert_eq!(keyless.read_only, Some(ReadOnlyReason::NoPrimaryKey));
+        // A role that may not read `xmin` gets P2.1a's ordered query: no
+        // identity, the same order.
+        let unversioned = TableMeta::build(
+            7,
+            "s",
+            "t",
+            orders().iter().copied().map(Column::new).collect(),
+            TableInfo {
+                key_len: 1,
+                versioned: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unversioned.select(101, 0),
             "SELECT left(source.\"id\"::text, 513), left(source.\"label\"::text, 513), \
              left(CASE WHEN source.\"code\" IS NULL THEN NULL ELSE format('%s', source.\"code\") \
              END, 513) FROM (
-                SELECT \"id\", \"label\", \"code\" FROM \"Demo Space\".\"a\"\"b\" AS source \
-             ORDER BY source.\"id\" LIMIT 101 OFFSET 200
+                SELECT \"id\", \"label\", \"code\" FROM \"s\".\"t\" AS source \
+             ORDER BY source.\"id\" LIMIT 101 OFFSET 0
              ) AS source ORDER BY source.\"id\""
+        );
+        assert!(unversioned.ordered && unversioned.key.is_empty());
+        assert_eq!(
+            unversioned.read_only,
+            Some(ReadOnlyReason::VersionNotReadable)
         );
         // A key that is not fully readable leaves the table unordered.
         let partial = table_meta("s", "t", &orders(), 2);
         assert!(!partial.ordered && !partial.select(1, 0).contains("ORDER BY"));
+        assert!(!partial.select(1, 0).contains("xmin") && partial.key.is_empty());
+        assert_eq!(partial.read_only, Some(ReadOnlyReason::KeyNotReadable));
         // Wide tables get smaller pages.
         let names: Vec<String> = (0..128).map(|n| format!("c{n}")).collect();
         let wide: Vec<_> = names.iter().map(|n| info(n, "text", None)).collect();
         assert_eq!(table_meta("s", "t", &wide, 0).limit, 50);
-        let empty = TableMeta::build("s", "t", Box::new([]), 0);
+        let empty = TableMeta::build(7, "s", "t", Box::new([]), TableInfo::default());
         assert!(matches!(empty, Err(error) if error.kind == ReadKind::Rejected));
     }
 
@@ -529,7 +826,11 @@ mod tests {
     fn any_change_to_the_columns_is_a_mismatch() {
         let cached = table_meta("s", "t", &orders(), 1);
         let same = orders();
-        assert!(cached.matches_infos(1, same.iter().copied()));
+        let table = |key_len| TableInfo {
+            key_len,
+            versioned: true,
+        };
+        assert!(cached.matches_infos(table(1), same.iter().copied()));
 
         let mut changes: Vec<(&str, Vec<ColumnInfo<'_>>, i32)> = Vec::new();
         let mut added = orders().to_vec();
@@ -556,9 +857,15 @@ mod tests {
         let mut swapped = orders();
         swapped.swap(0, 1);
         changes.push(("columns reordered", swapped.to_vec(), 1));
+        let mut renumbered = orders();
+        renumbered[1].attnum = 9;
+        changes.push(("column dropped and added again", renumbered.to_vec(), 1));
+        let mut retyped_oid = orders();
+        retyped_oid[0].type_oid = 20;
+        changes.push(("type oid changed, same name", retyped_oid.to_vec(), 1));
         for (what, infos, key_len) in changes {
             assert!(
-                !cached.matches_infos(key_len, infos.iter().copied()),
+                !cached.matches_infos(table(key_len), infos.iter().copied()),
                 "{what} was not noticed"
             );
         }

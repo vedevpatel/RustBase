@@ -29,6 +29,11 @@ dirs = "6"
 # Records GPUI's frame journal for `--trace`. Off by default so benchmarks
 # also run without instrumentation.
 trace = ["dep:gpui-pre", "tokio/net", "tokio/io-util"]
+# Never enabled in a build: scripts/check-negative-controls.sh turns each on
+# and requires the compile errors it causes (a preview can never become a
+# key or a value).
+negative-control-preview-as-key = []
+negative-control-key-from-parts = []
 
 [dev-dependencies]
 tempfile = "3.27.0"

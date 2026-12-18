@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use super::relay::{Config, Relay, Snapshot, SplitMix64};
 use crate::grid::GridSource;
 use crate::postgres::connection::{Endpoint, Password, Session, TableRef, observe, runtime};
+use crate::postgres::value::{FullValue, ValueLimit, ValueOutcome};
 
 /// The representative tables, from `scripts/fixtures/workloads.sql`.
 const PAGED: &str = "app.orders";
@@ -88,8 +89,9 @@ impl Plan {
             trips += 14;
         }
         if self.pages {
-            // Cold first and switch, warm next, previous, refresh, reopen.
-            trips += 2 + 1 + 1 + 1 + 2 + 1;
+            // Cold first and switch, warm next, previous, refresh, reopen,
+            // then two full values (P2.1d).
+            trips += 2 + 1 + 1 + 1 + 2 + 1 + 2;
         }
         trips
     }
@@ -338,6 +340,7 @@ impl Block<'_> {
                 return;
             };
             let reader = session.reader.clone();
+            let mut pages = Vec::new();
             for (op, table, offset) in [
                 ("page.first", &paged, 0),
                 ("page.next", &paged, 100),
@@ -347,23 +350,51 @@ impl Block<'_> {
                 ("page.reopen", &paged, 0),
             ] {
                 let before = reader.cache_stats();
-                self.time(op, reader.load_page(table, offset), |page, _, took| {
-                    let after = reader.cache_stats();
-                    json!({
-                        "decode_ms": ms(page.decode_time),
-                        "db_ms": ms(took.saturating_sub(page.decode_time)),
-                        "rows": page.row_count(),
-                        "columns": page.column_count(),
-                        "flights": page.flights,
-                        "cache": {
-                            "hits": after.hits - before.hits,
-                            "misses": after.misses - before.misses,
-                            "invalidations": after.invalidations - before.invalidations,
-                            "evictions": after.evictions - before.evictions,
-                            "entries": after.entries,
-                            "bytes": after.bytes,
-                        },
+                let page = self
+                    .time(op, reader.load_page(table, offset), |page, _, took| {
+                        let after = reader.cache_stats();
+                        json!({
+                            "decode_ms": ms(page.decode_time),
+                            "db_ms": ms(took.saturating_sub(page.decode_time)),
+                            "rows": page.row_count(),
+                            "columns": page.column_count(),
+                            "flights": page.flights,
+                            "key_bytes": page.key_bytes(),
+                            "cache": {
+                                "hits": after.hits - before.hits,
+                                "misses": after.misses - before.misses,
+                                "invalidations": after.invalidations - before.invalidations,
+                                "evictions": after.evictions - before.evictions,
+                                "entries": after.entries,
+                                "bytes": after.bytes,
+                            },
+                        })
                     })
+                    .await;
+                pages.extend(page);
+            }
+            // Full values by key (P2.1d): `shipping` (jsonb) of the reopened
+            // orders page's first row (int8 key), then `raw_user_meta`
+            // (jsonb) of the users page's first row (uuid key).
+            let values = [
+                ("value.orders", pages.last(), 6),
+                ("value.users", pages.get(4), 6),
+            ];
+            for (op, page, col) in values {
+                let Some(request) =
+                    page.and_then(|page| page.value_request(0, col, ValueLimit::Inline).ok())
+                else {
+                    continue;
+                };
+                self.time(op, reader.load_value(&request, None), |outcome, _, _| {
+                    let bytes = match outcome {
+                        ValueOutcome::Loaded {
+                            value: FullValue::Text(text),
+                            ..
+                        } => text.as_str().len(),
+                        _ => 0,
+                    };
+                    json!({ "value_bytes": bytes, "flights": 1 })
                 })
                 .await;
             }
