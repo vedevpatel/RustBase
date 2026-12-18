@@ -733,7 +733,11 @@ impl PostgresPane {
                 let deadline = Deadline::foreground();
                 self.reads.start(|id, mut stop| {
                     cx.spawn_in(window, async move |this, cx| {
-                        let joined = page_read::join(receiver, &mut stop, deadline).await;
+                        let expiry = cx.background_executor().timer(deadline.remaining());
+                        let joined = page_read::join(receiver, &mut stop, async {
+                            expiry.await;
+                        })
+                        .await;
                         let (result, sent) = match joined {
                             Joined::Stopped => (Err(ReadError::stopped_waiting()), None),
                             Joined::TimedOut => (Err(deadline.expired()), None),

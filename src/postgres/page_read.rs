@@ -132,17 +132,20 @@ pub(super) enum Joined {
 }
 
 /// Waits for the prefetch a foreground read joined, or for the user to
-/// stop waiting, or for the request's `deadline`, whichever comes first. A
-/// stop is never sent to the server here: the prefetch is bounded, and
-/// cancelling it would retire the connection. A request that reads the
+/// stop waiting, or for `expiry` (the request's deadline), whichever comes
+/// first. A stop is never sent to the server here: the prefetch is bounded,
+/// and cancelling it would retire the connection. A request that reads the
 /// page itself afterwards does so within what is left of the same deadline.
+///
+/// `expiry` is the caller's timer: the pane waits on GPUI's executor, which
+/// has no Tokio runtime to make a Tokio timer on.
 pub(super) async fn join(
     receiver: watch::Receiver<Option<Answer>>,
     stop: &mut StopRequest,
-    deadline: Deadline,
+    expiry: impl Future<Output = ()>,
 ) -> Joined {
     let mut answered = pin!(answer(receiver));
-    let mut timer = pin!(tokio::time::sleep(deadline.remaining()));
+    let mut timer = pin!(expiry);
     let mut listening = true;
     poll_fn(|cx| {
         if let Poll::Ready(answer) = answered.as_mut().poll(cx) {
@@ -498,7 +501,7 @@ mod tests {
             let joined = join(
                 receiver.clone(),
                 &mut stop,
-                Deadline::after(Duration::from_millis(50)),
+                tokio::time::sleep(Duration::from_millis(50)),
             )
             .await;
             let took = started.elapsed();
@@ -513,7 +516,7 @@ mod tests {
                 join(
                     receiver.clone(),
                     &mut stop,
-                    Deadline::after(Duration::from_secs(30)),
+                    tokio::time::sleep(Duration::from_secs(30)),
                 ),
             )
             .await;
@@ -524,7 +527,7 @@ mod tests {
             let joined = join(
                 receiver,
                 &mut stop,
-                Deadline::after(Duration::from_secs(30)),
+                tokio::time::sleep(Duration::from_secs(30)),
             )
             .await;
             assert!(matches!(joined, Joined::Stopped));
@@ -535,7 +538,7 @@ mod tests {
                 .unwrap();
             let (stopper, mut stop) = oneshot::channel();
             stopper.send(()).unwrap();
-            let joined = join(receiver, &mut stop, Deadline::after(Duration::ZERO)).await;
+            let joined = join(receiver, &mut stop, std::future::ready(())).await;
             assert!(
                 matches!(joined, Joined::Answered(_)),
                 "the answer lost a tie"

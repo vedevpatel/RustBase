@@ -522,7 +522,8 @@ impl Fixture {
     /// one is prefetched; Next then shows it in the same update, with no
     /// read in flight and no loading state, keeping the grid, its focus,
     /// selection and column width. Nothing is prefetched past the end. Going
-    /// back is served from the cache. Idle, nothing more runs. Refresh reads.
+    /// back is served from the cache. Idle, nothing more runs. A step while
+    /// its page is prefetched joins it. Refresh reads.
     async fn check_page_cache(&self, cx: &mut AsyncApp, payloads: usize) -> Result<(), String> {
         // Counted from here: earlier checks prefetched too.
         let base = self.update(cx, |pane, window, cx| {
@@ -610,12 +611,38 @@ impl Fixture {
                 "Cached steps read the server: {before:?} → {idle:?}, {cache:?}"
             ));
         }
+        // A step while its page is being prefetched joins the prefetch: on
+        // the pane's own executor, within the request's deadline, with no
+        // read of its own. Forward first (a read: the cache is emptied), so
+        // the prefetch goes the same way.
+        self.update(cx, |pane, window, cx| {
+            pane.fixture_forget_pages();
+            pane.go(Step::Next, window, cx);
+        })?;
+        self.wait_for_page(cx, 100, 100).await?;
+        let (ahead, _, _) = self.update(cx, |pane, window, cx| {
+            pane.fixture_forget_pages();
+            let before = pane.fixture_navigation();
+            pane.prefetch(window, cx);
+            pane.go(Step::Next, window, cx);
+            before
+        })?;
+        self.wait_for_page(cx, 200, 5).await?;
+        let (joined, _, _) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
+        if joined.joined != ahead.joined + 1
+            || joined.reads != ahead.reads
+            || joined.prefetches != ahead.prefetches + 1
+        {
+            return Err(format!(
+                "Next did not join the prefetch in flight: {ahead:?} → {joined:?}"
+            ));
+        }
         // Refresh reads, and says so while it does.
         let refreshing = self.update(cx, |pane, window, cx| {
             pane.refresh(window, cx);
             pane.busy()
         })?;
-        self.wait_for_page(cx, 0, 100).await?;
+        self.wait_for_page(cx, 200, 5).await?;
         let (after, _, _) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
         if !refreshing || after.authoritative != idle.authoritative + 1 {
             return Err(format!(
