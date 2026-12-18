@@ -1645,7 +1645,10 @@ async fn read_value(
         );
     }
     if !meta.matches(columns) {
-        return changed("The table's columns changed after the page was read. Refresh it first.");
+        return changed(
+            "The table's columns, key or inheritance changed after the page was read. Refresh \
+             it first.",
+        );
     }
     let row = match &rows[..] {
         [] => return Ok(ValueOutcome::Missing),

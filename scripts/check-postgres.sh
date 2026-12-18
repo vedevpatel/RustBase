@@ -269,7 +269,8 @@ else
     for test in every_key_type_round_trips_exactly full_values_load_exactly values_are_read_under_pinned_settings \
         composite_keys_keep_their_declared_order key_size_limits_and_truncation value_size_limits_hold_on_the_server \
         loads_follow_what_happened_since_the_page_was_read a_value_load_never_reads_outside_its_transaction \
-        a_value_load_stops_like_a_read keyless_tables_stay_read_only_and_keys_stay_small; do
+        a_value_load_stops_like_a_read keyless_tables_stay_read_only_and_keys_stay_small \
+        traditional_inheritance_parents_have_no_identity declarative_partitions_keep_identity; do
         if ! grep -Fqx "test postgres::connection::identity_tests::$test ... ok" "$fixture/results"; then
             echo "Typed identity test did not pass: $test" >&2
             exit 1

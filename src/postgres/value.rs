@@ -28,11 +28,8 @@
 use std::error::Error;
 use std::fmt;
 
+use bytes::BytesMut;
 use tokio_postgres::types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked};
-// `postgres-types` re-exports `bytes`' buffer only here; its public
-// `to_sql_checked!` macro names this same path, so every hand-written
-// `ToSql` does. Naming it avoids a direct dependency on `bytes`.
-use tokio_postgres::types::private::BytesMut;
 
 /// A complete row key larger than this, as its pinned text, leaves the row
 /// read-only.
@@ -245,6 +242,10 @@ pub(super) enum ReadOnlyReason {
     NoPrimaryKey,
     /// The role may not read every primary key column.
     KeyNotReadable,
+    /// Other tables inherit from this one (traditional inheritance): its
+    /// primary key does not span their rows, which it also shows, so a key
+    /// can name more than one row.
+    InheritanceParent,
     /// The role may not read the row version (`xmin`), as when it was
     /// granted only some columns.
     VersionNotReadable,
@@ -269,6 +270,10 @@ impl ReadOnlyReason {
                 .into(),
             Self::KeyNotReadable => "Your role cannot read every primary key column, so rows \
                                      cannot be identified exactly. The table is read-only."
+                .into(),
+            Self::InheritanceParent => "Other tables inherit from this one, and its primary \
+                                        key does not cover their rows, so a key can match more \
+                                        than one row. The table is read-only."
                 .into(),
             Self::VersionNotReadable => "Your role cannot read the row version (xmin), so changes \
                                          by others could not be detected. The table is read-only."

@@ -903,7 +903,7 @@ fn loads_follow_what_happened_since_the_page_was_read() {
             .batch_execute("ALTER TABLE p21d_life.items ALTER COLUMN extra TYPE varchar(20)")
             .await
             .unwrap();
-        rejected(load(&session, &page, 0, 2, ValueLimit::Inline).await, "columns changed");
+        rejected(load(&session, &page, 0, 2, ValueLimit::Inline).await, "changed after the page was read");
         // Dropped and added again, same name and type: only its attnum
         // tells. Negative control: the stale query runs without an error
         // and answers with the new column's NULL.
@@ -916,7 +916,7 @@ fn loads_follow_what_happened_since_the_page_was_read() {
             .await
             .unwrap();
         let stale = page.value_request(0, 2, ValueLimit::Inline).unwrap();
-        rejected(reader.load_value(&stale, None).await, "columns changed");
+        rejected(reader.load_value(&stale, None).await, "changed after the page was read");
         {
             let client = reader.client.lock().await;
             let statements =
@@ -1199,5 +1199,193 @@ fn keyless_tables_stay_read_only_and_keys_stay_small() {
             );
             assert!(page.key_bytes() < 12 * 1024);
         }
+    });
+}
+
+/// Traditional inheritance: a parent's primary key does not span its
+/// children, whose rows reading the parent also returns, so two rows can
+/// have the same key. Such a parent is browsable but has no identity, and
+/// a key issued before a child appeared is refused afterwards. Without
+/// children again, identity comes back.
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn traditional_inheritance_parents_have_no_identity() {
+    runtime().unwrap().block_on(async {
+        let owner = owner().await;
+        owner
+            .batch_execute(
+                "CREATE SCHEMA p21d_inherit;
+                 GRANT USAGE ON SCHEMA p21d_inherit TO rustbase_reader;
+                 CREATE TABLE p21d_inherit.base (id int PRIMARY KEY, payload text);
+                 INSERT INTO p21d_inherit.base VALUES (1, 'base row'), (2, 'only base');
+                 CREATE TABLE p21d_inherit.heir (id int NOT NULL, payload text);
+                 INSERT INTO p21d_inherit.heir VALUES (1, 'heir row');
+                 GRANT SELECT ON p21d_inherit.base, p21d_inherit.heir TO rustbase_reader;",
+            )
+            .await
+            .unwrap();
+        let session = connect().await;
+        let reader = &session.reader;
+        let base = table_in(&session, "p21d_inherit", "base").clone();
+        let payload = |page: &TablePage, row: usize| page.cell(row, 1);
+
+        // No children yet: an ordinary keyed table. A key is issued.
+        let before = reader.load_page(&base, 0).await.unwrap();
+        assert_eq!(before.read_only(), None);
+        let issued = before.value_request(0, 1, ValueLimit::Inline).unwrap();
+        assert_eq!(before.row_key(0).unwrap().parts()[0].as_str(), "1");
+
+        // `heir` becomes a child holding the same key with another payload.
+        owner
+            .batch_execute("ALTER TABLE p21d_inherit.heir INHERIT p21d_inherit.base")
+            .await
+            .unwrap();
+        let page = reader.load_page(&base, 0).await.unwrap();
+        assert_eq!(page.row_count(), 3, "the child's row is browsed too");
+        let ones: Vec<_> = (0..3)
+            .filter(|&row| page.cell(row, 0) == Cell::Text("1".into()))
+            .collect();
+        assert_eq!(ones.len(), 2, "two rows with the key 1");
+        let mut shown: Vec<_> = ones.iter().map(|&row| payload(&page, row)).collect();
+        shown.sort_by_key(|cell| cell.raw().into_owned());
+        assert_eq!(
+            shown,
+            [Cell::Text("base row".into()), Cell::Text("heir row".into())]
+        );
+        assert_eq!(page.read_only(), Some(ReadOnlyReason::InheritanceParent));
+        for row in 0..3 {
+            assert_eq!(page.row_key(row), Err(ReadOnlyReason::InheritanceParent));
+            assert!(page.value_request(row, 1, ValueLimit::Inline).is_err());
+        }
+        // The key issued before is refused now, by the same check.
+        let error = reader.load_value(&issued, None).await.unwrap_err();
+        assert!(
+            error.message.contains("inheritance changed"),
+            "{}",
+            error.message
+        );
+
+        // Negative control: unchecked, the issued key matches both rows,
+        // and once one of them is gone it names the other row, silently.
+        {
+            let client = reader.client.lock().await;
+            let begin = format!("{BEGIN}; {PINNED_SETTINGS}");
+            let both = value_flight(&client, &begin, &issued).await.unwrap();
+            assert_eq!(both[0].len(), 2, "the key matched two rows");
+            owner
+                .batch_execute("DELETE FROM ONLY p21d_inherit.base WHERE id = 1")
+                .await
+                .unwrap();
+            let one = value_flight(&client, &begin, &issued).await.unwrap();
+            assert_eq!(one[0].len(), 1);
+            assert_eq!(one[0][0].get(0), Some("heir row"), "another row's value");
+            assert!(
+                !issued.meta.matches(&one[2]),
+                "only the inheritance flag differs"
+            );
+        }
+        let error = reader.load_value(&issued, None).await.unwrap_err();
+        assert!(
+            error.message.contains("inheritance changed"),
+            "{}",
+            error.message
+        );
+
+        // A child created with the key: the same.
+        owner
+            .batch_execute(
+                "INSERT INTO p21d_inherit.base VALUES (1, 'base row');
+                 CREATE TABLE p21d_inherit.later () INHERITS (p21d_inherit.base);
+                 INSERT INTO p21d_inherit.later VALUES (2, 'later row');
+                 GRANT SELECT ON p21d_inherit.later TO rustbase_reader;",
+            )
+            .await
+            .unwrap();
+        let page = reader.load_page(&base, 0).await.unwrap();
+        assert_eq!(
+            (page.row_count(), page.read_only()),
+            (4, Some(ReadOnlyReason::InheritanceParent))
+        );
+        // A child is a table of its own: here without a primary key, as
+        // children do not inherit one.
+        let heir = table_in(&session, "p21d_inherit", "heir").clone();
+        let page = reader.load_page(&heir, 0).await.unwrap();
+        assert_eq!(page.read_only(), Some(ReadOnlyReason::NoPrimaryKey));
+
+        // Every child detached or dropped: identity again.
+        owner
+            .batch_execute(
+                "ALTER TABLE p21d_inherit.heir NO INHERIT p21d_inherit.base;
+                 DROP TABLE p21d_inherit.later;",
+            )
+            .await
+            .unwrap();
+        let page = reader.load_page(&base, 0).await.unwrap();
+        assert_eq!((page.row_count(), page.read_only()), (2, None));
+        assert_eq!(
+            text(load(&session, &page, 0, 1, ValueLimit::Inline).await),
+            "base row"
+        );
+    });
+}
+
+/// Declarative partitioning keeps identity: a partitioned table's primary
+/// key includes the partition key and holds across its partitions.
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn declarative_partitions_keep_identity() {
+    runtime().unwrap().block_on(async {
+        let owner = owner().await;
+        owner
+            .batch_execute(
+                "CREATE SCHEMA p21d_parts;
+                 GRANT USAGE ON SCHEMA p21d_parts TO rustbase_reader;
+                 CREATE TABLE p21d_parts.readings (region text, id int, payload text,
+                     PRIMARY KEY (region, id)) PARTITION BY LIST (region);
+                 CREATE TABLE p21d_parts.readings_east PARTITION OF p21d_parts.readings FOR VALUES IN ('east');
+                 CREATE TABLE p21d_parts.readings_west PARTITION OF p21d_parts.readings FOR VALUES IN ('west');
+                 INSERT INTO p21d_parts.readings VALUES ('east', 1, 'east one'), ('west', 1, 'west one');
+                 GRANT SELECT ON p21d_parts.readings, p21d_parts.readings_east TO rustbase_reader;",
+            )
+            .await
+            .unwrap();
+        let session = connect().await;
+        let parent = table_in(&session, "p21d_parts", "readings").clone();
+        let page = session.reader.load_page(&parent, 0).await.unwrap();
+        assert_eq!((page.row_count(), page.read_only()), (2, None));
+        let keys: Vec<Vec<String>> = (0..2)
+            .map(|row| {
+                let key = page.row_key(row).unwrap();
+                key.parts().iter().map(|part| part.as_str().to_owned()).collect()
+            })
+            .collect();
+        assert_eq!(keys, [["east", "1"], ["west", "1"]]);
+        assert_eq!(text(load(&session, &page, 0, 2, ValueLimit::Inline).await), "east one");
+        assert_eq!(text(load(&session, &page, 1, 2, ValueLimit::Inline).await), "west one");
+        let east = table_in(&session, "p21d_parts", "readings_east").clone();
+        let leaf = session.reader.load_page(&east, 0).await.unwrap();
+        assert_eq!((leaf.row_count(), leaf.read_only()), (1, None));
+        assert_eq!(text(load(&session, &leaf, 0, 2, ValueLimit::Inline).await), "east one");
+
+        // Negative control: the parent's key holds across partitions, which
+        // a traditional parent's does not (above): a second row with a key
+        // already used is refused, from the parent and from a partition.
+        for insert in [
+            "INSERT INTO p21d_parts.readings VALUES ('east', 1, 'again')",
+            "INSERT INTO p21d_parts.readings_east VALUES ('east', 1, 'again')",
+        ] {
+            let error = owner.batch_execute(insert).await.unwrap_err();
+            assert_eq!(error.code().map(|code| code.code()), Some("23505"), "{insert}");
+        }
+        // One row gone after the page was read: missing, never the other.
+        owner
+            .batch_execute("DELETE FROM p21d_parts.readings WHERE region = 'east'")
+            .await
+            .unwrap();
+        assert_eq!(
+            load(&session, &page, 0, 2, ValueLimit::Inline).await.unwrap(),
+            ValueOutcome::Missing
+        );
+        assert_eq!(text(load(&session, &page, 1, 2, ValueLimit::Inline).await), "west one");
     });
 }

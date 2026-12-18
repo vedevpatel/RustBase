@@ -44,6 +44,13 @@ pub(super) fn columns_sql(oid: u32) -> String {
         CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
         WHERE i.indrelid = {oid}::oid AND i.indisprimary AND i.indisvalid
           AND k.position <= i.indnkeyatts
+    ),
+    -- A plain table that other tables inherit from: its primary key does
+    -- not span the children, whose rows it also returns.
+    inheritance AS (
+        SELECT c.relkind = 'r'
+               AND EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhparent = c.oid) AS parent
+        FROM pg_class c WHERE c.oid = {oid}::oid
     )
     SELECT a.attname::text, coalesce(base.typcategory, t.typcategory) = 'N',
            array_position(primary_key.columns, a.attnum),
@@ -57,7 +64,8 @@ pub(super) fn columns_sql(oid: u32) -> String {
                 THEN coalesce(base.typname, t.typname)::text
            END,
            a.attnum, a.atttypid,
-           has_column_privilege(a.attrelid, 'xmin', 'SELECT')
+           has_column_privilege(a.attrelid, 'xmin', 'SELECT'),
+           inheritance.parent
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN LATERAL (
@@ -69,6 +77,7 @@ pub(super) fn columns_sql(oid: u32) -> String {
         SELECT typnamespace, typname, typcategory FROM bases WHERE typbasetype = 0
     ) base ON t.typtype = 'd'
     CROSS JOIN primary_key
+    CROSS JOIN inheritance
     WHERE a.attrelid = {oid}::oid AND a.attnum > 0 AND NOT a.attisdropped
       AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
     ORDER BY a.attnum
@@ -159,6 +168,11 @@ pub(super) struct TableInfo {
     /// Whether the role may read `xmin`, the row version. A role granted
     /// only some columns may not.
     pub versioned: bool,
+    /// A plain table with inheritance children. Its primary key holds only
+    /// for its own rows, while reading it returns the children's too, so
+    /// two rows can have the same key. Declarative partitioning is not
+    /// this: a partitioned table's key holds across its partitions.
+    pub inheritance_parent: bool,
 }
 
 impl TableInfo {
@@ -170,6 +184,7 @@ impl TableInfo {
                 .and_then(|len| len.parse().ok())
                 .unwrap_or(0),
             versioned: first.and_then(|row| row.get(8)) == Some("t"),
+            inheritance_parent: first.and_then(|row| row.get(9)) == Some("t"),
         }
     }
 }
@@ -314,6 +329,8 @@ impl TableMeta {
             Some(ReadOnlyReason::NoPrimaryKey)
         } else if !ordered {
             Some(ReadOnlyReason::KeyNotReadable)
+        } else if table.inheritance_parent {
+            Some(ReadOnlyReason::InheritanceParent)
         } else if !table.versioned {
             Some(ReadOnlyReason::VersionNotReadable)
         } else {
@@ -578,6 +595,7 @@ impl TableMeta {
         let table = TableInfo {
             key_len: 1,
             versioned: true,
+            inheritance_parent: false,
         };
         Self::build(0, "public", "synthetic", Box::new([id]), table).expect("one column")
     }
@@ -730,6 +748,7 @@ mod tests {
         let table = TableInfo {
             key_len,
             versioned: true,
+            inheritance_parent: false,
         };
         TableMeta::build(
             7,
@@ -792,6 +811,7 @@ mod tests {
             TableInfo {
                 key_len: 1,
                 versioned: false,
+                inheritance_parent: false,
             },
         )
         .unwrap();
@@ -829,6 +849,7 @@ mod tests {
         let table = |key_len| TableInfo {
             key_len,
             versioned: true,
+            inheritance_parent: false,
         };
         assert!(cached.matches_infos(table(1), same.iter().copied()));
 
@@ -863,6 +884,14 @@ mod tests {
         let mut retyped_oid = orders();
         retyped_oid[0].type_oid = 20;
         changes.push(("type oid changed, same name", retyped_oid.to_vec(), 1));
+        let inherited = TableInfo {
+            inheritance_parent: true,
+            ..table(1)
+        };
+        assert!(
+            !cached.matches_infos(inherited, orders().iter().copied()),
+            "a child added was not noticed"
+        );
         for (what, infos, key_len) in changes {
             assert!(
                 !cached.matches_infos(table(key_len), infos.iter().copied()),
