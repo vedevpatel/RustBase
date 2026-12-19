@@ -176,15 +176,19 @@ impl Fixture {
 
         // A read in flight goes with the session that started it: nothing is
         // left running, and nothing arrives afterwards.
-        let (first_read, cleared) = self.update(cx, |pane, window, cx| {
-            pane.load_at(wide, 50, window, cx);
+        let (first_read, cleared, stale_draft) = self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let draft = pane.sort_editor.clone().expect("editor on first session");
+            draft.update(cx, |editor, cx| editor.add(window, cx));
+            pane.load_at(pane.selected_table.unwrap(), 50, window, cx);
             let read = pane.reads.active();
             pane.disconnect(cx);
             let cleared = pane.session.is_none()
                 && pane.page.is_none()
                 && pane.selected_table.is_none()
-                && !pane.busy();
-            (read, cleared)
+                && !pane.busy()
+                && !pane.sort_open();
+            (read, cleared, draft)
         })?;
         let first_read = first_read.ok_or("A page read did not start.")?;
         if !cleared {
@@ -240,6 +244,10 @@ impl Fixture {
         // And once it has landed, an old failure must not end the session.
         let unchanged = self.update(cx, |pane, window, cx| {
             let previous = pane.page.as_ref().map(|page| page.grid.entity_id());
+            let navigation = pane.fixture_navigation().0;
+            stale_draft.update(cx, |editor, cx| editor.apply(cx));
+            assert_eq!(pane.fixture_navigation().0, navigation);
+            assert!(pane.applied_view().ordering.keys().is_empty());
             pane.complete_read(
                 first_read,
                 Err(ReadError::disconnected("stale error")),
@@ -1221,6 +1229,20 @@ impl Fixture {
             return Err(format!("Apply left {applied:?}, popover open: {open}."));
         }
 
+        // A rejected sort keeps the exact prior rows, indicators and ordering.
+        self.update(cx, |pane, window, cx| {
+            let before = pane.page.as_ref().unwrap().shown.clone();
+            let announced = pane.view_announcement.clone();
+            pane.view_pending = true;
+            pane.view_pending_announce = true;
+            pane.apply_page(Err(ReadError::columns_changed()), None, window, cx);
+            assert!(Arc::ptr_eq(&pane.page.as_ref().unwrap().shown, &before));
+            assert_eq!(ordering(pane), [(attnum_id, true), (attnum_code, false)]);
+            assert_eq!(pane.view_announcement, announced);
+            assert!(!pane.view_pending && !pane.view_pending_announce);
+            assert!(pane.error.is_some());
+        })?;
+
         // 5. A change asked for during a read is ignored, never queued.
         let ignored = self.update(cx, |pane, window, cx| {
             pane.refresh(window, cx);
@@ -1233,16 +1255,34 @@ impl Fixture {
         }
         self.wait_for(cx, "the refresh", first_is("130")).await?;
 
-        // 6. Another table opens unsorted; coming back restores this sort.
-        self.update(cx, |pane, window, cx| {
-            pane.open_from_catalog(other, None, window, cx)
+        // Leave a changed draft on A. B has a different meaning for attnum 2.
+        let stale = self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let editor = pane.sort_editor.clone().unwrap();
+            editor.update(cx, |editor, cx| editor.toggle_direction(1, window, cx));
+            pane.header_sort(id, false, window, cx);
+            assert_eq!(ordering(pane), [(attnum_id, true), (attnum_code, false)]);
+            pane.open_from_catalog(other, None, window, cx);
+            editor
         })?;
         self.wait_for(cx, "the other table", |pane, _| {
             (!pane.busy() && pane.selected_table == Some(other) && pane.page.is_some())
                 .then_some(())
         })
         .await?;
-        let other_view = self.update(cx, |pane, _, _| ordering(pane))?;
+        let other_view = self.update(cx, |pane, window, cx| {
+            let meta = pane.page.as_ref().unwrap().shown.meta();
+            let stale_column = &stale.read(cx).meta().columns[code];
+            assert_eq!(meta.columns[code].attnum, stale_column.attnum);
+            assert_ne!(meta.columns[code].name, stale_column.name);
+            assert!(!pane.sort_open(), "table switch kept A's draft open");
+            pane.open_sort(window, cx);
+            let fresh = pane.sort_editor.clone().unwrap();
+            stale.update(cx, |editor, cx| editor.apply(cx));
+            assert_eq!(pane.sort_editor.as_ref(), Some(&fresh));
+            pane.close_sort(window, cx);
+            ordering(pane)
+        })?;
         self.update(cx, |pane, window, cx| {
             pane.open_from_catalog(paged, None, window, cx)
         })?;
@@ -1269,6 +1309,46 @@ impl Fixture {
         if cleared != (Vec::new(), 0) {
             return Err(format!("Clear left {cleared:?}."));
         }
+        self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let editor = pane.sort_editor.clone().unwrap();
+            editor.update(cx, |editor, cx| editor.add(window, cx));
+            pane.set_active(false, window, cx);
+            pane.set_active(true, window, cx);
+            editor.update(cx, |editor, cx| editor.apply(cx));
+            assert!(!pane.sort_open());
+            assert!(ordering(pane).is_empty());
+        })?;
+        let keyless = self.update(cx, |pane, _, _| {
+            pane.session
+                .as_ref()
+                .unwrap()
+                .tables
+                .iter()
+                .position(|table| table.label() == "Fidelity.Keyless")
+                .expect("keyless table in fixture")
+        })?;
+        self.update(cx, |pane, window, cx| {
+            pane.open_from_catalog(keyless, None, window, cx)
+        })?;
+        self.wait_for(cx, "unordered keyless preview", |pane, _| {
+            let page = pane.page.as_ref()?;
+            (pane.selected_table == Some(keyless) && !pane.busy() && !page.shown.ordered)
+                .then_some(())
+        })
+        .await?;
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(0, false, window, cx)
+        })?;
+        self.wait_for(cx, "the sorted keyless table", first_is("a"))
+            .await?;
+        self.update(cx, |pane, window, cx| pane.fixture_clear_sort(window, cx))?;
+        self.wait_for(cx, "the keyless ordering announcement", |pane, _| {
+            (pane.view_announcement == "Sorting cleared. Rows have no guaranteed order."
+                && !pane.busy())
+            .then_some(())
+        })
+        .await?;
         Ok(())
     }
 

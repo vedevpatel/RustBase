@@ -226,10 +226,9 @@ pub struct PostgresPane {
     view_announcement: String,
     /// The page that lands next answers a change of sort the person made.
     view_pending_announce: bool,
-    /// The sort popover, built when the first table opens.
+    /// The active table's sort draft, built when its popover opens.
     sort_editor: Option<Entity<sort_editor::SortEditor>>,
     sort_subscription: Option<Subscription>,
-    sort_open: bool,
     /// Where focus was when the popover opened, for Escape to restore.
     sort_opener: Option<FocusHandle>,
 }
@@ -272,7 +271,6 @@ impl PostgresPane {
             view_pending_announce: false,
             sort_editor: None,
             sort_subscription: None,
-            sort_open: false,
             sort_opener: None,
         }
     }
@@ -325,6 +323,7 @@ impl PostgresPane {
         if active {
             self.connect_if_due(window, cx);
         } else {
+            self.discard_sort();
             self.drop_search_state(window, cx);
         }
         cx.notify();
@@ -711,7 +710,9 @@ impl PostgresPane {
         self.views.clear();
         self.view_pending = false;
         self.view_note = None;
-        self.sort_open = false;
+        self.view_pending_announce = false;
+        self.view_announcement.clear();
+        self.discard_sort();
     }
 
     /// Shows the page `ask` names of table `index`: from the cache, by
@@ -728,6 +729,9 @@ impl PostgresPane {
         if self.busy() {
             return;
         }
+        if self.selected_table != Some(index) {
+            self.discard_sort();
+        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -737,6 +741,8 @@ impl PostgresPane {
         let runtime = match connection::runtime() {
             Ok(runtime) => runtime,
             Err(message) => {
+                self.view_pending = false;
+                self.view_pending_announce = false;
                 self.error = Some(message);
                 cx.emit(PaneEvent::PageSettled(None));
                 cx.notify();
@@ -781,12 +787,14 @@ impl PostgresPane {
                             Joined::TimedOut => (Err(deadline.expired()), None),
                             Joined::Answered(answer) => match &*answer {
                                 // The prefetch keeps its own page in the cache.
-                                Ok(page) => (Ok(page.clone()), None),
+                                Ok(page) if request.ask().matches_meta(page.meta()) => {
+                                    (Ok(page.clone()), None)
+                                }
                                 Err(error) if error.reconnect => (Err(error.clone()), None),
                                 // A speculative failure is not this read's: the
                                 // user's request reads the page itself, so an
                                 // error shown is the server's answer to it.
-                                Err(_) => {
+                                _ => {
                                     let _ = this.update(cx, |pane, _| pane.flow.read_after_join());
                                     let result = request.execute_by(runtime, stop, deadline).await;
                                     (result.map(Arc::new), Some(fallback))
@@ -927,19 +935,18 @@ impl PostgresPane {
         let Some(index) = self.selected_table else {
             return false;
         };
+        let Some(page) = &self.page else {
+            return false;
+        };
         if self.busy() || self.session.is_none() {
             return false;
         }
+        let mut ask = PageAsk::new(Target::Open, view);
+        ask.expected_meta = Some(page.shown.meta().clone());
         self.view_pending = true;
         self.view_pending_announce = true;
         self.view_note = None;
-        self.load_page(
-            index,
-            PageAsk::new(Target::Open, view),
-            How::View,
-            window,
-            cx,
-        );
+        self.load_page(index, ask, How::View, window, cx);
         cx.notify();
         true
     }
@@ -978,6 +985,13 @@ impl PostgresPane {
         let Some(page) = &self.page else {
             return;
         };
+        if let Some(editor) = &self.sort_editor {
+            let focus = editor.read(cx).focus_handle().clone();
+            if !focus.contains_focused(window, cx) {
+                window.focus(&focus, cx);
+            }
+            return;
+        }
         if self.busy() {
             return;
         }
@@ -998,75 +1012,87 @@ impl PostgresPane {
         }
     }
 
-    /// Apply from the sort popover. Returns whether the view changed or was
-    /// already shown; the popover stays open when it could not start.
-    pub(in crate::postgres) fn apply_ordering(
+    /// Apply the active editor's draft to the same schema that supplied its columns.
+    fn apply_ordering(
         &mut self,
+        editor: &Entity<sort_editor::SortEditor>,
         keys: Vec<SortKey>,
+        meta: &super::metadata::TableMeta,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = self.applied_view();
-        if view.ordering.keys() == keys.as_slice() {
+        if self.sort_editor.as_ref() != Some(editor) {
+            return;
+        }
+        let Some(page) = self.page.as_ref() else {
+            self.close_sort(window, cx);
+            return;
+        };
+        if !page.shown.meta().same_as(meta) {
             self.close_sort(window, cx);
             return;
         }
+        let view = self.applied_view();
+        let changed = view.ordering.keys() != keys.as_slice();
         let next = ViewRequest {
             ordering: Ordering::by(keys),
             ..view
         };
-        if self.set_view(next, window, cx) {
+        if !changed || self.set_view(next, window, cx) {
             self.close_sort(window, cx);
-        } else if let Some(editor) = &self.sort_editor {
-            editor.update(cx, |editor, cx| {
-                editor.say("Wait for the current read to finish, then apply again.", cx)
+        } else {
+            let editor = editor.downgrade();
+            cx.defer(move |cx| {
+                let _ = editor.update(cx, |editor, cx| {
+                    editor.say("Wait for the current read to finish, then apply again.", cx)
+                });
             });
         }
     }
 
     pub fn sort_open(&self) -> bool {
-        self.sort_open
+        self.sort_editor.is_some()
     }
 
-    /// Opens the sort popover on a draft of the applied sort.
+    /// Each opening has its own editor and subscription. Late events from an
+    /// editor discarded by navigation cannot apply to a later opening.
     pub fn open_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = &self.page else {
             return;
         };
+        if self.sort_open() || self.busy() || self.session.is_none() {
+            return;
+        }
         let meta = page.shown.meta().clone();
         let keys = page.shown.view.ordering.keys().to_vec();
-        let editor = match &self.sort_editor {
-            Some(editor) => {
-                editor.update(cx, |editor, cx| editor.reset(meta, keys, window, cx));
-                editor.clone()
-            }
-            None => {
-                let editor = cx.new(|cx| sort_editor::SortEditor::new(meta, keys, window, cx));
-                self.sort_subscription = Some(cx.subscribe_in(
-                    &editor,
-                    window,
-                    |pane, _, event: &sort_editor::SortEditorEvent, window, cx| match event {
-                        sort_editor::SortEditorEvent::Apply(keys) => {
-                            pane.apply_ordering(keys.clone(), window, cx)
-                        }
-                        sort_editor::SortEditorEvent::Close => pane.close_sort(window, cx),
-                    },
-                ));
-                self.sort_editor = Some(editor.clone());
-                editor
-            }
-        };
+        let editor = cx.new(|cx| sort_editor::SortEditor::new(meta, keys, window, cx));
+        self.sort_subscription = Some(cx.subscribe_in(
+            &editor,
+            window,
+            |pane, editor, event: &sort_editor::SortEditorEvent, window, cx| match event {
+                sort_editor::SortEditorEvent::Apply(keys, meta) => {
+                    pane.apply_ordering(editor, keys.clone(), meta, window, cx)
+                }
+                sort_editor::SortEditorEvent::Close => pane.close_sort(window, cx),
+            },
+        ));
         self.sort_opener = window.focused(cx);
-        self.sort_open = true;
         let focus = editor.read(cx).focus_handle().clone();
+        self.sort_editor = Some(editor);
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    /// Closes the popover, dropping its draft, and gives focus back to where
-    /// it was, or to the grid.
+    /// Remove the editor without moving focus during navigation.
+    fn discard_sort(&mut self) {
+        self.sort_subscription = None;
+        self.sort_editor = None;
+        self.sort_opener = None;
+    }
+
+    /// Restore the opener for Cancel, Escape and Apply.
     pub fn close_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.sort_open) {
+        if !self.sort_open() {
             return;
         }
         let back = self.sort_opener.take().or_else(|| {
@@ -1074,6 +1100,7 @@ impl PostgresPane {
                 .as_ref()
                 .map(|page| page.grid.read(cx).focus_handle(cx))
         });
+        self.discard_sort();
         if let Some(back) = back {
             window.focus(&back, cx);
         }
@@ -1114,6 +1141,27 @@ impl PostgresPane {
     #[cfg(feature = "trace")]
     pub fn fixture_deliver_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_page(Ok(Arc::new(TablePage::synthetic())), None, window, cx);
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_sort_selection(&self, cx: &App) -> Option<(usize, usize, f32)> {
+        self.page.as_ref()?.grid.read(cx).fixture_selection(cx)
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_sort_note(&mut self, cx: &mut Context<Self>) {
+        if let (Some(page), Some(editor)) = (&self.page, &self.sort_editor)
+            && let Some((col, _)) = page
+                .shown
+                .meta()
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| !c.orderable)
+            && let Err(note) = sorting::clicked(&[], page.shown.meta(), col, false)
+        {
+            editor.update(cx, |editor, cx| editor.say(&note.message(), cx));
+        }
     }
 
     /// The open table's grid handle, for checking where focus went.
@@ -1171,6 +1219,8 @@ impl PostgresPane {
     /// the rows already on screen, and let the window give the grid its
     /// focus back.
     fn read_stopped(&mut self, kind: ReadKind, cx: &mut Context<Self>) {
+        self.view_pending = false;
+        self.view_pending_announce = false;
         self.outcome = Some(kind);
         let grid = self
             .page
@@ -1206,16 +1256,23 @@ impl PostgresPane {
         cx: &mut Context<Self>,
     ) {
         self.view_pending = false;
+        let announce = std::mem::take(&mut self.view_pending_announce);
         match result {
             Ok(page) => {
                 crate::metrics::mark("postgres page ready");
                 self.view_note = None;
-                self.view_announcement = if self.view_pending_announce {
-                    sorting::announcement(page.view.ordering.keys(), page.meta())
+                if self
+                    .sort_editor
+                    .as_ref()
+                    .is_some_and(|editor| !page.meta().same_as(editor.read(cx).meta()))
+                {
+                    self.close_sort(window, cx);
+                }
+                self.view_announcement = if announce {
+                    sorting::announcement(page.view.ordering.keys(), page.meta(), page.ordered)
                 } else {
                     String::new()
                 };
-                self.view_pending_announce = false;
                 if let Some(key) = self.selected_table.and_then(|index| self.table_key(index)) {
                     if page.view == ViewRequest::default() {
                         self.views.remove(&key);
@@ -1458,6 +1515,21 @@ impl PostgresPane {
             .child(div().flex_1().min_w_0().child(card))
     }
 
+    fn sort_overlay(editor: Entity<sort_editor::SortEditor>) -> impl IntoElement {
+        deferred(
+            h_flex()
+                .absolute()
+                .top(px(space::S))
+                .bottom(px(space::S))
+                .left(px(space::M))
+                .right(px(space::M))
+                .items_start()
+                .justify_end()
+                .child(editor),
+        )
+        .with_priority(1)
+    }
+
     /// The work area of a live session: the open table, or a state that says
     /// why there is none. The table list, its path, paging and connection
     /// details belong to the window around it (see `catalog` and `status`).
@@ -1468,7 +1540,7 @@ impl PostgresPane {
             // The read worked and the table has nothing to show. Not a failure.
             Some(page) if page.paging.rows() == 0 => {
                 let (title, detail) = page.paging.empty_reason();
-                notice(
+                let notice = notice(
                     quiet(IconName::Table),
                     title,
                     detail,
@@ -1479,14 +1551,20 @@ impl PostgresPane {
                         .on_click(cx.listener(|pane, _, window, cx| pane.refresh(window, cx))),
                     cx,
                 )
-                .flex_1()
-                .into_any_element()
+                .flex_1();
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(notice)
+                    .children(self.sort_editor.clone().map(Self::sort_overlay))
+                    .into_any_element()
             }
             Some(page) => {
                 // A change of view keeps the old rows on screen, dimmed,
                 // until the new first page lands.
                 let pending = self.view_pending && self.busy();
-                let sorting = self.sort_open.then(|| self.sort_editor.clone()).flatten();
+                let sorting = self.sort_editor.clone();
                 div()
                     .relative()
                     .flex_1()
@@ -1522,25 +1600,7 @@ impl PostgresPane {
                                 ),
                         )
                     })
-                    .when_some(sorting, |area, editor| {
-                        area.child(
-                            deferred(
-                                div()
-                                    .absolute()
-                                    .top(px(space::S))
-                                    .right(px(space::M))
-                                    .occlude()
-                                    .p(px(space::M))
-                                    .rounded(px(size::RADIUS))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.popover)
-                                    .shadow_md()
-                                    .child(editor),
-                            )
-                            .with_priority(1),
-                        )
-                    })
+                    .children(sorting.map(Self::sort_overlay))
                     .into_any_element()
             }
             None if self.reads.is_stopping() => notice(
@@ -1690,13 +1750,42 @@ impl PostgresPane {
         self.load_page(index, ask, How::Open, window, cx);
     }
 
-    /// Adds a sort row and flips the first row's NULLS placement in the open
-    /// popover, as a person would, for the sort gallery.
+    #[cfg(feature = "trace")]
+    pub fn fixture_clear_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(ViewRequest::default(), window, cx);
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_sort_draft_column(&self, cx: &App) -> Option<i16> {
+        self.sort_editor
+            .as_ref()?
+            .read(cx)
+            .draft()
+            .first()
+            .map(|key| key.attnum)
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_add_sort_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.sort_editor {
+            editor.update(cx, |editor, cx| editor.add(window, cx));
+        }
+    }
+
+    #[cfg(feature = "trace")]
+    pub fn fixture_sort_reads(&self) -> (u64, u64) {
+        let nav = self.flow.navigation();
+        (nav.reads, nav.prefetches)
+    }
+
+    /// Fills the draft and changes its first NULL placement for the sort gallery.
     #[cfg(feature = "trace")]
     pub fn fixture_draft_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = self.sort_editor.clone() {
             editor.update(cx, |editor, cx| {
-                editor.add(window, cx);
+                for _ in editor.draft().len()..super::keyset::MAX_SORT_KEYS {
+                    editor.add(window, cx);
+                }
                 editor.toggle_nulls(0, cx);
             });
         }
@@ -1888,7 +1977,7 @@ impl PostgresPane {
         let stopping = self.reads.is_stopping();
         let view = self.page.as_ref().map(|page| ViewStatus {
             sorted: page.shown.view.ordering.keys().len(),
-            open: self.sort_open,
+            open: self.sort_open(),
             can_edit: !busy && self.session.is_some(),
         });
         Status {
@@ -2007,6 +2096,15 @@ impl Render for PostgresPane {
                 format!("project|{id}|{tables}")
             });
         }
+        #[cfg(feature = "trace")]
+        crate::metrics::drawn(|| {
+            format!(
+                "sort-pane|{}|{}|{}",
+                self.sort_open(),
+                self.view_pending,
+                self.applied_view().ordering.keys().len()
+            )
+        });
         let content = match &self.session {
             Some(_) => self.render_session(cx).into_any_element(),
             None => self.render_not_connected(cx).into_any_element(),

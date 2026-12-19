@@ -8,13 +8,16 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+#[cfg(feature = "trace")]
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::theme::{space, text};
+use crate::theme::{size, space, text};
 use crate::ui::icon;
 
 use super::super::keyset::{MAX_SORT_KEYS, SortKey};
@@ -50,7 +53,7 @@ type Columns = SearchableVec<ColumnItem>;
 
 pub(in crate::postgres) enum SortEditorEvent {
     /// Apply this ordering to the view.
-    Apply(Vec<SortKey>),
+    Apply(Vec<SortKey>, Arc<TableMeta>),
     /// Leave without applying.
     Close,
 }
@@ -59,7 +62,6 @@ impl EventEmitter<SortEditorEvent> for SortEditor {}
 
 pub(in crate::postgres) struct SortEditor {
     meta: Arc<TableMeta>,
-    applied: Vec<SortKey>,
     draft: Vec<SortKey>,
     selects: Vec<Entity<SelectState<Columns>>>,
     subscriptions: Vec<Subscription>,
@@ -76,8 +78,7 @@ impl SortEditor {
     ) -> Self {
         let mut editor = Self {
             meta,
-            draft: applied.clone(),
-            applied,
+            draft: applied,
             selects: Vec::new(),
             subscriptions: Vec::new(),
             note: None,
@@ -87,20 +88,8 @@ impl SortEditor {
         editor
     }
 
-    /// Starts a draft from `applied`, for the table now open.
-    pub(in crate::postgres) fn reset(
-        &mut self,
-        meta: Arc<TableMeta>,
-        applied: Vec<SortKey>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.meta = meta;
-        self.draft = applied.clone();
-        self.applied = applied;
-        self.note = None;
-        self.rebuild(window, cx);
-        cx.notify();
+    pub(in crate::postgres) fn meta(&self) -> &TableMeta {
+        &self.meta
     }
 
     pub(in crate::postgres) fn focus_handle(&self) -> &FocusHandle {
@@ -238,7 +227,10 @@ impl SortEditor {
     }
 
     pub(in crate::postgres) fn apply(&mut self, cx: &mut Context<Self>) {
-        cx.emit(SortEditorEvent::Apply(self.draft.clone()));
+        cx.emit(SortEditorEvent::Apply(
+            self.draft.clone(),
+            self.meta.clone(),
+        ));
     }
 
     pub(in crate::postgres) fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -247,13 +239,16 @@ impl SortEditor {
 
     fn row(&self, row: usize, key: SortKey, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let name = self
+        let column = self
             .meta
             .columns
             .iter()
-            .find(|column| column.attnum == key.attnum)
-            .map_or("column", |column| column.name.as_str())
-            .to_owned();
+            .find(|column| column.attnum == key.attnum);
+        let name = column.map_or("column", |column| column.name.as_str());
+        let label = column.map_or_else(
+            || name.to_owned(),
+            |column| format!("{name} ({})", column.type_name),
+        );
         let direction = if key.descending {
             "Descending"
         } else {
@@ -265,7 +260,12 @@ impl SortEditor {
             "Nulls last"
         };
         let select = self.selects.get(row).cloned();
-        h_flex()
+        let line = h_flex();
+        #[cfg(feature = "trace")]
+        let line = line.when_some(crate::app::sort_probe("row", row), |line, probe| {
+            line.on_prepaint(probe)
+        });
+        line.flex_shrink_0()
             .gap(px(space::S))
             .items_center()
             .child(
@@ -277,12 +277,30 @@ impl SortEditor {
             )
             .when_some(select, |line, select| {
                 line.child(
-                    div().w(px(190.)).child(
+                    {
+                        let picker = div()
+                            .id(("sort-picker", row))
+                            .relative()
+                            .min_w_0()
+                            .flex_1()
+                            .tooltip({
+                                let label = label.clone();
+                                move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+                            });
+                        #[cfg(feature = "trace")]
+                        let picker = picker
+                            .when_some(crate::app::sort_probe("picker", row), |picker, probe| {
+                                picker.on_prepaint(probe)
+                            });
+                        picker
+                    }
+                    .child(
                         Select::new(&select)
                             .id(("sort-column", row))
-                            .accessibility_label(format!("Sort column {}", row + 1))
+                            .accessibility_label(format!("Sort column {}: {label}", row + 1))
                             .search_placeholder("Find a column")
-                            .menu_width(px(260.)),
+                            .w_full()
+                            .menu_width(px(300.)),
                     ),
                 )
             })
@@ -343,14 +361,39 @@ impl Render for SortEditor {
             .enumerate()
             .map(|(row, key)| self.row(row, key, cx).into_any_element())
             .collect();
+        #[cfg(feature = "trace")]
+        crate::metrics::drawn(|| format!("sort-editor|{}", rows.len()));
         let empty = rows.is_empty();
-        v_flex()
+        let panel = v_flex().relative();
+        let body = v_flex().relative();
+        let footer = h_flex().relative();
+        #[cfg(feature = "trace")]
+        let (panel, body, footer) = (
+            panel.when_some(crate::app::sort_probe("popover", 0), |element, probe| {
+                element.on_prepaint(probe)
+            }),
+            body.when_some(crate::app::sort_probe("body", 0), |element, probe| {
+                element.on_prepaint(probe)
+            }),
+            footer.when_some(crate::app::sort_probe("footer", 0), |element, probe| {
+                element.on_prepaint(probe)
+            }),
+        );
+        panel
             .id("sort-editor")
             .track_focus(&self.focus)
             .key_context("SortEditor")
             .gap(px(space::S))
-            .w(px(520.))
+            .w(px(570.))
             .max_w_full()
+            .max_h_full()
+            .occlude()
+            .p(px(space::M))
+            .rounded(px(size::RADIUS))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {
@@ -368,6 +411,7 @@ impl Render for SortEditor {
             }))
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .child(
                         div()
@@ -385,25 +429,32 @@ impl Render for SortEditor {
                             .on_click(cx.listener(|this, _, window, cx| this.clear(window, cx))),
                     ),
             )
-            .children(rows)
-            .when(empty, |editor| {
-                editor.child(
-                    div()
-                        .text_size(px(text::META))
-                        .text_color(theme.muted_foreground)
-                        .child("Not sorted. Rows follow the primary key."),
-                )
-            })
-            .when_some(self.note.clone(), |editor, note| {
-                editor.child(
-                    div()
-                        .text_size(px(text::META))
-                        .text_color(theme.danger)
-                        .child(note),
-                )
-            })
             .child(
-                h_flex()
+                body.id("sort-rows")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(space::S))
+                    .children(rows)
+                    .when(empty, |body| {
+                        body.child(
+                            div()
+                                .text_size(px(text::META))
+                                .text_color(theme.muted_foreground)
+                                .child(sorting::default_order(self.meta.ordered)),
+                        )
+                    })
+                    .when_some(self.note.clone(), |body, note| {
+                        body.child(
+                            div()
+                                .text_size(px(text::META))
+                                .text_color(theme.danger)
+                                .child(note),
+                        )
+                    }),
+            )
+            .child(
+                footer
+                    .flex_shrink_0()
                     .gap(px(space::S))
                     .items_center()
                     .pt(px(space::S))

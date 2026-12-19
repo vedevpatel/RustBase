@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
+#[cfg(feature = "trace")]
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -196,7 +198,12 @@ impl TableDelegate for GridDelegate {
         let label = self.header_label(col);
         let mark = self.source.sort_mark(col);
         let on_sort = self.on_sort.clone();
-        h_flex()
+        let header = h_flex().relative();
+        #[cfg(feature = "trace")]
+        let header = header.when_some(crate::app::sort_probe("header", col), |header, probe| {
+            header.on_prepaint(probe)
+        });
+        header
             .id(("column-title", col))
             .size_full()
             .min_w_0()
@@ -267,8 +274,15 @@ impl TableDelegate for GridDelegate {
         if cell.is_preview() && !shown.ends_with('…') {
             shown.push('…');
         }
-        div()
-            .size_full()
+        let cell = div().relative();
+        #[cfg(feature = "trace")]
+        let cell = cell.when_some(
+            (col == 0 && row == 2)
+                .then(|| crate::app::sort_probe("cell", 0))
+                .flatten(),
+            |cell, probe| cell.on_prepaint(probe),
+        );
+        cell.size_full()
             .px(px(space::S))
             .border_r_1()
             .border_color(cx.theme().border)

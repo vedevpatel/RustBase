@@ -108,10 +108,18 @@ pub fn mark(keys: &[SortKey], attnum: i16) -> Option<SortMark> {
     })
 }
 
+pub fn default_order(primary_key_order: bool) -> &'static str {
+    if primary_key_order {
+        "Rows follow the primary key."
+    } else {
+        "Rows have no guaranteed order."
+    }
+}
+
 /// What a screen reader hears after the sort changes.
-pub fn announcement(keys: &[SortKey], meta: &TableMeta) -> String {
+pub fn announcement(keys: &[SortKey], meta: &TableMeta, ordered: bool) -> String {
     if keys.is_empty() {
-        return "Sorting cleared. Rows are in primary key order.".into();
+        return format!("Sorting cleared. {}", default_order(ordered));
     }
     let parts: Vec<String> = keys
         .iter()
@@ -257,12 +265,16 @@ mod tests {
         );
         assert_eq!(mark(&keys[..1], NAME).unwrap().spoken(), "sorted ascending");
         assert_eq!(
-            announcement(&keys, &meta),
+            announcement(&keys, &meta, true),
             "Sorted by name ascending, then total descending."
         );
         assert_eq!(
-            announcement(&[], &meta),
-            "Sorting cleared. Rows are in primary key order."
+            announcement(&[], &meta, true),
+            "Sorting cleared. Rows follow the primary key."
+        );
+        assert_eq!(
+            announcement(&[], &meta, false),
+            "Sorting cleared. Rows have no guaranteed order."
         );
     }
 

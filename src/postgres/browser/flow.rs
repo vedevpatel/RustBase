@@ -229,7 +229,7 @@ impl<H> PageFlow<H> {
                     cached.page.meta().same_as(meta) && key.valid_under(connection, meta)
                 })
             });
-            if let Some(page) = hit {
+            if let Some(page) = hit.filter(|cached| ask.matches_meta(cached.page.meta())) {
                 self.navigation.cache_hits += 1;
                 return Route::Hit(page);
             }

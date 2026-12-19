@@ -256,15 +256,64 @@ impl Fixture {
         self.online(billing, cx).await?;
         let _ = analytics;
 
+        if std::env::var_os("RUSTBASE_UNSORTED_SMOKE").is_some() {
+            self.resize(1280., 800., cx).await?;
+            let pane = self.pane_entity(billing, cx)?;
+            self.update(cx, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.fixture_open_table("app", "orders", window, cx)
+                });
+            })?;
+            self.frames(15, cx).await;
+            let mut seed = 42_u32;
+            for i in 0..24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                cx.background_executor()
+                    .timer(Duration::from_millis(u64::from(70 + seed % 151)))
+                    .await;
+                self.update(cx, |_, window, cx| {
+                    let size = window.viewport_size();
+                    let delta = if i < 12 { -36. } else { 36. };
+                    crate::metrics::mark("unsorted-grid input");
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(size.width * 0.7, size.height * 0.5),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                            touch_phase: TouchPhase::Moved,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                })?;
+            }
+            return Ok(0);
+        }
+
+        let sort_gallery = std::env::var_os("RUSTBASE_GALLERY_SORT").is_some();
+        if sort_gallery {
+            super::sort::enable_probes();
+        }
+        if std::env::var_os("RUSTBASE_SORT_SMOKE").is_some() {
+            super::sort::enable_probes();
+            self.sort_smoke(&self.pane_entity(billing, cx)?, cx).await?;
+            return Ok(0);
+        }
         let mut count = 0;
-        for (width, height, tag) in [(1280., 800., "1280"), (900., 600., "900")] {
+        let sizes = [
+            (1280., 800., "1280"),
+            (900., 600., "900"),
+            (720., 480., "720"),
+        ];
+        for &(width, height, tag) in &sizes[..if sort_gallery { 3 } else { 2 }] {
             self.resize(width, height, cx).await?;
             self.update(cx, |view, window, cx| {
                 view.fixture_open_project(billing, window, cx);
                 view.close_drawer(window, cx);
                 window.focus(&view.focus, cx);
             })?;
-            let drawer = tag == "900";
+            let drawer = tag != "1280";
             let open_sidebar = async |me: &Fixture, cx: &mut AsyncApp| -> Result<(), String> {
                 if drawer {
                     let open =
@@ -291,7 +340,16 @@ impl Fixture {
                 pane.fixture_open_table("app", "orders", window, cx)
             })?;
             self.frames(15, cx).await;
-            if std::env::var_os("RUSTBASE_GALLERY_SORT").is_some() {
+            if sort_gallery {
+                if self.read(cx, |_, _, cx| {
+                    pane.read(cx)
+                        .status()
+                        .view
+                        .is_some_and(|view| view.sorted > 0)
+                })? {
+                    act(cx, &|pane, window, cx| pane.fixture_clear_sort(window, cx))?;
+                    self.frames(4, cx).await;
+                }
                 count += self
                     .sort_gallery(&dir, tag, drawer, pane.clone(), cx)
                     .await?;
@@ -383,6 +441,8 @@ impl Fixture {
         pane: Entity<PostgresPane>,
         cx: &mut AsyncApp,
     ) -> Result<usize, String> {
+        use super::sort::{fully_visible, probe};
+
         let mut count = 0;
         let act =
             |cx: &mut AsyncApp,
@@ -402,47 +462,219 @@ impl Fixture {
                 self.update(cx, |view, window, cx| view.toggle_sidebar(window, cx))?;
             }
         }
-        self.update(cx, |view, window, cx| window.focus(&view.focus, cx))?;
+        let state = |cx: &mut AsyncApp| {
+            self.read(cx, |_, window, cx| {
+                let pane = pane.read(cx);
+                let status = pane.status().view.unwrap();
+                let focus = pane
+                    .fixture_grid_focus(cx)
+                    .is_some_and(|f| f.contains_focused(window, cx));
+                (
+                    status.sorted,
+                    status.open,
+                    focus,
+                    pane.fixture_sort_selection(cx),
+                )
+            })
+        };
+
+        // The global shortcut must leave S available to another real text input.
+        self.update(cx, |view, window, cx| view.focus_catalog_search(window, cx))?;
+        self.frames(2, cx).await;
+        self.sort_key("s", cx)?;
+        self.frames(2, cx).await;
+        check(
+            !state(cx)?.1
+                && self.read(cx, |_, _, cx| pane.read(cx).fixture_search_value(cx) == "s")?,
+            "S did not reach catalog search or opened the sort popover",
+        )?;
+        act(cx, &|pane, window, cx| pane.clear_search(window, cx))?;
+        self.update(cx, |view, window, cx| view.close_drawer(window, cx))?;
+        act(cx, &|pane, window, cx| {
+            window.focus(&pane.fixture_grid_focus(cx).unwrap(), cx)
+        })?;
         self.shot(dir, &format!("{tag}-s01-default"), cx).await?;
         count += 1;
 
-        // The popover opens empty, with one row to fill.
-        act(cx, &|pane, window, cx| pane.open_sort(window, cx))?;
+        self.sort_key("s", cx)?;
         self.shot(dir, &format!("{tag}-s02-popover-open"), cx)
             .await?;
         count += 1;
+        check(state(cx)?.1, "S from the grid did not open the editor")?;
+        // The header sits outside the popover. A real click cannot edit the applied sort.
+        let header = probe("header", 0)?;
+        self.sort_click(point(header.left() + px(20.), header.center().y), false, cx)?;
+        self.frames(1, cx).await;
+        check(
+            state(cx)?.0 == 0 && state(cx)?.1,
+            "header click superseded an active sort draft",
+        )?;
+        // Restore editor focus in case the header click changed it.
+        self.sort_key("escape", cx)?;
+        self.frames(1, cx).await;
+        check(
+            state(cx)?.2 && !state(cx)?.1,
+            "Escape did not dismiss and restore grid focus",
+        )?;
 
-        // Header clicks: one column, then a secondary one.
-        act(cx, &|pane, window, cx| pane.close_sort(window, cx))?;
-        act(cx, &|pane, window, cx| {
-            pane.header_sort(4, false, window, cx)
+        let header = probe("header", 0)?;
+        let cell = probe("cell", 0)?.center();
+        self.sort_click(cell, false, cx)?;
+        self.frames(1, cx).await;
+        let (_, _, _, selection) = state(cx)?;
+        let selection = selection.ok_or_else(|| {
+            format!("native click at {cell:?} did not select a cell, header {header:?}")
         })?;
+        check(
+            selection.0 == 2 && selection.1 == 0,
+            "native click selected the wrong cell",
+        )?;
+        let edge = point(probe("cell", 0)?.right() - px(2.), header.center().y);
+        self.sort_pointer(edge, edge + point(px(50.), px(0.)), false, cx)?;
+        self.frames(2, cx).await;
+        let (sorted, _, _, resized) = state(cx)?;
+        let resized = resized.ok_or("resize lost the cell selection")?;
+        check(
+            sorted == 0 && resized.2 > selection.2,
+            &format!(
+                "resize from {edge:?} changed selection {selection:?} to {resized:?}, sort count {sorted}"
+            ),
+        )?;
+
+        let header = probe("header", 0)?;
+        self.sort_click(header.center(), false, cx)?;
         settle(self, cx).await;
-        act(cx, &|pane, window, cx| {
-            pane.header_sort(3, true, window, cx)
-        })?;
+        let after = state(cx)?;
+        check(
+            after.0 == 1 && after.2 && after.3 == Some(resized),
+            "sorting lost selection, focus, or resized width",
+        )?;
+        let second = probe("header", 1)?;
+        self.sort_click(second.center(), true, cx)?;
         settle(self, cx).await;
-        // A second click on total flips it to descending.
-        act(cx, &|pane, window, cx| {
-            pane.header_sort(3, true, window, cx)
-        })?;
-        settle(self, cx).await;
+        check(
+            state(cx)?.0 == 2,
+            "native Shift-click did not append a sort key",
+        )?;
         self.shot(dir, &format!("{tag}-s03-active-indicators"), cx)
             .await?;
         count += 1;
 
-        // The popover over the sort in place.
-        act(cx, &|pane, window, cx| pane.open_sort(window, cx))?;
-        self.shot(dir, &format!("{tag}-s04-popover-two-columns"), cx)
+        self.sort_key("s", cx)?;
+        self.frames(2, cx).await;
+        self.sort_click(probe("picker", 0)?.center(), false, cx)?;
+        self.frames(2, cx).await;
+        self.sort_key("s", cx)?;
+        self.frames(2, cx).await;
+        check(
+            state(cx)?.1 && state(cx)?.0 == 2,
+            "typing S in the picker changed the applied view",
+        )?;
+        self.sort_key("escape", cx)?;
+        self.frames(1, cx).await;
+        check(
+            state(cx)?.1,
+            "Escape in the picker dismissed the sort editor",
+        )?;
+        self.sort_key("escape", cx)?;
+        self.frames(1, cx).await;
+        // Select returns focus to its trigger. If it consumed Escape there too,
+        // a second Escape still needs to reach the editor.
+        if state(cx)?.1 {
+            self.sort_key("escape", cx)?;
+            self.frames(1, cx).await;
+        }
+        check(
+            !state(cx)?.1 && state(cx)?.2,
+            "Escape from picker did not restore the grid",
+        )?;
+
+        self.sort_key("s", cx)?;
+        act(cx, &|pane, window, cx| pane.fixture_draft_sort(window, cx))?;
+        self.shot(dir, &format!("{tag}-s04-eight-columns"), cx)
             .await?;
+        count += 1;
+        let mut reachable = [false; 8];
+        for _ in 0..9 {
+            check(fully_visible("footer", 0), "sort footer was clipped")?;
+            for (row, visible) in reachable.iter_mut().enumerate() {
+                *visible |= fully_visible("row", row);
+            }
+            if reachable.iter().all(|row| *row) {
+                break;
+            }
+            self.scroll_sort(probe("body", 0)?.center(), -48., cx)?;
+            self.frames(1, cx).await;
+        }
+        check(
+            reachable.iter().all(|row| *row),
+            &format!("unreachable sort rows at {tag}: {reachable:?}"),
+        )?;
+        act(cx, &|pane, _, cx| pane.fixture_sort_note(cx))?;
+        self.scroll_sort(probe("body", 0)?.center(), -360., cx)?;
+        self.shot(
+            dir,
+            &format!("{tag}-s05-long-column-type-and-validation"),
+            cx,
+        )
+        .await?;
         count += 1;
 
-        // The same, with a third column added, a NULLS choice changed.
-        act(cx, &|pane, window, cx| pane.fixture_draft_sort(window, cx))?;
-        self.shot(dir, &format!("{tag}-s05-popover-draft"), cx)
-            .await?;
-        count += 1;
-        act(cx, &|pane, window, cx| pane.close_sort(window, cx))?;
-        Ok(count)
+        self.sort_key("enter", cx)?;
+        settle(self, cx).await;
+        check(
+            state(cx)?.0 == 8 && !state(cx)?.1 && state(cx)?.2,
+            "native Enter did not apply eight sort keys and restore focus",
+        )?;
+        eprintln!("sort native interaction and eight-row layout passed at {tag}");
+        self.capture_sort_loading(dir, tag, &pane, cx).await?;
+        if tag == "720" {
+            super::sort::enable_probes();
+            act(cx, &|pane, window, cx| {
+                pane.fixture_open_table("app", "customers", window, cx)
+            })?;
+            self.frames(3, cx).await;
+            self.update(cx, |view, window, cx| window.focus(&view.focus, cx))?;
+            self.frames(1, cx).await;
+            self.sort_key("s", cx)?;
+            self.frames(2, cx).await;
+            check(
+                fully_visible("footer", 0),
+                "the sort editor was hidden on an empty table",
+            )?;
+            self.sort_key("escape", cx)?;
+        }
+        Ok(count + 1)
+    }
+
+    async fn capture_sort_loading(
+        &self,
+        dir: &Path,
+        tag: &str,
+        pane: &Entity<PostgresPane>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        let name = format!("slow_sort_{tag}");
+        let act = |cx: &mut AsyncApp, action: &dyn Fn(&mut PostgresPane, &mut Window, &mut Context<PostgresPane>)| {
+            cx.update_window(self.window, |_, window, cx| {
+                pane.update(cx, |pane, cx| action(pane, window, cx));
+            })
+            .map_err(|_| "the gallery window closed".to_owned())
+        };
+        act(cx, &|pane, window, cx| {
+            pane.fixture_open_table("app", &name, window, cx)
+        })?;
+        self.frames(26, cx).await;
+        act(cx, &|pane, window, cx| {
+            pane.header_sort(1, false, window, cx);
+        })?;
+        self.frames(2, cx).await;
+        check(
+            self.read(cx, |_, _, cx| pane.read(cx).status().reading)?,
+            "slow sort was not pending during capture",
+        )?;
+        capture_window(&dir.join(format!("{tag}-s06-loading.png")))?;
+        self.frames(26, cx).await;
+        Ok(())
     }
 }

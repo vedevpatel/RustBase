@@ -41,7 +41,7 @@ pub use fixture::{
 };
 
 #[cfg(feature = "trace")]
-pub(crate) use fixture::capture_window;
+pub(crate) use fixture::{capture_window, sort_probe};
 
 const CONTEXT: &str = "RustBase";
 /// The key context of the sidebar drawer, so Escape closes it.

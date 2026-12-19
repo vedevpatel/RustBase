@@ -5,15 +5,21 @@ CREATE SCHEMA analytics;
 CREATE SCHEMA "reports.v2";
 CREATE SCHEMA données;
 
+CREATE DOMAIN app.extended_currency_precision_for_international_invoices AS numeric;
+CREATE DOMAIN app.extended_json_fulfillment_configuration_metadata AS json;
+
 CREATE TABLE app.orders (
     id bigint PRIMARY KEY,
     customer text NOT NULL,
     user_id uuid NOT NULL,
     total numeric(12, 2) NOT NULL,
     status text NOT NULL,
-    created_at timestamptz NOT NULL
+    created_at timestamptz NOT NULL,
+    customer_lifetime_value_materialized_snapshot_2026_q4 app.extended_currency_precision_for_international_invoices,
+    fulfilled boolean,
+    current_fulfillment_configuration_with_an_extended_identifier app.extended_json_fulfillment_configuration_metadata
 );
-INSERT INTO app.orders
+INSERT INTO app.orders (id, customer, user_id, total, status, created_at)
 SELECT i,
        (ARRAY['Northwind', 'Contoso', 'Fabrikam', 'Initech', 'Hooli', 'Umbrella'])[1 + i % 6],
        md5('user' || (i % 40))::uuid,
@@ -51,6 +57,29 @@ CREATE TABLE "reports.v2".summary (id int PRIMARY KEY, label text);
 CREATE TABLE "reports.v2"."orders.by.week" (week date PRIMARY KEY, total numeric);
 CREATE TABLE données.écoles (id int PRIMARY KEY, nom text);
 CREATE TABLE données."élèves" (id int PRIMARY KEY, nom text);
+
+CREATE FUNCTION app.pause_sort() RETURNS boolean LANGUAGE sql VOLATILE
+AS $$ SELECT true FROM pg_sleep(0.35) $$;
+DO $slow$
+DECLARE
+    suffix text;
+BEGIN
+    FOREACH suffix IN ARRAY ARRAY['1280', '900', '720'] LOOP
+        EXECUTE format('CREATE TABLE app.slow_sort_%s AS SELECT id, total FROM app.orders ORDER BY id LIMIT 3', suffix);
+        EXECUTE format('ALTER TABLE app.slow_sort_%s ADD PRIMARY KEY (id)', suffix);
+        EXECUTE format('ALTER TABLE app.slow_sort_%s ENABLE ROW LEVEL SECURITY', suffix);
+        EXECUTE format('CREATE POLICY slow_sort_read ON app.slow_sort_%s FOR SELECT TO rustbase_reader USING (app.pause_sort())', suffix);
+    END LOOP;
+END
+$slow$;
+
+DO $wide$
+BEGIN
+    EXECUTE 'CREATE TABLE app.sort_wide (id integer PRIMARY KEY, ' ||
+        (SELECT string_agg(format('sort_field_%s integer', n), ',') FROM generate_series(1, 498) n) || ', z_unique_match integer)';
+END
+$wide$;
+INSERT INTO app.sort_wide (id) VALUES (1), (2), (3);
 
 GRANT USAGE ON SCHEMA app, analytics, public, "reports.v2", données TO rustbase_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA app, analytics, public, "reports.v2", données TO rustbase_reader;
