@@ -49,6 +49,32 @@ pub enum Cell {
 
 /// Where the grid gets its rows. Implementations produce a cell only when the
 /// grid asks for it, so rows outside the viewport are never materialized.
+/// Where a column stands in the view's sort, for its header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortMark {
+    pub descending: bool,
+    /// 1-based priority among the sorted columns.
+    pub priority: usize,
+    /// How many columns are sorted.
+    pub of: usize,
+}
+
+impl SortMark {
+    /// Read aloud with the column's name.
+    pub fn spoken(self) -> String {
+        let direction = if self.descending {
+            "descending"
+        } else {
+            "ascending"
+        };
+        if self.of > 1 {
+            format!("sorted {direction}, {} of {}", self.priority, self.of)
+        } else {
+            format!("sorted {direction}")
+        }
+    }
+}
+
 pub trait GridSource: 'static {
     fn row_count(&self) -> usize;
     fn column_count(&self) -> usize;
@@ -60,6 +86,10 @@ pub trait GridSource: 'static {
     }
     fn row_offset(&self) -> usize {
         0
+    }
+    /// The column's place in the view's sort, if it is sorted.
+    fn sort_mark(&self, _col: usize) -> Option<SortMark> {
+        None
     }
     /// Whether rows have absolute numbers (`row_offset` + row + 1). A page
     /// whose place in the table is unknown has none: its gutter is blank,

@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable as _;
+use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
@@ -41,7 +41,7 @@ pub use fixture::{
 };
 
 #[cfg(feature = "trace")]
-pub(crate) use fixture::capture_window;
+pub(crate) use fixture::{capture_window, sort_probe};
 
 const CONTEXT: &str = "RustBase";
 /// The key context of the sidebar drawer, so Escape closes it.
@@ -58,6 +58,7 @@ gpui_kit::actions!(
         ConnectPostgres,
         CloseDrawer,
         FocusCatalogSearch,
+        OpenSort,
     ]
 );
 
@@ -81,6 +82,13 @@ pub fn bind_keys(cx: &mut App) {
         // `/` focuses the table search, but never while any text field has
         // focus: there it is just a character.
         KeyBinding::new("/", FocusCatalogSearch, Some("RustBase && !Input")),
+        // `S` opens the sort popover under the same rule, and not while the
+        // popover or one of its menus already has focus.
+        KeyBinding::new(
+            "s",
+            OpenSort,
+            Some("RustBase && !Input && !SortEditor && !PopupMenu"),
+        ),
         KeyBinding::new("escape", CloseDrawer, Some(DRAWER_CONTEXT)),
         // The switcher treats these as its own Up and Down.
         KeyBinding::new(
@@ -1188,6 +1196,40 @@ impl RustBase {
                 .accessibility_label(label)
                 .child(button_text(label))
         };
+        let sort = status.view.as_ref().map(|view| {
+            let pane = pane.clone();
+            let label = match view.sorted {
+                0 => "Sort".to_owned(),
+                n => format!("Sort · {n}"),
+            };
+            let spoken = match view.sorted {
+                0 => "Sort, no columns sorted".to_owned(),
+                1 => "Sort, 1 column sorted".to_owned(),
+                n => format!("Sort, {n} columns sorted"),
+            };
+            Button::new("sort")
+                .ghost()
+                .selected(view.open || view.sorted > 0)
+                .disabled(!view.can_edit)
+                .accessibility_label(spoken)
+                .tooltip("Sort rows (S)")
+                .on_click(move |_, window, cx| {
+                    pane.update(cx, |pane, cx| {
+                        if pane.sort_open() {
+                            pane.close_sort(window, cx)
+                        } else {
+                            pane.open_sort(window, cx)
+                        }
+                    });
+                })
+                .child(
+                    h_flex()
+                        .gap(px(space::S))
+                        .items_center()
+                        .child(icon(IconName::SortAscending))
+                        .child(button_text(label)),
+                )
+        });
         let refresh = {
             let pane = pane.clone();
             Button::new("refresh")
@@ -1251,6 +1293,7 @@ impl RustBase {
                     ),
                 )
             })
+            .children(sort)
             .child(refresh)
     }
 
@@ -1448,6 +1491,17 @@ impl Render for RustBase {
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| {
                 if !crate::dialog::is_open(window, cx) {
                     this.open_switcher(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSort, window, cx| {
+                if !crate::dialog::is_open(window, cx)
+                    && let Some(pane) = this.browser_pane(cx)
+                {
+                    pane.update(cx, |pane, cx| {
+                        if pane.status().view.is_some_and(|view| view.can_edit) {
+                            pane.open_sort(window, cx);
+                        }
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusCatalogSearch, window, cx| {

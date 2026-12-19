@@ -1901,7 +1901,7 @@ impl TablePage {
                         }
                         Checked::Changed(changed) => {
                             if reread {
-                                return Err(columns_changed());
+                                return Err(ReadError::columns_changed());
                             }
                             meta = changed;
                             reread = true;
@@ -1941,7 +1941,7 @@ impl TablePage {
                         Checked::Rows(rows) => (rows, size_column),
                         Checked::Changed(changed) => {
                             if reread {
-                                return Err(columns_changed());
+                                return Err(ReadError::columns_changed());
                             }
                             meta = changed;
                             reread = true;
@@ -2198,12 +2198,14 @@ impl ReadError {
     }
 }
 
-fn columns_changed() -> ReadError {
-    ReadError {
-        message: "The table's columns changed while it was being read. Refresh to try again."
-            .into(),
-        reconnect: false,
-        kind: ReadKind::Rejected,
+impl ReadError {
+    pub(super) fn columns_changed() -> Self {
+        Self {
+            message: "The table's columns changed while it was being read. Refresh to try again."
+                .into(),
+            reconnect: false,
+            kind: ReadKind::Rejected,
+        }
     }
 }
 
@@ -2570,6 +2572,10 @@ impl GridSource for TablePage {
         self.meta.columns[col].primary_key
     }
 
+    fn sort_mark(&self, col: usize) -> Option<crate::grid::SortMark> {
+        super::browser::sort_mark(self.view.ordering.keys(), self.meta.columns[col].attnum)
+    }
+
     fn row_offset(&self) -> usize {
         self.offset
     }
@@ -2653,6 +2659,10 @@ impl GridSource for PlacedPage {
 
     fn primary_key(&self, col: usize) -> bool {
         self.page.primary_key(col)
+    }
+
+    fn sort_mark(&self, col: usize) -> Option<crate::grid::SortMark> {
+        self.page.sort_mark(col)
     }
 
     fn row_offset(&self) -> usize {
@@ -4718,6 +4728,56 @@ mod tests {
             assert_eq!(error.kind, ReadKind::Rejected, "{}", error.message);
             assert!(!error.reconnect);
             assert_eq!(reader.cache_stats().entries, 0);
+        });
+    }
+
+    /// A sort draft's attribute number may still exist after a schema edit.
+    #[test]
+    #[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+    fn rejects_sort_drafts_after_schema_changes() {
+        runtime().unwrap().block_on(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE TABLE public.sort_draft (id integer PRIMARY KEY, price integer);
+                     INSERT INTO public.sort_draft VALUES (1, 20), (2, 10);
+                     GRANT SELECT ON public.sort_draft TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let (session, _ended) = Session::connect(&schema_endpoint(), &fixture_password())
+                .await
+                .unwrap();
+            let reader = &session.reader;
+            let table = table_named(&session, "sort_draft");
+            let first = reader.load_page(table, 0).await.unwrap();
+            let view = ViewRequest {
+                ordering: keyset::Ordering::by(vec![keyset::SortKey::ascending(
+                    first.meta().columns[1].attnum,
+                )]),
+                ..Default::default()
+            };
+            let mut draft = PageAsk::new(Target::Open, view.clone());
+            draft.expected_meta = Some(first.meta().clone());
+            let result = reader.read_page(table, &draft, None).await;
+            let applied = result.unwrap();
+            assert_eq!(applied.cell(0, 0), Cell::Text("2".into()));
+            owner
+                .batch_execute("ALTER TABLE public.sort_draft RENAME COLUMN price TO quantity;")
+                .await
+                .unwrap();
+            let stale = reader.read_page(table, &draft, None).await;
+            assert_eq!(failed(stale).kind, ReadKind::Rejected);
+
+            // Without the guard, the same ordinal sorts the renamed column.
+            let unguarded = PageAsk::new(Target::Open, view);
+            let changed = reader.read_page(table, &unguarded, None).await.unwrap();
+            assert_eq!(
+                changed.meta().columns[1].attnum,
+                first.meta().columns[1].attnum
+            );
+            assert_eq!(changed.column_name(1), "quantity");
+            assert_eq!(changed.cell(0, 0), Cell::Text("2".into()));
         });
     }
 

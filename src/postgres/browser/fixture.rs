@@ -2,6 +2,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::grid::GridSource as _;
+
 use super::{Link, Password, PostgresPane, ReadError, ReadKind, Step, TablePage};
 use crate::postgres::connection::observe;
 use crate::{grid::Cell, metrics};
@@ -153,6 +155,7 @@ impl Fixture {
         self.check_keyset_navigation(cx).await?;
         self.check_page_cache(cx, payloads).await?;
         self.check_repeated_requests(cx, payloads, wide).await?;
+        self.check_sorting(cx).await?;
 
         // Capture a real result from the first connection. Deliver it late
         // through the same callback that handles worker completions.
@@ -173,15 +176,19 @@ impl Fixture {
 
         // A read in flight goes with the session that started it: nothing is
         // left running, and nothing arrives afterwards.
-        let (first_read, cleared) = self.update(cx, |pane, window, cx| {
-            pane.load_at(wide, 50, window, cx);
+        let (first_read, cleared, stale_draft) = self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let draft = pane.sort_editor.clone().expect("editor on first session");
+            draft.update(cx, |editor, cx| editor.add(window, cx));
+            pane.load_at(pane.selected_table.unwrap(), 50, window, cx);
             let read = pane.reads.active();
             pane.disconnect(cx);
             let cleared = pane.session.is_none()
                 && pane.page.is_none()
                 && pane.selected_table.is_none()
-                && !pane.busy();
-            (read, cleared)
+                && !pane.busy()
+                && !pane.sort_open();
+            (read, cleared, draft)
         })?;
         let first_read = first_read.ok_or("A page read did not start.")?;
         if !cleared {
@@ -237,6 +244,10 @@ impl Fixture {
         // And once it has landed, an old failure must not end the session.
         let unchanged = self.update(cx, |pane, window, cx| {
             let previous = pane.page.as_ref().map(|page| page.grid.entity_id());
+            let navigation = pane.fixture_navigation().0;
+            stale_draft.update(cx, |editor, cx| editor.apply(cx));
+            assert_eq!(pane.fixture_navigation().0, navigation);
+            assert!(pane.applied_view().ordering.keys().is_empty());
             pane.complete_read(
                 first_read,
                 Err(ReadError::disconnected("stale error")),
@@ -1071,6 +1082,274 @@ impl Fixture {
             return Err("No new read started once the first had landed.".into());
         }
         self.wait_for_cell(cx, 0, 0, "1").await
+    }
+
+    /// P2.1c.2 sorting, through the controls' own entry points: header clicks,
+    /// the popover's draft, Apply and Cancel. `Fidelity.Paged` has 130 rows
+    /// whose `code` runs with `id`, so the order shows in the first row.
+    async fn check_sorting(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let (paged, other) = self
+            .update(cx, |pane, _, _| {
+                let tables = &pane.session.as_ref()?.tables;
+                let paged = tables.iter().position(|t| t.label() == "Fidelity.Paged")?;
+                let other = tables
+                    .iter()
+                    .position(|t| t.label() == "Demo Space.Composite")?;
+                Some((paged, other))
+            })?
+            .ok_or("Fidelity.Paged or Demo Space.Composite is missing.")?;
+        let first_is = |text: &'static str| {
+            move |pane: &PostgresPane, cx: &App| {
+                let page = pane.page.as_ref()?;
+                if pane.busy() {
+                    return None;
+                }
+                match page.grid.read(cx).first_rendered_cell(0, cx) {
+                    Some(Cell::Text(value)) if value == text => Some(()),
+                    _ => None,
+                }
+            }
+        };
+        let (id, code) = (0, 1);
+        let ordering = |pane: &PostgresPane| -> Vec<(i16, bool)> {
+            pane.applied_view()
+                .ordering
+                .keys()
+                .iter()
+                .map(|key| (key.attnum, key.descending))
+                .collect()
+        };
+
+        self.update(cx, |pane, window, cx| pane.load_at(paged, 0, window, cx))?;
+        self.wait_for(cx, "the unsorted first page", first_is("1"))
+            .await?;
+        let (attnum_id, attnum_code) = self.update(cx, |pane, _, _| {
+            let meta = pane.page.as_ref().unwrap().shown.meta().clone();
+            (meta.columns[id].attnum, meta.columns[code].attnum)
+        })?;
+
+        // 1. Opening, editing and cancelling the popover reads nothing.
+        let before = self.update(cx, |pane, _, _| pane.fixture_navigation().0)?;
+        let drafted = self.update(cx, |pane, window, cx| {
+            // A person who pressed S was in the grid.
+            let grid_focus = pane.page.as_ref().unwrap().grid.read(cx).focus_handle(cx);
+            window.focus(&grid_focus, cx);
+            pane.open_sort(window, cx);
+            let editor = pane.sort_editor.clone().expect("the popover opens");
+            editor.update(cx, |editor, cx| {
+                editor.add(window, cx);
+                editor.toggle_direction(0, window, cx);
+                editor.toggle_nulls(0, cx);
+            });
+            let drafted = editor.read(cx).draft().len();
+            let focused = editor.read(cx).focus_handle().is_focused(window);
+            pane.close_sort(window, cx);
+            let grid_focus = pane.page.as_ref().unwrap().grid.read(cx).focus_handle(cx);
+            (
+                drafted,
+                focused,
+                grid_focus.is_focused(window),
+                pane.applied_view().ordering.keys().len(),
+            )
+        })?;
+        let after = self.update(cx, |pane, _, _| pane.fixture_navigation().0)?;
+        if drafted != (1, true, true, 0) || after != before {
+            return Err(format!(
+                "Editing and cancelling a sort changed something: {drafted:?}, reads {} -> {}.",
+                before.reads, after.reads
+            ));
+        }
+
+        // 2. Header clicks cycle ascending, descending, unsorted.
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(code, false, window, cx)
+        })?;
+        self.wait_for(cx, "ascending by code", first_is("1"))
+            .await?;
+        let asc = self.update(cx, |pane, _, _| ordering(pane))?;
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(code, false, window, cx)
+        })?;
+        self.wait_for(cx, "descending by code", first_is("130"))
+            .await?;
+        let desc = self.update(cx, |pane, _, _| ordering(pane))?;
+        let reads = self.update(cx, |pane, _, _| pane.fixture_navigation().0)?;
+        // The unsorted first page was cached when the table opened.
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(code, false, window, cx)
+        })?;
+        self.wait_for(cx, "unsorted again", first_is("1")).await?;
+        let unsorted = self.update(cx, |pane, _, _| ordering(pane))?;
+        let back = self.update(cx, |pane, _, _| pane.fixture_navigation().0)?;
+        if asc != [(attnum_code, false)] || desc != [(attnum_code, true)] || !unsorted.is_empty() {
+            return Err(format!(
+                "The header cycle went {asc:?}, {desc:?}, {unsorted:?}."
+            ));
+        }
+        if back.reads != reads.reads || back.cache_hits != reads.cache_hits + 1 {
+            return Err("Returning to a cached view read the table again.".into());
+        }
+
+        // 3. Shift-click adds a secondary sort; priorities show on the page.
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(code, false, window, cx)
+        })?;
+        self.wait_for(cx, "ascending by code", first_is("1"))
+            .await?;
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(id, true, window, cx)
+        })?;
+        self.wait_for(cx, "ascending by code, then id", first_is("1"))
+            .await?;
+        let marks = self.update(cx, |pane, _, _| {
+            let page = pane.page.as_ref().unwrap();
+            (
+                page.shown.sort_mark(code).map(|m| (m.priority, m.of)),
+                page.shown.sort_mark(id).map(|m| (m.priority, m.of)),
+            )
+        })?;
+        if marks != (Some((1, 2)), Some((2, 2))) {
+            return Err(format!("Sort priorities were {marks:?}."));
+        }
+
+        // 4. Apply from the popover: reorder, flip, and the view changes once.
+        self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let editor = pane.sort_editor.clone().unwrap();
+            editor.update(cx, |editor, cx| {
+                editor.move_up(1, window, cx);
+                editor.toggle_direction(0, window, cx);
+                editor.apply(cx);
+            });
+        })?;
+        self.wait_for(cx, "descending by id, then code", first_is("130"))
+            .await?;
+        let (applied, open) = self.update(cx, |pane, _, _| (ordering(pane), pane.sort_open()))?;
+        if applied != [(attnum_id, true), (attnum_code, false)] || open {
+            return Err(format!("Apply left {applied:?}, popover open: {open}."));
+        }
+
+        // A rejected sort keeps the exact prior rows, indicators and ordering.
+        self.update(cx, |pane, window, cx| {
+            let before = pane.page.as_ref().unwrap().shown.clone();
+            let announced = pane.view_announcement.clone();
+            pane.view_pending = true;
+            pane.view_pending_announce = true;
+            pane.apply_page(Err(ReadError::columns_changed()), None, window, cx);
+            assert!(Arc::ptr_eq(&pane.page.as_ref().unwrap().shown, &before));
+            assert_eq!(ordering(pane), [(attnum_id, true), (attnum_code, false)]);
+            assert_eq!(pane.view_announcement, announced);
+            assert!(!pane.view_pending && !pane.view_pending_announce);
+            assert!(pane.error.is_some());
+        })?;
+
+        // 5. A change asked for during a read is ignored, never queued.
+        let ignored = self.update(cx, |pane, window, cx| {
+            pane.refresh(window, cx);
+            let reading = pane.busy();
+            pane.header_sort(code, false, window, cx);
+            reading && ordering(pane) == [(attnum_id, true), (attnum_code, false)]
+        })?;
+        if !ignored {
+            return Err("A sort asked for during a read was not ignored.".into());
+        }
+        self.wait_for(cx, "the refresh", first_is("130")).await?;
+
+        // Leave a changed draft on A. B has a different meaning for attnum 2.
+        let stale = self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let editor = pane.sort_editor.clone().unwrap();
+            editor.update(cx, |editor, cx| editor.toggle_direction(1, window, cx));
+            pane.header_sort(id, false, window, cx);
+            assert_eq!(ordering(pane), [(attnum_id, true), (attnum_code, false)]);
+            pane.open_from_catalog(other, None, window, cx);
+            editor
+        })?;
+        self.wait_for(cx, "the other table", |pane, _| {
+            (!pane.busy() && pane.selected_table == Some(other) && pane.page.is_some())
+                .then_some(())
+        })
+        .await?;
+        let other_view = self.update(cx, |pane, window, cx| {
+            let meta = pane.page.as_ref().unwrap().shown.meta();
+            let stale_column = &stale.read(cx).meta().columns[code];
+            assert_eq!(meta.columns[code].attnum, stale_column.attnum);
+            assert_ne!(meta.columns[code].name, stale_column.name);
+            assert!(!pane.sort_open(), "table switch kept A's draft open");
+            pane.open_sort(window, cx);
+            let fresh = pane.sort_editor.clone().unwrap();
+            stale.update(cx, |editor, cx| editor.apply(cx));
+            assert_eq!(pane.sort_editor.as_ref(), Some(&fresh));
+            pane.close_sort(window, cx);
+            ordering(pane)
+        })?;
+        self.update(cx, |pane, window, cx| {
+            pane.open_from_catalog(paged, None, window, cx)
+        })?;
+        self.wait_for(cx, "the first table, as it was left", first_is("130"))
+            .await?;
+        let back = self.update(cx, |pane, _, _| ordering(pane))?;
+        if !other_view.is_empty() || back != [(attnum_id, true), (attnum_code, false)] {
+            return Err(format!(
+                "Switching tables lost a view: {other_view:?}, {back:?}."
+            ));
+        }
+
+        // 7. Clear returns to the key order, and a session's end forgets it.
+        self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            pane.sort_editor.clone().unwrap().update(cx, |editor, cx| {
+                editor.clear(window, cx);
+                editor.apply(cx);
+            });
+        })?;
+        self.wait_for(cx, "the unsorted page", first_is("1"))
+            .await?;
+        let cleared = self.update(cx, |pane, _, _| (ordering(pane), pane.views.len()))?;
+        if cleared != (Vec::new(), 0) {
+            return Err(format!("Clear left {cleared:?}."));
+        }
+        self.update(cx, |pane, window, cx| {
+            pane.open_sort(window, cx);
+            let editor = pane.sort_editor.clone().unwrap();
+            editor.update(cx, |editor, cx| editor.add(window, cx));
+            pane.set_active(false, window, cx);
+            pane.set_active(true, window, cx);
+            editor.update(cx, |editor, cx| editor.apply(cx));
+            assert!(!pane.sort_open());
+            assert!(ordering(pane).is_empty());
+        })?;
+        let keyless = self.update(cx, |pane, _, _| {
+            pane.session
+                .as_ref()
+                .unwrap()
+                .tables
+                .iter()
+                .position(|table| table.label() == "Fidelity.Keyless")
+                .expect("keyless table in fixture")
+        })?;
+        self.update(cx, |pane, window, cx| {
+            pane.open_from_catalog(keyless, None, window, cx)
+        })?;
+        self.wait_for(cx, "unordered keyless preview", |pane, _| {
+            let page = pane.page.as_ref()?;
+            (pane.selected_table == Some(keyless) && !pane.busy() && !page.shown.ordered)
+                .then_some(())
+        })
+        .await?;
+        self.update(cx, |pane, window, cx| {
+            pane.header_sort(0, false, window, cx)
+        })?;
+        self.wait_for(cx, "the sorted keyless table", first_is("a"))
+            .await?;
+        self.update(cx, |pane, window, cx| pane.fixture_clear_sort(window, cx))?;
+        self.wait_for(cx, "the keyless ordering announcement", |pane, _| {
+            (pane.view_announcement == "Sorting cleared. Rows have no guaranteed order."
+                && !pane.busy())
+            .then_some(())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Waits past the time a local read or connection takes, then checks

@@ -159,7 +159,9 @@ CREATE TABLE "Fidelity"."Paged" (id integer PRIMARY KEY, code text, kind text);
 INSERT INTO "Fidelity"."Paged"
 SELECT i, 'code-' || lpad(i::text, 3, '0'), 'same' FROM generate_series(1, 130) AS i;
 GRANT USAGE ON SCHEMA "Fidelity" TO rustbase_reader;
-GRANT SELECT ON "Fidelity"."Whitespace", "Fidelity"."Paged" TO rustbase_reader;
+CREATE TABLE "Fidelity"."Keyless" (label text);
+INSERT INTO "Fidelity"."Keyless" VALUES ('b'), ('a');
+GRANT SELECT ON "Fidelity"."Whitespace", "Fidelity"."Paged", "Fidelity"."Keyless" TO rustbase_reader;
 GRANT USAGE ON SCHEMA "Demo Space" TO rustbase_reader;
 GRANT USAGE ON SCHEMA "Demo Space" TO rustbase_other;
 GRANT SELECT, INSERT ON "Demo Space"."Events ""archive""" TO rustbase_reader;
@@ -261,7 +263,7 @@ else
         the_client_deadline_stops_the_read an_undeliverable_cancel_retires_the_connection \
         an_abandoned_read_is_cancelled_on_the_server \
         reads_a_cached_table_in_one_flight the_next_read_follows_schema_changes the_next_read_follows_permission_changes \
-        reads_stay_read_only_without_session_settings a_cached_read_stops_like_any_other each_session_keeps_its_own_metadata \
+        reads_stay_read_only_without_session_settings a_cached_read_stops_like_any_other each_session_keeps_its_own_metadata rejects_sort_drafts_after_schema_changes \
         a_failed_start_runs_nothing_after_it a_replaced_table_is_never_read_as_the_original; do
         if ! grep -Fqx "test postgres::connection::tests::$test ... ok" "$fixture/results"; then
             echo "PostgreSQL integration test did not pass: $test" >&2

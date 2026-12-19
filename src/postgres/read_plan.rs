@@ -77,6 +77,9 @@ impl Plan {
         ask: &PageAsk,
         reset: &mut Option<Reset>,
     ) -> Result<Self, ReadError> {
+        if !ask.matches_meta(meta) {
+            return Err(ReadError::columns_changed());
+        }
         let seek = match &ask.target {
             Target::Offset(offset) => {
                 let view = OffsetView::of(meta, &ask.view)?;

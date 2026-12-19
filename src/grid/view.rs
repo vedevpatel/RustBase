@@ -5,6 +5,9 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use gpui_kit::assets::IconName;
+#[cfg(feature = "trace")]
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -18,7 +21,7 @@ use crate::ui::tabular_figures;
 
 use super::presentation::shorten_uuid;
 use super::scroll::Accumulator;
-use super::{Cell, CellKind, GridConfig, GridSource, Synthetic, Workload};
+use super::{Cell, CellKind, GridConfig, GridSource, SortMark, Synthetic, Workload};
 
 mod check;
 pub use check::run as run_check;
@@ -48,7 +51,13 @@ pub struct GridDelegate {
     /// Current column widths in pixels, to bound the text handed to GPUI.
     widths: Vec<f32>,
     diagnostics: Option<WeakEntity<GridPane>>,
+    /// What a click on a column's header asks for: the column, and whether
+    /// shift was held. `None` for a grid that cannot sort.
+    on_sort: Option<OnSort>,
 }
+
+/// Called with a header's column and whether shift was held (P2.1c.2).
+pub type OnSort = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 
 impl GridDelegate {
     fn new(source: Box<dyn GridSource>, diagnostics: Option<WeakEntity<GridPane>>) -> Self {
@@ -67,6 +76,7 @@ impl GridDelegate {
             visible_cols: 0..0,
             columns_shown,
             diagnostics,
+            on_sort: None,
         }
     }
 
@@ -81,8 +91,12 @@ impl GridDelegate {
         } else {
             ""
         };
+        let sort = self
+            .source
+            .sort_mark(col)
+            .map_or_else(String::new, |mark| format!(", {}", mark.spoken()));
         format!(
-            "{}, {}{key}",
+            "{}, {}{key}{sort}",
             self.source.column_name(col),
             self.source.column_type(col)
         )
@@ -97,6 +111,31 @@ impl GridDelegate {
             });
         }
     }
+}
+
+/// The arrow, and the priority when several columns are sorted.
+fn sort_indicator(mark: SortMark, cx: &App) -> impl IntoElement {
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(1.))
+        .text_color(cx.theme().accent_foreground)
+        .child(
+            crate::ui::icon(if mark.descending {
+                IconName::ArrowDown
+            } else {
+                IconName::ArrowUp
+            })
+            .size(px(12.)),
+        )
+        .when(mark.of > 1, |indicator| {
+            indicator.child(
+                div()
+                    .text_size(px(text::META))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(mark.priority.to_string()),
+            )
+        })
 }
 
 impl TableDelegate for GridDelegate {
@@ -157,7 +196,14 @@ impl TableDelegate for GridDelegate {
         let name = self.source.column_name(col).to_owned();
         let type_name = self.source.column_type(col).to_owned();
         let label = self.header_label(col);
-        h_flex()
+        let mark = self.source.sort_mark(col);
+        let on_sort = self.on_sort.clone();
+        let header = h_flex().relative();
+        #[cfg(feature = "trace")]
+        let header = header.when_some(crate::app::sort_probe("header", col), |header, probe| {
+            header.on_prepaint(probe)
+        });
+        header
             .id(("column-title", col))
             .size_full()
             .min_w_0()
@@ -165,16 +211,32 @@ impl TableDelegate for GridDelegate {
             .gap(px(space::XS))
             .px(px(space::S))
             .text_size(px(text::BODY))
+            .when(on_sort.is_some(), |header| {
+                let hover = cx.theme().secondary_hover;
+                header
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+            })
+            .when_some(on_sort, |header, on_sort| {
+                header.on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_sort(col, event.modifiers().shift, window, cx);
+                })
+            })
             .child(
+                // The name keeps its room; the type gives way first.
                 div()
-                    .min_w_0()
+                    .flex_shrink_0()
+                    .max_w(relative(0.8))
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             )
             .child(
                 div()
-                    .max_w(relative(0.7))
+                    .min_w_0()
                     .truncate()
                     .text_size(px(text::META))
                     .text_color(cx.theme().muted_foreground)
@@ -189,6 +251,7 @@ impl TableDelegate for GridDelegate {
                         .child("PK"),
                 )
             })
+            .when_some(mark, |header, mark| header.child(sort_indicator(mark, cx)))
             .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
     }
 
@@ -211,8 +274,15 @@ impl TableDelegate for GridDelegate {
         if cell.is_preview() && !shown.ends_with('…') {
             shown.push('…');
         }
-        div()
-            .size_full()
+        let cell = div().relative();
+        #[cfg(feature = "trace")]
+        let cell = cell.when_some(
+            (col == 0 && row == 2)
+                .then(|| crate::app::sort_probe("cell", 0))
+                .flatten(),
+            |cell, probe| cell.on_prepaint(probe),
+        );
+        cell.size_full()
             .px(px(space::S))
             .border_r_1()
             .border_color(cx.theme().border)
@@ -383,6 +453,15 @@ impl GridPane {
         });
     }
 
+    /// Makes the column headers sort controls (P2.1c.2): a click asks for
+    /// the column, shift-click for a secondary sort.
+    pub fn set_on_sort(&mut self, on_sort: OnSort, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().on_sort = Some(on_sort);
+            cx.notify();
+        });
+    }
+
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.table.focus_handle(cx)
     }
@@ -408,7 +487,9 @@ impl GridPane {
                 delegate.source = Box::new(source);
                 delegate.drawn.set(0);
             } else {
+                let on_sort = delegate.on_sort.take();
                 *delegate = GridDelegate::new(Box::new(source), None);
+                delegate.on_sort = on_sort;
                 table.refresh(cx);
                 table.scroll_to_col(0, cx);
             }

@@ -92,13 +92,6 @@ pub(super) struct SortKey {
     pub nulls_first: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no sort controls yet; P2.1c.2 is the first caller"
-    )
-)]
 impl SortKey {
     /// `ASC`, which puts NULLs last, as PostgreSQL's default does.
     pub fn ascending(attnum: i16) -> Self {
@@ -135,15 +128,13 @@ impl SortKey {
 pub(super) struct Ordering(Box<[SortKey]>);
 
 impl Ordering {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no sort controls yet; P2.1c.2 is the first caller"
-        )
-    )]
     pub fn by(keys: impl IntoIterator<Item = SortKey>) -> Self {
         Self(keys.into_iter().collect())
+    }
+
+    /// The keys in priority order.
+    pub fn keys(&self) -> &[SortKey] {
+        &self.0
     }
 }
 
@@ -193,10 +184,7 @@ impl ViewRequest {
     /// The view ordered by `ordering` and filtered by `filter`.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "no sort or filter controls yet; P2.1c.2 is the first caller"
-        )
+        expect(dead_code, reason = "P2.1c.2's filter builder is the first caller")
     )]
     pub fn new(ordering: Ordering, filter: Option<Filter>) -> Self {
         Self {
@@ -674,7 +662,7 @@ pub(super) enum Target {
 }
 
 /// One page read's request: the page, and the view it belongs to.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct PageAsk {
     pub target: Target,
     pub view: ViewRequest,
@@ -682,6 +670,22 @@ pub(super) struct PageAsk {
     /// reads as many rows as the page has, and the oracle tests cross many
     /// page boundaries with few rows.
     pub rows: Option<usize>,
+    /// The schema that supplied the attribute numbers for a sort edit.
+    pub expected_meta: Option<Arc<TableMeta>>,
+}
+
+impl std::fmt::Debug for PageAsk {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("PageAsk")
+            .field("target", &self.target)
+            .field("view", &self.view)
+            .field("rows", &self.rows)
+            .field(
+                "expected_table",
+                &self.expected_meta.as_ref().map(|meta| meta.oid),
+            )
+            .finish()
+    }
 }
 
 impl PageAsk {
@@ -690,7 +694,14 @@ impl PageAsk {
             target,
             view,
             rows: None,
+            expected_meta: None,
         }
+    }
+
+    pub fn matches_meta(&self, meta: &TableMeta) -> bool {
+        self.expected_meta
+            .as_ref()
+            .is_none_or(|expected| expected.same_as(meta))
     }
 
     /// Rows per page asked for, instead of the table's own.
