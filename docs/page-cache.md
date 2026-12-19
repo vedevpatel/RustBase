@@ -14,7 +14,7 @@ Every navigation (open, First, Previous, Next, Last) goes, in order, to:
 
 ## Exactly which page
 
-A cached page is found only by a request that would send the same statement with the same parameters (`keyset::PageKey`): the relation (by oid), the view (ordering and filter), the seek with its direction and inclusiveness (after, at-or-after, before, at-or-before, first, last, open, an OFFSET position), the cursor's typed values and the view they were read under, the rows passed over across an oversized row, and the page size. Every lookup also checks the page's metadata against the session's current metadata for the table.
+A cached page is found only by a request that would send the same statement with the same parameters (`keyset::PageKey`): the relation (by oid), the view (ordering and filter, compared whole: grouping, operators and typed values; see [`filtering-and-sorting.md`](filtering-and-sorting.md)), the seek with its direction and inclusiveness (after, at-or-after, before, at-or-before, first, last, open, an OFFSET position), the cursor's typed values and the view they were read under, the rows passed over across an oversized row, and the page size. Every lookup also checks the page's metadata against the session's current metadata for the table.
 
 Each project has its own partition, tied to the connection that read its pages and the role it logged in as. A reconnect (and a role change, which reconnects) starts from an empty partition; a page is never found by another project, connection or role.
 

@@ -250,8 +250,9 @@ export RUSTBASE_TEST_PG_PORT="$port" RUSTBASE_TEST_PG_CA="$fixture/ca.pem"
 if [[ $# -gt 0 ]]; then
     "$@"
 else
-    # The connection tests, and the typed identity (P2.1d) and keyset
-    # pagination (P2.1b.1) tests beside them.
+    # The connection tests, and the typed identity (P2.1d), keyset
+    # pagination (P2.1b.1), page cache (P2.1b.2) and filtering and sorting
+    # (P2.1c.1) tests beside them.
     cargo test --locked --color never postgres::connection:: -- --ignored | tee "$fixture/results"
     for test in browses_postgres_over_verified_tls preserves_whitespace_through_the_read_path recovers_from_interrupted_reads classifies_connection_failures address_order_never_hides_what_a_server_said \
         stops_an_executing_read_on_the_server stops_a_read_waiting_on_a_lock stop_races_with_normal_completion \
@@ -295,6 +296,23 @@ else
         oversized_cursor_steps_are_cached_by_their_own_keys rapid_navigation_never_queues_prefetches \
         real_pages_are_charged_what_they_hold an_old_page_on_screen_is_never_cached_again_after_an_invalidation \
         expired_pages_and_their_aliases_are_never_served; do
+        if ! grep -Fqx "test postgres::connection::page_flow_tests::$test ... ok" "$fixture/results"; then
+            echo "Page cache test did not pass: $test" >&2
+            exit 1
+        fi
+    done
+    # Filtering and sorting (P2.1c.1).
+    for test in filters_match_the_where_oracle sorts_match_the_order_by_oracle_with_either_strategy \
+        filter_negative_controls_fail_the_oracle filtered_reads_take_one_flight_when_warm \
+        filtered_views_follow_schema_and_permission_changes filter_values_are_parsed_by_the_server_and_never_echoed \
+        fallback_and_row_security_keep_the_filter_and_order union_seeks_are_bounded_at_depth \
+        array_membership_matches_whole_array_equality; do
+        if ! grep -Fqx "test postgres::connection::filter_tests::$test ... ok" "$fixture/results"; then
+            echo "Filtering and sorting test did not pass: $test" >&2
+            exit 1
+        fi
+    done
+    for test in views_never_share_pages_cursors_or_flights a_key_without_the_filter_would_serve_another_views_page; do
         if ! grep -Fqx "test postgres::connection::page_flow_tests::$test ... ok" "$fixture/results"; then
             echo "Page cache test did not pass: $test" >&2
             exit 1

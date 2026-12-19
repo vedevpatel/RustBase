@@ -91,14 +91,7 @@ impl TypedText {
     /// The parameter type to send it as. Only the oid reaches the server
     /// (in Parse); the name is for error messages.
     pub fn param_type(&self) -> Type {
-        Type::from_oid(self.type_oid).unwrap_or_else(|| {
-            Type::new(
-                format!("oid {}", self.type_oid),
-                self.type_oid,
-                Kind::Simple,
-                String::new(),
-            )
-        })
+        param_type(self.type_oid)
     }
 
     /// Heap bytes held.
@@ -113,6 +106,19 @@ impl fmt::Debug for TypedText {
     }
 }
 
+/// The type a text-format parameter of type `type_oid` is declared as. Only
+/// the oid reaches the server (in Parse); the name is for error messages.
+fn param_type(type_oid: u32) -> Type {
+    Type::from_oid(type_oid).unwrap_or_else(|| {
+        Type::new(
+            format!("oid {type_oid}"),
+            type_oid,
+            Kind::Simple,
+            String::new(),
+        )
+    })
+}
+
 /// Sent as text, in the text format, so the server's input function for
 /// the parameter's type parses it: the same function that made the value
 /// from SQL. Never NULL: SQL NULL is [`FullValue::Null`], and keys have none.
@@ -123,6 +129,74 @@ impl ToSql for TypedText {
     }
 
     /// Any type: the oid sent is this value's own (see `param_type`).
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
+}
+
+/// A value a person typed, to bind as a parameter of type `type_oid` (a
+/// filter's operand, P2.1c.1). Sent exactly as [`TypedText`] is, in the text
+/// format with the type's oid, so the server's own input function parses
+/// and checks it: numeric stays exact, enums and arrays are checked, and
+/// nothing is ever spliced into SQL text.
+///
+/// It is not a [`TypedText`] and cannot become one: a key, a cursor or a
+/// value to write back is only ever what the server sent. Its `Debug` never
+/// shows the text, so a filter's values stay out of logs and traces.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct TextParam {
+    type_oid: u32,
+    text: Box<str>,
+}
+
+impl TextParam {
+    pub fn new(type_oid: u32, text: impl Into<Box<str>>) -> Self {
+        Self {
+            type_oid,
+            text: text.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn type_oid(&self) -> u32 {
+        self.type_oid
+    }
+
+    pub fn param_type(&self) -> Type {
+        param_type(self.type_oid)
+    }
+
+    /// Heap bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        self.text.len()
+    }
+
+    /// The text, for the tests that check what was bound.
+    #[cfg(test)]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Debug for TextParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>::oid{}", self.text.len(), self.type_oid)
+    }
+}
+
+/// As [`TypedText`]'s: text format, the parameter's own oid, never NULL.
+impl ToSql for TextParam {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.extend_from_slice(self.text.as_bytes());
+        Ok(IsNull::No)
+    }
+
     fn accepts(_: &Type) -> bool {
         true
     }

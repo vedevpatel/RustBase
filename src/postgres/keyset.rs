@@ -73,8 +73,16 @@ use std::sync::Arc;
 use tokio_postgres::types::{ToSql, Type};
 
 use super::connection::identifier;
+use super::filter::{self, Filter, FilterError, FilterSql};
 use super::metadata::TableMeta;
 use super::value::{CursorProblem, CursorValues, ReadOnlyReason};
+
+/// Sort keys a view may ask for, before the primary key's tie-breakers.
+pub(super) const MAX_SORT_KEYS: usize = 8;
+
+/// Branches a [`Strategy::Union`] seek may have; a longer ordering is read
+/// with the single expanded predicate instead.
+pub(super) const MAX_UNION_BRANCHES: usize = 8;
 
 /// One column of an ordering, by `attnum` (which survives renames).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,7 +96,7 @@ pub(super) struct SortKey {
     not(test),
     expect(
         dead_code,
-        reason = "P2.1b.1 has no sort controls; P2.1c is the first caller"
+        reason = "no sort controls yet; P2.1c.2 is the first caller"
     )
 )]
 impl SortKey {
@@ -120,7 +128,9 @@ impl SortKey {
 }
 
 /// The order a view asks for, before the tie-breakers. Empty: the primary
-/// key's order, the only one the app offers until P2.1c.
+/// key's order. Each column must be readable and orderable (see
+/// `TableMeta`'s `orderable`); a request that names another is refused, not
+/// read in another order ([`ViewError`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Ordering(Box<[SortKey]>);
 
@@ -129,20 +139,13 @@ impl Ordering {
         not(test),
         expect(
             dead_code,
-            reason = "P2.1b.1 has no sort controls; P2.1c is the first caller"
+            reason = "no sort controls yet; P2.1c.2 is the first caller"
         )
     )]
     pub fn by(keys: impl IntoIterator<Item = SortKey>) -> Self {
         Self(keys.into_iter().collect())
     }
 }
-
-/// Which filters a view applies; the default is none. P2.1b.1 has no
-/// filters: the signature is part of the view already so that a cursor
-/// refuses a view filtered differently from the one it was read under once
-/// P2.1c adds them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct FilterSignature(u64);
 
 /// Mistakes a keyset engine could make, switched on one at a time by the
 /// negative controls to show the oracle tests would catch them.
@@ -155,16 +158,196 @@ pub(super) struct Faults {
     pub row_comparison_with_nulls: bool,
     /// Read backward without reversing the order.
     pub uninverted_backward: bool,
+    /// Write every NULL placement as the direction's default, whatever the
+    /// view asked for.
+    pub default_nulls: bool,
+    /// Leave the filter out of the seek's predicate.
+    pub unfiltered_seek: bool,
+    /// Write the filter's groups without their parentheses, so AND and OR
+    /// bind by SQL's precedence instead of the filter's grouping.
+    pub ungrouped_filter: bool,
+    /// Number the cursor's parameters from `$1`, over the filter's.
+    pub cursor_params_from_one: bool,
+    /// Read every seek with this strategy, whatever [`Strategy::choose`]
+    /// would pick (the benchmark and the oracle tests compare both).
+    pub strategy: Option<Strategy>,
 }
 
-/// What a view asks for: ordering and filters. The relation is the table
+/// What a view asks for: ordering and filter. The relation is the table
 /// read; the tie-breakers come from its metadata.
+///
+/// Equality is exact and structural: the ordering's columns, directions
+/// and NULL placements, and the filter's whole tree with its grouping,
+/// operators and typed values. So cursors, cached pages and reads in flight
+/// (`PageKey`) of two views can only be taken for each other when the views
+/// are the same; there is no signature that two views could share.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct ViewRequest {
     pub ordering: Ordering,
-    pub filter: FilterSignature,
+    pub filter: Option<Arc<Filter>>,
     #[cfg(test)]
     pub faults: Faults,
+}
+
+impl ViewRequest {
+    /// The view ordered by `ordering` and filtered by `filter`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no sort or filter controls yet; P2.1c.2 is the first caller"
+        )
+    )]
+    pub fn new(ordering: Ordering, filter: Option<Filter>) -> Self {
+        Self {
+            ordering,
+            filter: filter.map(Arc::new),
+            #[cfg(test)]
+            faults: Faults::default(),
+        }
+    }
+
+    /// Heap bytes held beyond the request itself: the ordering and the
+    /// filter (counted whole by each holder).
+    pub fn heap_bytes(&self) -> usize {
+        self.ordering.0.len() * std::mem::size_of::<SortKey>()
+            + self.filter.as_ref().map_or(0, |filter| filter.heap_bytes())
+    }
+}
+
+/// Why a view cannot be read from a table as it is now. Unlike
+/// [`Ineligible`], which a read answers with the OFFSET preview, these are
+/// refused: reading anything else would show rows the view did not ask for,
+/// or in another order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ViewError {
+    Filter(FilterError),
+    TooManySortKeys,
+    /// No readable column has this `attnum` now.
+    SortColumnMissing {
+        attnum: i16,
+    },
+    /// Column `column`'s type cannot be ordered by keyset's rules.
+    SortColumnUnorderable {
+        column: usize,
+    },
+}
+
+impl ViewError {
+    pub fn message(self, meta: &TableMeta) -> String {
+        match self {
+            Self::Filter(error) => error.message(meta),
+            Self::TooManySortKeys => format!("A view can sort by at most {MAX_SORT_KEYS} columns."),
+            Self::SortColumnMissing { .. } => "A sorted column no longer exists or is no longer \
+                                               readable. Clear the sort to continue."
+                .into(),
+            Self::SortColumnUnorderable { column } => format!(
+                "Column \"{}\" ({}) cannot be sorted.",
+                meta.columns[column].name, meta.columns[column].type_name
+            ),
+        }
+    }
+}
+
+/// A view request checked against one read of a table's metadata: the
+/// filter written for it, and the ordering asked for, resolved to columns.
+/// What any read of the view needs, by keyset or by OFFSET.
+pub(super) struct Selection {
+    pub filter: Option<FilterSql>,
+    sort: Vec<SortColumn>,
+}
+
+impl Selection {
+    pub fn new(meta: &TableMeta, request: &ViewRequest) -> Result<Self, ViewError> {
+        if request.ordering.0.len() > MAX_SORT_KEYS {
+            return Err(ViewError::TooManySortKeys);
+        }
+        let mut sort: Vec<SortColumn> = Vec::new();
+        for key in request.ordering.0.iter() {
+            let column = meta
+                .columns
+                .iter()
+                .position(|column| column.attnum == key.attnum)
+                .ok_or(ViewError::SortColumnMissing { attnum: key.attnum })?;
+            if !meta.columns[column].orderable {
+                return Err(ViewError::SortColumnUnorderable { column });
+            }
+            if sort.iter().any(|sorted| sorted.column == column) {
+                continue;
+            }
+            sort.push(SortColumn {
+                column,
+                descending: key.descending,
+                nulls_first: key.nulls_first,
+                not_null: meta.columns[column].not_null,
+            });
+        }
+        #[cfg(test)]
+        let render = if request.faults.ungrouped_filter {
+            filter::render_ungrouped
+        } else {
+            filter::render
+        };
+        #[cfg(not(test))]
+        let render = filter::render;
+        let filter = request
+            .filter
+            .as_ref()
+            .map(|filter| render(filter, meta))
+            .transpose()
+            .map_err(ViewError::Filter)?;
+        Ok(Self { filter, sort })
+    }
+
+    /// The ORDER BY of an OFFSET read of the view (a table keyset cannot
+    /// page): the ordering asked for, then the primary key's columns when
+    /// the role can read them all. Returns it, if there is any order, and
+    /// whether it is total, so that pages by position are stable. Without a
+    /// readable key it is not: such a view is sorted but has one page.
+    pub fn offset_order(&self, meta: &TableMeta) -> (Option<String>, bool) {
+        let mut columns: Vec<usize> = self.sort.iter().map(|sorted| sorted.column).collect();
+        let mut written: Vec<String> = self
+            .sort
+            .iter()
+            .map(|sorted| order_term(meta, *sorted))
+            .collect();
+        let total = meta.ordered;
+        if total {
+            for &index in meta.key_columns() {
+                if !columns.contains(&index) {
+                    columns.push(index);
+                    written.push(format!(
+                        "source.{} ASC NULLS LAST",
+                        identifier(&meta.columns[index].name)
+                    ));
+                }
+            }
+        }
+        if written.is_empty() {
+            (None, total)
+        } else {
+            (Some(written.join(", ")), total)
+        }
+    }
+
+    /// Whether the view is the default one: no filter, the key's order.
+    pub fn is_default(&self) -> bool {
+        self.filter.is_none() && self.sort.is_empty()
+    }
+}
+
+/// One ORDER BY term of `sorted`, over the relation aliased `source`.
+fn order_term(meta: &TableMeta, sorted: SortColumn) -> String {
+    format!(
+        "source.{} {} NULLS {}",
+        identifier(&meta.columns[sorted.column].name),
+        if sorted.descending { "DESC" } else { "ASC" },
+        if sorted.nulls_first_written() {
+            "FIRST"
+        } else {
+            "LAST"
+        }
+    )
 }
 
 /// One column of a resolved ordering: an index into the metadata's columns.
@@ -205,11 +388,13 @@ pub(super) enum Ineligible {
     /// Its rows cannot be identified (P2.1d): no key, an unreadable key or
     /// row version, or an inheritance parent.
     Identity(ReadOnlyReason),
-    /// A sort column's type has no default btree order made of pg_catalog's
-    /// operators.
+    /// A primary key column's type has no default btree order made of
+    /// pg_catalog's operators (`citext`). Requested sort columns never get
+    /// here: they are checked first ([`Self::Invalid`]).
     Unorderable { column: usize },
-    /// The ordering names a column the role cannot read, or that is gone.
-    UnknownColumn { attnum: i16 },
+    /// The view cannot be read from the table at all: refused, not read by
+    /// OFFSET (see [`ViewError`]).
+    Invalid(ViewError),
 }
 
 /// A view resolved against one read of a table's metadata.
@@ -219,6 +404,8 @@ pub(super) struct ViewSpec {
     meta: Arc<TableMeta>,
     request: ViewRequest,
     sort: Box<[SortColumn]>,
+    /// The filter, written for this metadata, with its values.
+    filter: Option<FilterSql>,
 }
 
 impl std::fmt::Debug for ViewSpec {
@@ -241,25 +428,18 @@ impl ViewSpec {
         meta: &Arc<TableMeta>,
         request: &ViewRequest,
     ) -> Result<Self, Ineligible> {
+        // An invalid view is refused whatever the table's identity.
+        let Selection { filter, sort } =
+            Selection::new(meta, request).map_err(Ineligible::Invalid)?;
         if let Some(reason) = meta.read_only {
             return Err(Ineligible::Identity(reason));
         }
-        let mut sort: Vec<SortColumn> = Vec::new();
-        for key in request.ordering.0.iter() {
-            let column = meta
-                .columns
-                .iter()
-                .position(|column| column.attnum == key.attnum)
-                .ok_or(Ineligible::UnknownColumn { attnum: key.attnum })?;
-            if sort.iter().any(|sorted| sorted.column == column) {
-                continue;
+        let mut sort = sort;
+        #[cfg(test)]
+        if request.faults.default_nulls {
+            for sorted in &mut sort {
+                sorted.nulls_first = sorted.descending;
             }
-            sort.push(SortColumn {
-                column,
-                descending: key.descending,
-                nulls_first: key.nulls_first,
-                not_null: meta.columns[column].not_null,
-            });
         }
         #[cfg(test)]
         let tie_breakers = !request.faults.no_tie_breaker;
@@ -291,7 +471,13 @@ impl ViewSpec {
             meta: meta.clone(),
             request: request.clone(),
             sort: sort.into(),
+            filter,
         })
+    }
+
+    /// The view's filter, written for its metadata.
+    pub fn filter(&self) -> Option<&FilterSql> {
+        self.filter.as_ref()
     }
 
     /// Whether a cursor read under this view may be used for a read of
@@ -327,7 +513,8 @@ impl ViewSpec {
         2 * std::mem::size_of::<usize>()
             + std::mem::size_of::<Self>()
             + self.sort.len() * std::mem::size_of::<SortColumn>()
-            + self.request.ordering.0.len() * std::mem::size_of::<SortKey>()
+            + self.request.heap_bytes()
+            + self.filter.as_ref().map_or(0, FilterSql::heap_bytes)
     }
 
     /// The sort columns as indexes into the metadata's columns, in order.
@@ -593,8 +780,7 @@ impl PageKey {
     /// Heap bytes the key holds: the cursor's values (shared with the page
     /// it came from, counted again here) and the ordering.
     pub fn heap_bytes(&self) -> usize {
-        self.cursor().map_or(0, |cursor| cursor.values.heap_bytes())
-            + self.view.ordering.0.len() * std::mem::size_of::<SortKey>()
+        self.cursor().map_or(0, |cursor| cursor.values.heap_bytes()) + self.view.heap_bytes()
     }
 
     /// Which variant of [`Target`] and [`Seek`], with the rows passed over.
@@ -683,38 +869,89 @@ pub(super) struct KeysetPage {
     pub back: Option<(usize, Cursor)>,
 }
 
-/// A keyset read's statement: the WHERE predicate (none for First and
-/// Last), the ORDER BY, and the parameters the predicate binds.
-pub(super) struct PageQuery {
-    pub predicate: Option<String>,
+/// How a seek's predicate is written. Both read exactly the rows after the
+/// cursor in the view's order; they differ in what an index can do with
+/// them (see `docs/filtering-and-sorting.md` and the performance record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Strategy {
+    /// One predicate: the row comparison when every column is NOT NULL and
+    /// all run one way (one index range), else the expanded form with its
+    /// leading bound. An index reads the expanded form from the bound on,
+    /// filtering within the cursor's group of equal leading values: up to a
+    /// whole group per page when the directions are mixed.
+    Single,
+    /// One branch per term of the expanded form (`s₁ = c₁ AND s₂ > c₂`,
+    /// then `s₁ > c₁`, and `IS NULL` apart), each a conjunction of
+    /// equalities and one range that an index on the view's order reads in
+    /// order, each under the page's LIMIT, merged by `UNION ALL` and sorted
+    /// once more: at most `branches × (page + 1)` rows at any depth.
+    Union,
+}
+
+impl Strategy {
+    /// The row comparison is already one index range, and one term is one
+    /// branch: [`Self::Single`]. Otherwise [`Self::Union`], up to
+    /// [`MAX_UNION_BRANCHES`] branches.
+    fn choose(row_comparison: bool, branches: usize) -> Self {
+        if row_comparison || !(2..=MAX_UNION_BRANCHES).contains(&branches) {
+            Self::Single
+        } else {
+            Self::Union
+        }
+    }
+}
+
+/// A keyset read's statement: the WHERE of each branch it reads (none: no
+/// predicate at all; several: a [`Strategy::Union`]), the ORDER BY, and the
+/// parameters: the filter's, then the cursor's.
+pub(super) struct PageQuery<'a> {
+    pub branches: Vec<String>,
     pub order: String,
     /// Rows to pass over before the page (see [`Seek::AfterSkipping`]).
     pub skip: usize,
-    /// Indexes into the cursor's values, one per `$n`, in order.
+    /// The strategy written: read by the tests and the benchmark.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the tests and the benchmark")
+    )]
+    pub strategy: Strategy,
+    filter: Option<&'a FilterSql>,
+    /// Indexes into the cursor's values, one per `$n` after the filter's,
+    /// in order.
     params: Vec<usize>,
     cursor: Option<CursorValues>,
 }
 
-impl PageQuery {
-    /// The parameters, typed text with each column's own type.
+impl PageQuery<'_> {
+    /// The parameters: the filter's values, then the cursor's, typed text
+    /// with each column's own type.
     pub fn params(&self) -> Vec<(&(dyn ToSql + Sync), Type)> {
-        let Some(cursor) = &self.cursor else {
-            return Vec::new();
-        };
-        self.params
-            .iter()
-            .map(|&index| {
+        let mut params: Vec<(&(dyn ToSql + Sync), Type)> = self
+            .filter
+            .map(|filter| filter.params().collect())
+            .unwrap_or_default();
+        if let Some(cursor) = &self.cursor {
+            params.extend(self.params.iter().map(|&index| {
                 let value = cursor.values()[index]
                     .as_ref()
                     .expect("only non-NULL values are bound");
                 (value as &(dyn ToSql + Sync), value.param_type())
-            })
-            .collect()
+            }));
+        }
+        params
+    }
+}
+
+/// `filter` and `predicate` both, as one WHERE.
+fn conjoin(filter: Option<&FilterSql>, predicate: String) -> String {
+    match filter {
+        Some(filter) => format!("{} AND ({predicate})", filter.sql),
+        None => predicate,
     }
 }
 
 /// The predicate and order of a keyset read of `view` from `seek`.
-pub(super) fn page_query(view: &ViewSpec, seek: &Seek) -> PageQuery {
+pub(super) fn page_query<'a>(view: &'a ViewSpec, seek: &Seek) -> PageQuery<'a> {
     let names: Vec<String> = view
         .sort
         .iter()
@@ -759,12 +996,18 @@ pub(super) fn page_query(view: &ViewSpec, seek: &Seek) -> PageQuery {
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let filter = view.filter.as_ref();
     let (inclusive, cursor) = match seek {
         Seek::First | Seek::Last => {
             return PageQuery {
-                predicate: None,
+                branches: filter
+                    .map(|filter| filter.sql.clone())
+                    .into_iter()
+                    .collect(),
                 order,
                 skip: 0,
+                strategy: Strategy::Single,
+                filter,
                 params: Vec::new(),
                 cursor: None,
             };
@@ -775,6 +1018,12 @@ pub(super) fn page_query(view: &ViewSpec, seek: &Seek) -> PageQuery {
         | Seek::BeforeSkipping(cursor, _) => (false, cursor),
         Seek::AtOrAfter(cursor) | Seek::AtOrBefore(cursor) => (true, cursor),
     };
+    // A cursor seek binds the filter's values too, even when a fault leaves
+    // its SQL out: the parameter numbers stay the same.
+    #[cfg(test)]
+    let filtered = if faults.unfiltered_seek { None } else { filter };
+    #[cfg(not(test))]
+    let filtered = filter;
     // In the read's own direction, "before" a cursor is "after" it.
     let columns = if backward && !invert {
         // The fault: the predicate still looks backward, the order does not.
@@ -783,27 +1032,73 @@ pub(super) fn page_query(view: &ViewSpec, seek: &Seek) -> PageQuery {
         columns
     };
     let values = cursor.values.values();
-    let mut builder = Predicate { params: Vec::new() };
+    let base = filter.map_or(0, FilterSql::len);
+    #[cfg(test)]
+    let base = if faults.cursor_params_from_one {
+        0
+    } else {
+        base
+    };
     #[cfg(test)]
     let forced_rows = faults.row_comparison_with_nulls;
     #[cfg(not(test))]
     let forced_rows = false;
-    let predicate = builder.after(&columns, &names, values, inclusive, forced_rows);
+    let same_way = columns
+        .iter()
+        .all(|sorted| sorted.descending == columns[0].descending);
+    let complete =
+        columns.iter().all(|sorted| sorted.not_null) && values.iter().all(Option::is_some);
+    let row_comparison = same_way && (complete || forced_rows);
+    let mut union = Predicate::new(base);
+    let terms = union.terms(&columns, &names, values, inclusive);
+    let chosen = Strategy::choose(row_comparison, terms.len());
+    #[cfg(test)]
+    let chosen = faults.strategy.unwrap_or(chosen);
+    let (strategy, branches, params) = match chosen {
+        Strategy::Union if !terms.is_empty() => (
+            Strategy::Union,
+            terms
+                .into_iter()
+                .map(|term| conjoin(filtered, term))
+                .collect(),
+            union.params,
+        ),
+        _ => {
+            let mut single = Predicate::new(base);
+            let predicate = single.after(&columns, &names, values, inclusive, forced_rows);
+            (
+                Strategy::Single,
+                vec![conjoin(filtered, predicate)],
+                single.params,
+            )
+        }
+    };
     PageQuery {
-        predicate: Some(predicate),
+        branches,
         order,
         skip: seek.skip(),
-        params: builder.params,
+        strategy,
+        filter,
+        params,
         cursor: Some(cursor.values.clone()),
     }
 }
 
-/// Builds a predicate, numbering each non-NULL cursor value it binds once.
+/// Builds a predicate, numbering each non-NULL cursor value it binds once,
+/// after the `base` parameters the filter binds.
 struct Predicate {
+    base: usize,
     params: Vec<usize>,
 }
 
 impl Predicate {
+    fn new(base: usize) -> Self {
+        Self {
+            base,
+            params: Vec::new(),
+        }
+    }
+
     fn param(&mut self, index: usize) -> String {
         let number = match self.params.iter().position(|&bound| bound == index) {
             Some(position) => position + 1,
@@ -812,7 +1107,53 @@ impl Predicate {
                 self.params.len()
             }
         };
-        format!("${number}")
+        format!("${}", self.base + number)
+    }
+
+    /// The terms of "after `values`" (or at them, when `inclusive`) in the
+    /// order of `columns`, each a conjunction of equalities and at most one
+    /// range: the branches of a [`Strategy::Union`]. Their union is exactly
+    /// [`Self::after`]'s rows, and no two overlap.
+    fn terms(
+        &mut self,
+        columns: &[SortColumn],
+        names: &[String],
+        values: &[Option<super::value::TypedText>],
+        inclusive: bool,
+    ) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        let mut equal: Vec<String> = Vec::new();
+        for (index, (sorted, name)) in columns.iter().zip(names).enumerate() {
+            let op = if sorted.descending { "<" } else { ">" };
+            let nulls_last = !sorted.nulls_first;
+            let mut afters: Vec<String> = Vec::new();
+            match &values[index] {
+                Some(_) => {
+                    afters.push(format!(
+                        "{name} OPERATOR(pg_catalog.{op}) {}",
+                        self.param(index)
+                    ));
+                    if nulls_last && !sorted.not_null {
+                        afters.push(format!("{name} IS NULL"));
+                    }
+                }
+                None if nulls_last => {}
+                None => afters.push(format!("{name} IS NOT NULL")),
+            }
+            for after in afters {
+                let mut parts = equal.clone();
+                parts.push(after);
+                terms.push(parts.join(" AND "));
+            }
+            equal.push(match &values[index] {
+                Some(_) => format!("{name} OPERATOR(pg_catalog.=) {}", self.param(index)),
+                None => format!("{name} IS NULL"),
+            });
+        }
+        if inclusive {
+            terms.push(equal.join(" AND "));
+        }
+        terms
     }
 
     /// Rows after `values` (or at them, when `inclusive`) in the order of
@@ -946,7 +1287,7 @@ mod tests {
             .iter()
             .map(|value| value.map(|text| TypedText::forged(23, text)))
             .collect();
-        let mut builder = Predicate { params: Vec::new() };
+        let mut builder = Predicate::new(0);
         let sql = builder.after(columns, &names(columns.len()), &values, inclusive, false);
         (sql, builder.params)
     }

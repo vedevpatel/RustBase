@@ -31,8 +31,9 @@ pub enum Step {
 
 /// The navigation state of the page on screen.
 pub(in crate::postgres) struct Paging {
-    /// The view the pages belong to. P2.1b.1 has no sort or filter
-    /// controls, so this is always the default: primary key order.
+    /// The view the page was read for (its filter and ordering): every step
+    /// from it asks for the same view. Taken from the page, never from the
+    /// page before, so a page of a new view never steps in the old one.
     view: ViewRequest,
     rows: usize,
     mode: Mode,
@@ -81,6 +82,9 @@ impl Paging {
         page: &TablePage,
         landed: Option<Landed>,
     ) -> Self {
+        // A page of another view starts its own count: nothing of the
+        // previous view's place carries over.
+        let previous = previous.filter(|paging| paging.view == page.view);
         let rows = page.row_count();
         let note = page.reset.map(|reset| match reset {
             Reset::ViewChanged => {
@@ -113,7 +117,7 @@ impl Paging {
             }
         };
         Self {
-            view: previous.map(|p| p.view.clone()).unwrap_or_default(),
+            view: page.view.clone(),
             rows,
             mode,
             note,

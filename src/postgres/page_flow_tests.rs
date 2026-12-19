@@ -68,9 +68,14 @@ enum Source {
 struct Pane {
     session: Session,
     flow: PageFlow<()>,
-    table: usize,
+    /// The table, by schema and name: an index into the session's list
+    /// would name another table after a reconnect, whose catalog lists
+    /// whatever other tests created meanwhile.
+    table: (String, String),
     paging: Option<Paging>,
     page: Option<Arc<TablePage>>,
+    /// The view `How::View` asks for (P2.1c.1).
+    view: ViewRequest,
 }
 
 impl Pane {
@@ -80,11 +85,7 @@ impl Pane {
     }
 
     async fn open_on(session: Session, schema: &str, name: &str) -> Self {
-        let table = session
-            .tables
-            .iter()
-            .position(|table| table.schema == schema && table.name == name)
-            .unwrap_or_else(|| panic!("{schema}.{name} is not listed"));
+        let table = (schema.to_owned(), name.to_owned());
         let mut flow = PageFlow::new();
         flow.begin_session(&session);
         let mut pane = Self {
@@ -93,13 +94,24 @@ impl Pane {
             table,
             paging: None,
             page: None,
+            view: ViewRequest::default(),
         };
         assert_eq!(pane.show(How::Open).await.unwrap(), Source::Server);
         pane
     }
 
+    /// The table's place in the current session's list.
+    fn index(&self) -> usize {
+        let (schema, name) = &self.table;
+        self.session
+            .tables
+            .iter()
+            .position(|table| table.schema == *schema && table.name == *name)
+            .unwrap_or_else(|| panic!("{schema}.{name} is not listed"))
+    }
+
     fn table(&self) -> TableRef {
-        self.session.tables[self.table].clone()
+        self.session.tables[self.index()].clone()
     }
 
     fn ask(&self, how: How) -> PageAsk {
@@ -111,7 +123,14 @@ impl Pane {
                 .and_then(|paging| paging.ask(step))
                 .unwrap_or_else(|| panic!("{step:?} is not offered")),
             How::Retry => self.ask(How::Step(Step::Refresh)),
+            How::View => PageAsk::new(Target::Open, self.view.clone()),
         }
+    }
+
+    /// Shows the first page of `view`, as the pane's `set_view` does.
+    async fn set_view(&mut self, view: &ViewRequest) -> Result<Source, ReadError> {
+        self.view = view.clone();
+        self.show(How::View).await
     }
 
     /// Shows the page `how` asks for, as the pane does.
@@ -225,7 +244,7 @@ impl Pane {
             Instant::now(),
         )?;
         let ask = planned.ask.clone();
-        let request = PageRequest::new(&self.session, self.table, ask.clone()).unwrap();
+        let request = PageRequest::new(&self.session, self.index(), ask.clone()).unwrap();
         let receiver = request.speculate(runtime().unwrap());
         let id = self.flow.launched(planned, receiver.clone(), |_, _| ());
         Some(Flight { id, receiver, ask })
@@ -1103,5 +1122,211 @@ fn expired_pages_and_their_aliases_are_never_served() {
             Source::Server,
             "an expired alias stayed"
         );
+    });
+}
+
+/// The filter `id > after`, or `id <= before` read newest first, of `t`:
+/// two views whose rows never overlap.
+fn above(meta: &TableMeta, after: usize) -> ViewRequest {
+    use crate::postgres::filter::{ColumnRef, Condition, Filter, Operator};
+    ViewRequest::new(
+        crate::postgres::keyset::Ordering::default(),
+        Some(
+            Filter::condition(Condition::value(
+                ColumnRef::of(meta, 0),
+                Operator::Greater,
+                &after.to_string(),
+            ))
+            .unwrap(),
+        ),
+    )
+}
+
+fn below_descending(meta: &TableMeta, before: usize) -> ViewRequest {
+    use crate::postgres::filter::{ColumnRef, Condition, Filter, Operator};
+    use crate::postgres::keyset::{Ordering, SortKey};
+    ViewRequest::new(
+        Ordering::by([SortKey::descending(meta.columns[0].attnum)]),
+        Some(
+            Filter::condition(Condition::value(
+                ColumnRef::of(meta, 0),
+                Operator::LessOrEqual,
+                &before.to_string(),
+            ))
+            .unwrap(),
+        ),
+    )
+}
+
+/// Filtering and sorting (P2.1c.1) in the pane's routing. A new view starts
+/// from its first page. A prefetch of the old view still in flight is not
+/// joined by the new view's read, lands in the cache under its own view,
+/// and is never shown. Going back to a view already read is served from the
+/// cache: changing views invalidates nothing. The same filter made again is
+/// the same view; the same conditions grouped otherwise are another.
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn views_never_share_pages_cursors_or_flights() {
+    run(async {
+        use crate::postgres::filter::{ColumnRef, Condition, Expr, Filter, Operator};
+        let owner = owner().await;
+        provision(&owner, "p21c1_views", 300).await;
+        let mut pane = Pane::open("p21c1_views", "t").await;
+        let meta = pane.page.as_ref().unwrap().meta().clone();
+        let a = above(&meta, 150);
+        let b = below_descending(&meta, 150);
+
+        assert_eq!(pane.set_view(&a).await.unwrap(), Source::Server);
+        assert_eq!(pane.ids(), ids(151, 250));
+        assert_eq!(
+            pane.position(),
+            Some(0),
+            "a new view starts at its first row"
+        );
+        // The next page of A is being prefetched when the view changes.
+        let flight = pane.prefetch().expect("A's next page");
+        assert_eq!(flight.ask.view, a);
+        let reads = pane.reads();
+        assert_eq!(
+            pane.set_view(&b).await.unwrap(),
+            Source::Server,
+            "B joined A's prefetch"
+        );
+        let mut expected_b = ids(51, 150);
+        expected_b.reverse();
+        assert_eq!(pane.ids(), expected_b);
+        assert_eq!(pane.page.as_ref().unwrap().view, b);
+        // A's prefetch lands: kept for A, never shown.
+        assert_eq!(pane.land(flight).await.0, Landed::Kept);
+        assert_eq!(
+            pane.ids(),
+            expected_b,
+            "a prefetch of another view was shown"
+        );
+        // B's own steps stay in B.
+        assert_eq!(
+            pane.show(How::Step(Step::Next)).await.unwrap(),
+            Source::Server
+        );
+        assert_eq!(
+            pane.ids(),
+            vec!["50".to_owned()]
+                .into_iter()
+                .chain((1..50).rev().map(|i| i.to_string()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pane.page.as_ref().unwrap().view, b);
+        // Back to A: its first page, and its prefetched second, from the
+        // cache. Nothing was invalidated by the change.
+        let before = pane.reads();
+        assert_eq!(pane.set_view(&a).await.unwrap(), Source::Cache);
+        assert_eq!(pane.ids(), ids(151, 250));
+        assert_eq!(
+            pane.show(How::Step(Step::Next)).await.unwrap(),
+            Source::Cache
+        );
+        assert_eq!(pane.ids(), ids(251, 300));
+        assert_eq!(pane.reads(), before, "going back to a cached view read");
+        assert!(pane.reads() > reads);
+        // The same filter, made again: the same view.
+        let again = above(&meta, 150);
+        assert!(!Arc::ptr_eq(
+            again.filter.as_ref().unwrap(),
+            a.filter.as_ref().unwrap()
+        ));
+        assert_eq!(pane.set_view(&again).await.unwrap(), Source::Cache);
+        // Another value, or the same conditions grouped otherwise: another view.
+        assert_eq!(
+            pane.set_view(&above(&meta, 151)).await.unwrap(),
+            Source::Server
+        );
+        assert_eq!(pane.ids(), ids(152, 251));
+        let id = ColumnRef::of(&meta, 0);
+        let c = |operator, value: usize| {
+            Expr::Condition(Condition::value(id, operator, &value.to_string()))
+        };
+        let grouped = |expr| ViewRequest::new(Default::default(), Some(Filter::new(expr).unwrap()));
+        // id > 280 AND (id < 10 OR id > 290)  vs  (id > 280 AND id < 10) OR id > 290
+        let one = grouped(Expr::all([
+            c(Operator::Greater, 280),
+            Expr::any([c(Operator::Less, 10), c(Operator::Greater, 290)]),
+        ]));
+        let other = grouped(Expr::any([
+            Expr::all([c(Operator::Greater, 280), c(Operator::Less, 10)]),
+            c(Operator::Greater, 290),
+        ]));
+        assert_ne!(one, other);
+        assert_eq!(pane.set_view(&one).await.unwrap(), Source::Server);
+        assert_eq!(pane.ids(), ids(291, 300));
+        assert_eq!(pane.set_view(&other).await.unwrap(), Source::Server);
+        assert_eq!(pane.ids(), ids(291, 300));
+        // Refresh stays authoritative in a filtered view.
+        assert_eq!(
+            pane.show(How::Step(Step::Refresh)).await.unwrap(),
+            Source::Server
+        );
+        assert_eq!(pane.page.as_ref().unwrap().view, other);
+    });
+}
+
+/// The negative control for the test above: were the cache keyed without
+/// the filter (as a filter signature that two views could share would
+/// allow), view B would be served view A's page. The real keys tell them
+/// apart; a key with the filter stripped does not, and serves A's rows for
+/// B, which the row check catches.
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn a_key_without_the_filter_would_serve_another_views_page() {
+    run(async {
+        let owner = owner().await;
+        provision(&owner, "p21c1_contaminate", 300).await;
+        let mut pane = Pane::open("p21c1_contaminate", "t").await;
+        let meta = pane.page.as_ref().unwrap().meta().clone();
+        let a = above(&meta, 150);
+        let b = above(&meta, 200);
+        pane.set_view(&a).await.unwrap();
+        let page_a = pane.page.clone().unwrap();
+        let oid = pane.table().oid();
+        let key = |view: &ViewRequest| PageKey::new(oid, &PageAsk::new(Target::Open, view.clone()));
+        let stripped = |view: &ViewRequest| ViewRequest {
+            filter: None,
+            ..view.clone()
+        };
+        assert_ne!(key(&a), key(&b));
+        assert_eq!(key(&stripped(&a)), key(&stripped(&b)));
+        let mut cache: PageCaches<PageKey, Cached> = PageCaches::new(Limits::default());
+        let project = ProjectId::next();
+        let scope = PageFlow::<()>::scope(&pane.session);
+        cache.set_scope(project, scope.clone());
+        let now = Instant::now();
+        for (key_a, key_b, contaminated) in [
+            (key(&a), key(&b), false),
+            (key(&stripped(&a)), key(&stripped(&b)), true),
+        ] {
+            let epoch = cache.epoch(project);
+            cache.admit(
+                project,
+                &scope,
+                key_a,
+                Arc::new(Cached {
+                    page: page_a.clone(),
+                    landed: None,
+                }),
+                page_a.read_at,
+                epoch,
+                now,
+            );
+            let served = cache.lookup(project, &scope, &key_b, now, |_| true);
+            let shown_for_b = served.map(|cached| {
+                (0..cached.page.row_count())
+                    .map(|row| cached.page.cell(row, 0).raw().into_owned())
+                    .collect::<Vec<_>>()
+            });
+            let correct_for_b = shown_for_b
+                .as_ref()
+                .is_none_or(|shown| *shown == ids(201, 300));
+            assert_eq!(!correct_for_b, contaminated, "{shown_for_b:?}");
+            cache.clear(project);
+        }
     });
 }

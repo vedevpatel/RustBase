@@ -16,14 +16,14 @@ use crate::postgres::keyset::{
 };
 use crate::postgres::value::{CursorProblem, CursorValues, TypedText};
 
-async fn connect() -> Session {
+pub(super) async fn connect() -> Session {
     Session::connect(&schema_endpoint(), &fixture_password())
         .await
         .unwrap()
         .0
 }
 
-fn table_in(session: &Session, schema: &str, name: &str) -> TableRef {
+pub(super) fn table_in(session: &Session, schema: &str, name: &str) -> TableRef {
     session
         .tables
         .iter()
@@ -33,7 +33,7 @@ fn table_in(session: &Session, schema: &str, name: &str) -> TableRef {
 }
 
 /// A request for `target` in `view`, `rows` rows a page.
-fn ask(target: Target, view: &ViewRequest, rows: usize) -> PageAsk {
+pub(super) fn ask(target: Target, view: &ViewRequest, rows: usize) -> PageAsk {
     PageAsk {
         rows: Some(rows),
         ..PageAsk::new(target, view.clone())
@@ -41,7 +41,7 @@ fn ask(target: Target, view: &ViewRequest, rows: usize) -> PageAsk {
 }
 
 /// Each row's primary key, as the page read it.
-fn keys_of(page: &TablePage) -> Vec<Vec<String>> {
+pub(super) fn keys_of(page: &TablePage) -> Vec<Vec<String>> {
     (0..page.row_count())
         .map(|row| match page.row_key(row) {
             Ok(key) => key
@@ -58,17 +58,22 @@ fn keys_of(page: &TablePage) -> Vec<Vec<String>> {
 /// What [`keys_of`] gives for a row whose key is too large to send.
 const TOO_LARGE: &str = "<key over 8 KiB>";
 
-fn keyset(page: &TablePage) -> &KeysetPage {
+pub(super) fn keyset(page: &TablePage) -> &KeysetPage {
     page.keyset.as_ref().expect("a keyset page")
 }
 
-fn cursor(side: &Option<Result<Cursor, CursorProblem>>) -> Cursor {
+pub(super) fn cursor(side: &Option<Result<Cursor, CursorProblem>>) -> Cursor {
     side.clone().expect("a row").expect("a cursor")
 }
 
 /// The oracle: every row's `key` (text expressions, in key order) in
 /// `order`, under the pinned settings the app reads with.
-async fn oracle(owner: &Client, table: &str, key: &str, order: &str) -> Vec<Vec<String>> {
+pub(super) async fn oracle(
+    owner: &Client,
+    table: &str,
+    key: &str,
+    order: &str,
+) -> Vec<Vec<String>> {
     owner
         .batch_execute(&format!("{BEGIN}; {PINNED_SETTINGS}"))
         .await
@@ -84,7 +89,7 @@ async fn oracle(owner: &Client, table: &str, key: &str, order: &str) -> Vec<Vec<
 }
 
 /// The `attnum` of `column` in `table`.
-async fn attnum(owner: &Client, table: &str, column: &str) -> i16 {
+pub(super) async fn attnum(owner: &Client, table: &str, column: &str) -> i16 {
     owner
         .query_one(
             "SELECT attnum FROM pg_attribute WHERE attrelid = $1::text::regclass AND attname = $2",
@@ -102,7 +107,7 @@ async fn attnum(owner: &Client, table: &str, column: &str) -> i16 {
 /// on an unchanged table), and the pages are joined as they come, so a row
 /// shown twice or skipped fails the comparison with the oracle. Gives up
 /// after `limit` pages, so a broken engine cannot loop forever.
-async fn travel(
+pub(super) async fn travel(
     reader: &ReadConnection,
     table: &TableRef,
     view: &ViewRequest,
@@ -191,7 +196,7 @@ async fn check_view(
 /// Direction changes: two pages on from First, one back, two on, then back
 /// to the start. Every page must be exactly the oracle's rows at its place,
 /// so a page that repeats or skips rows on turning fails.
-async fn zigzag(
+pub(super) async fn zigzag(
     reader: &ReadConnection,
     table: &TableRef,
     view: &ViewRequest,
@@ -1221,7 +1226,7 @@ fn keyset_follows_concurrent_changes() {
 }
 
 /// Runs `test` on a thread with a 32 MiB stack, and fails as it fails.
-fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
+pub(super) fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(32 << 20)
         .spawn(test)
@@ -1268,15 +1273,27 @@ fn keyset_plans_start_at_the_cursor() {
             ordering: SortOrder::by([SortKey::descending(grp)]),
             ..ViewRequest::default()
         };
+        let mut expanded = mixed.clone();
+        expanded.faults.strategy = Some(keyset::Strategy::Single);
         // Rows a read may touch: a page and its look-ahead, both ways. The
-        // mixed-direction ordering cannot be one index range: its leading
-        // bound starts the scan at the cursor's group, so it may also read
-        // the rest of that group (5,000 rows here), however deep the cursor.
+        // mixed-direction ordering cannot be one index range. Read as one
+        // expanded predicate (P2.1b.1), its leading bound starts the scan at
+        // the cursor's group, so it may also read the rest of that group
+        // (5,000 rows here), however deep the cursor. Read as two branches
+        // (P2.1c.1's union: the rest of the group, then the groups after it,
+        // each in index order under the page's limit), it reads at most a
+        // page and its look-ahead per branch.
         for (name, label, view, bound) in [
             ("one", "id", ViewRequest::default(), 2 * 101 + 50),
             ("two", "a, b", ViewRequest::default(), 2 * 101 + 50),
             ("grouped", "grp ASC, id", duplicates, 2 * 101 + 50),
-            ("grouped", "grp DESC, id", mixed, 5_000 + 2 * 101 + 50),
+            ("grouped", "grp DESC, id", mixed, 2 * 101 + 50),
+            (
+                "grouped",
+                "grp DESC, id (expanded)",
+                expanded,
+                5_000 + 2 * 101 + 50,
+            ),
         ] {
             let table = table_in(&session, "p21b1_plans", name);
             // Deep into the table: 40,000 rows in, by key.
@@ -1292,7 +1309,7 @@ fn keyset_plans_start_at_the_cursor() {
                             "grouped" => "ARRAY[grp::text, id::text]",
                             _ => "ARRAY[id::text]",
                         },
-                        label
+                        label.trim_end_matches(" (expanded)")
                     ),
                     &[],
                 )
@@ -1321,13 +1338,8 @@ fn keyset_plans_start_at_the_cursor() {
             let at = cursor(&keyset(&probe).first).forged(values);
             for seek in [Seek::After(at.clone()), Seek::Before(at.clone())] {
                 let query = keyset::page_query(&spec, &seek);
-                let (declare, _) = meta.keyset_select(
-                    &spec.sort_columns(),
-                    query.predicate.as_deref(),
-                    &query.order,
-                    101,
-                    0,
-                );
+                let (declare, _) =
+                    meta.keyset_select(&spec.sort_columns(), &query.branches, &query.order, 101, 0);
                 let select = declare
                     .split_once(" CURSOR FOR ")
                     .expect("a DECLARE")
@@ -1355,7 +1367,7 @@ fn keyset_plans_start_at_the_cursor() {
 
 /// `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` of `sql` with `params`, run as
 /// the owner under the pinned settings.
-async fn explain(
+pub(super) async fn explain(
     owner: &Client,
     sql: &str,
     params: &[(&(dyn ToSql + Sync), Type)],
@@ -1376,7 +1388,7 @@ async fn explain(
 }
 
 /// A `json` value's text: its binary form is the text itself.
-struct Json(String);
+pub(super) struct Json(String);
 
 impl<'a> tokio_postgres::types::FromSql<'a> for Json {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
@@ -1390,7 +1402,7 @@ impl<'a> tokio_postgres::types::FromSql<'a> for Json {
 
 /// Rows every scan node of `plan` produced or removed by a filter: the work
 /// done on the table, whatever was returned.
-fn rows_read(plan: &serde_json::Value) -> u64 {
+pub(super) fn rows_read(plan: &serde_json::Value) -> u64 {
     fn walk(node: &serde_json::Value) -> u64 {
         let own = match node["Node Type"].as_str() {
             Some(kind) if kind.contains("Scan") => {
