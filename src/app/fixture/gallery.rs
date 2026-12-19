@@ -291,6 +291,12 @@ impl Fixture {
                 pane.fixture_open_table("app", "orders", window, cx)
             })?;
             self.frames(15, cx).await;
+            if std::env::var_os("RUSTBASE_GALLERY_SORT").is_some() {
+                count += self
+                    .sort_gallery(&dir, tag, drawer, pane.clone(), cx)
+                    .await?;
+                continue;
+            }
             // 1. The default grouped catalog (docked) or the grid (drawer layout).
             self.shot(&dir, &format!("{tag}-01-default"), cx).await?;
             count += 1;
@@ -365,6 +371,78 @@ impl Fixture {
                 .await?;
             count += 1;
         }
+        Ok(count)
+    }
+
+    /// P2.1c.2 sort states, over `app.orders` (`RUSTBASE_GALLERY_SORT=1`).
+    async fn sort_gallery(
+        &self,
+        dir: &Path,
+        tag: &str,
+        drawer: bool,
+        pane: Entity<PostgresPane>,
+        cx: &mut AsyncApp,
+    ) -> Result<usize, String> {
+        let mut count = 0;
+        let act =
+            |cx: &mut AsyncApp,
+             f: &dyn Fn(&mut PostgresPane, &mut Window, &mut Context<PostgresPane>)| {
+                let pane = pane.clone();
+                cx.update_window(self.window, |_, window, cx| {
+                    pane.update(cx, |pane, cx| f(pane, window, cx))
+                })
+                .map_err(|_| "closed".to_string())
+            };
+        let settle = async |me: &Fixture, cx: &mut AsyncApp| {
+            me.frames(20, cx).await;
+        };
+        if drawer {
+            let open = self.read(cx, |view, _, _| view.shell.sidebar.drawer(view.shell.mode))?;
+            if open {
+                self.update(cx, |view, window, cx| view.toggle_sidebar(window, cx))?;
+            }
+        }
+        self.update(cx, |view, window, cx| window.focus(&view.focus, cx))?;
+        self.shot(dir, &format!("{tag}-s01-default"), cx).await?;
+        count += 1;
+
+        // The popover opens empty, with one row to fill.
+        act(cx, &|pane, window, cx| pane.open_sort(window, cx))?;
+        self.shot(dir, &format!("{tag}-s02-popover-open"), cx)
+            .await?;
+        count += 1;
+
+        // Header clicks: one column, then a secondary one.
+        act(cx, &|pane, window, cx| pane.close_sort(window, cx))?;
+        act(cx, &|pane, window, cx| {
+            pane.header_sort(4, false, window, cx)
+        })?;
+        settle(self, cx).await;
+        act(cx, &|pane, window, cx| {
+            pane.header_sort(3, true, window, cx)
+        })?;
+        settle(self, cx).await;
+        // A second click on total flips it to descending.
+        act(cx, &|pane, window, cx| {
+            pane.header_sort(3, true, window, cx)
+        })?;
+        settle(self, cx).await;
+        self.shot(dir, &format!("{tag}-s03-active-indicators"), cx)
+            .await?;
+        count += 1;
+
+        // The popover over the sort in place.
+        act(cx, &|pane, window, cx| pane.open_sort(window, cx))?;
+        self.shot(dir, &format!("{tag}-s04-popover-two-columns"), cx)
+            .await?;
+        count += 1;
+
+        // The same, with a third column added, a NULLS choice changed.
+        act(cx, &|pane, window, cx| pane.fixture_draft_sort(window, cx))?;
+        self.shot(dir, &format!("{tag}-s05-popover-draft"), cx)
+            .await?;
+        count += 1;
+        act(cx, &|pane, window, cx| pane.close_sort(window, cx))?;
         Ok(count)
     }
 }

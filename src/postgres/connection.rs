@@ -2570,6 +2570,10 @@ impl GridSource for TablePage {
         self.meta.columns[col].primary_key
     }
 
+    fn sort_mark(&self, col: usize) -> Option<crate::grid::SortMark> {
+        super::browser::sort_mark(self.view.ordering.keys(), self.meta.columns[col].attnum)
+    }
+
     fn row_offset(&self) -> usize {
         self.offset
     }
@@ -2653,6 +2657,10 @@ impl GridSource for PlacedPage {
 
     fn primary_key(&self, col: usize) -> bool {
         self.page.primary_key(col)
+    }
+
+    fn sort_mark(&self, col: usize) -> Option<crate::grid::SortMark> {
+        self.page.sort_mark(col)
     }
 
     fn row_offset(&self) -> usize {

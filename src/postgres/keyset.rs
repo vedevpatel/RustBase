@@ -92,13 +92,6 @@ pub(super) struct SortKey {
     pub nulls_first: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no sort controls yet; P2.1c.2 is the first caller"
-    )
-)]
 impl SortKey {
     /// `ASC`, which puts NULLs last, as PostgreSQL's default does.
     pub fn ascending(attnum: i16) -> Self {
@@ -135,15 +128,13 @@ impl SortKey {
 pub(super) struct Ordering(Box<[SortKey]>);
 
 impl Ordering {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no sort controls yet; P2.1c.2 is the first caller"
-        )
-    )]
     pub fn by(keys: impl IntoIterator<Item = SortKey>) -> Self {
         Self(keys.into_iter().collect())
+    }
+
+    /// The keys in priority order.
+    pub fn keys(&self) -> &[SortKey] {
+        &self.0
     }
 }
 
@@ -193,10 +184,7 @@ impl ViewRequest {
     /// The view ordered by `ordering` and filtered by `filter`.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "no sort or filter controls yet; P2.1c.2 is the first caller"
-        )
+        expect(dead_code, reason = "P2.1c.2's filter builder is the first caller")
     )]
     pub fn new(ordering: Ordering, filter: Option<Filter>) -> Self {
         Self {
