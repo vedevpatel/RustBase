@@ -59,7 +59,7 @@ Conditions follow SQL's three-valued logic, and a row is shown only when the who
 
 With the cursor's values (bounded by the 8 KiB cursor), a read stays far below PostgreSQL's 65,535 parameters.
 
-The tree is checked as written, before it is normalised, and without recursion: an empty group anywhere is refused (normalising would otherwise merge `a AND ()` into `a`), every group counts toward the nesting bound, a group of one member and a group inside a group of its own kind included, and a group with more members than the condition bound is refused before its members are visited. Only a tree within the bounds is normalised; equivalent spellings within them still compare equal.
+The tree is checked as written, before it is normalised, and without recursion: an empty group anywhere is refused (normalising would otherwise merge `a AND ()` into `a`), every group counts toward the nesting bound, a group of one member and a group inside a group of its own kind included, and a group with more members than the condition bound is refused before its members are visited. Only a tree within the bounds is normalised; equivalent spellings within them still compare equal. A tree that is refused is also freed without recursion (`Expr` drops iteratively), so a 100,000-level expression is rejected and discarded on an ordinary thread stack.
 
 ## Reads
 

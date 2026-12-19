@@ -339,23 +339,25 @@ impl Expr {
     /// into them, and groups of one member replaced by it. Order is kept.
     /// Equivalent spellings of one grouping then compare equal; different
     /// groupings never do.
-    fn normalised(self) -> Self {
+    fn normalised(mut self) -> Self {
         fn merge(members: Box<[Expr]>, all: bool) -> Vec<Expr> {
             let mut merged = Vec::with_capacity(members.len());
             for member in members.into_vec() {
-                match (member.normalised(), all) {
+                let mut member = member.normalised();
+                match (&mut member, all) {
                     (Expr::All(inner), true) | (Expr::Any(inner), false) => {
-                        merged.extend(inner.into_vec())
+                        merged.append(&mut std::mem::take(inner).into_vec())
                     }
-                    (other, _) => merged.push(other),
+                    _ => merged.push(member),
                 }
             }
             merged
         }
-        let (mut members, all) = match self {
+        // `Expr` has a `Drop`, so its members are taken out, not moved out.
+        let (mut members, all) = match &mut self {
             Self::Condition(_) => return self,
-            Self::All(members) => (merge(members, true), true),
-            Self::Any(members) => (merge(members, false), false),
+            Self::All(members) => (merge(std::mem::take(members), true), true),
+            Self::Any(members) => (merge(std::mem::take(members), false), false),
         };
         if members.len() == 1 {
             return members.pop().expect("one member");
@@ -364,6 +366,29 @@ impl Expr {
             Self::All(members.into())
         } else {
             Self::Any(members.into())
+        }
+    }
+}
+
+/// Dropping a tree walks it with a list of its own, not the call stack, so a
+/// tree of any depth is freed on any thread. [`Filter::new`] refuses deep
+/// trees without recursing, but it still has to drop what it refused, and
+/// the derived drop recurses once per level.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let (Self::All(members) | Self::Any(members)) = self else {
+            return;
+        };
+        if members.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(members).into_vec();
+        while let Some(mut expr) = pending.pop() {
+            // Emptied here, so its own drop (at the end of this turn) has
+            // nothing left to walk.
+            if let Self::All(members) | Self::Any(members) = &mut expr {
+                pending.append(&mut std::mem::take(members).into_vec());
+            }
         }
     }
 }
@@ -1115,25 +1140,125 @@ mod tests {
             Some(FilterError::TooDeep),
             "single-member wrappers count too"
         );
-        // Very deep input is refused without recursing into it. (Building
-        // and dropping such a tree recurses; the thread gives it room.)
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn(|| {
-                let table = self::meta();
-                let mut expr = cond(&table, 0, Operator::Equal, "1");
-                for _ in 0..100_000 {
-                    expr = Expr::all([expr]);
-                }
-                assert_eq!(Filter::new(expr).err(), Some(FilterError::TooDeep));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        // Very deep input is refused, and then discarded, without recursing
+        // into it, on this thread's ordinary stack.
+        assert_eq!(
+            Filter::new(deep_chain(&meta, 100_000)).err(),
+            Some(FilterError::TooDeep)
+        );
         // Too wide: refused before its members are visited.
         assert_eq!(
             Filter::new(Expr::any((0..=MAX_CONDITIONS).map(|_| leaf()))).err(),
             Some(FilterError::TooManyConditions)
+        );
+    }
+
+    /// `levels` single-member groups around one condition, built without
+    /// recursion.
+    fn deep_chain(meta: &TableMeta, levels: usize) -> Expr {
+        let mut expr = cond(meta, 0, Operator::Equal, "1");
+        for level in 0..levels {
+            expr = if level % 2 == 0 {
+                Expr::all([expr])
+            } else {
+                Expr::any([expr])
+            };
+        }
+        expr
+    }
+
+    #[test]
+    fn rejected_trees_are_discarded_without_recursion() {
+        let meta = meta();
+        let leaf = || cond(&meta, 0, Operator::Equal, "1");
+        let refused = |expr: Expr| {
+            assert!(matches!(
+                Filter::new(expr).err(),
+                Some(
+                    FilterError::TooDeep | FilterError::EmptyGroup | FilterError::TooManyConditions
+                )
+            ));
+        };
+        // An invalid shallow branch beside a deeply nested sibling, in
+        // either order: whichever the check reaches first, the whole tree
+        // is dropped afterwards.
+        for empty in [Expr::all([]), Expr::any([Expr::all([])])] {
+            refused(Expr::all([empty, deep_chain(&meta, 100_000)]));
+        }
+        refused(Expr::all([deep_chain(&meta, 100_000), Expr::any([])]));
+        refused(Expr::any([
+            deep_chain(&meta, 100_000),
+            Expr::all((0..=MAX_CONDITIONS).map(|_| leaf())),
+        ]));
+        // Deep on both sides, and deep with a condition at every level.
+        refused(Expr::all([
+            deep_chain(&meta, 100_000),
+            deep_chain(&meta, 100_000),
+        ]));
+        let mut comb = leaf();
+        for level in 0..100_000 {
+            comb = if level % 2 == 0 {
+                Expr::all([comb, leaf()])
+            } else {
+                Expr::any([leaf(), comb])
+            };
+        }
+        refused(comb);
+    }
+
+    /// The same shape with the compiler's recursive drop: a group of groups.
+    #[allow(dead_code, reason = "only built and dropped")]
+    enum Naive {
+        Leaf,
+        Group(Box<[Naive]>),
+    }
+
+    const NAIVE_CHILD: &str = "RUSTBASE_NAIVE_DROP_CHILD";
+
+    /// Runs only as the child of [`naive_drop_of_the_same_depth_overflows`].
+    #[test]
+    fn naive_drop_child() {
+        if std::env::var_os(NAIVE_CHILD).is_none() {
+            return;
+        }
+        // An ordinary thread's stack, which is also the test harness's.
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| {
+                let mut tree = Naive::Leaf;
+                for _ in 0..100_000 {
+                    tree = Naive::Group(Box::new([tree]));
+                }
+                drop(tree);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Negative control for the tests above: without iterative disposal, a
+    /// tree this deep does overflow an ordinary stack, so those tests would
+    /// notice. It runs in a child process because the overflow aborts it.
+    #[test]
+    #[cfg(unix)]
+    fn naive_drop_of_the_same_depth_overflows() {
+        use std::os::unix::process::ExitStatusExt;
+        let name = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("{name}::naive_drop_child"),
+                "--exact",
+                "--nocapture",
+            ])
+            .env(NAIVE_CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()
+            .unwrap();
+        // SIGABRT (Rust's overflow handler), SIGSEGV or SIGBUS.
+        assert!(
+            matches!(output.status.signal(), Some(6 | 10 | 11)),
+            "the control must overflow the stack, not {:?}",
+            output.status
         );
     }
 
