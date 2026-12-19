@@ -68,7 +68,10 @@ enum Source {
 struct Pane {
     session: Session,
     flow: PageFlow<()>,
-    table: usize,
+    /// The table, by schema and name: an index into the session's list
+    /// would name another table after a reconnect, whose catalog lists
+    /// whatever other tests created meanwhile.
+    table: (String, String),
     paging: Option<Paging>,
     page: Option<Arc<TablePage>>,
     /// The view `How::View` asks for (P2.1c.1).
@@ -82,11 +85,7 @@ impl Pane {
     }
 
     async fn open_on(session: Session, schema: &str, name: &str) -> Self {
-        let table = session
-            .tables
-            .iter()
-            .position(|table| table.schema == schema && table.name == name)
-            .unwrap_or_else(|| panic!("{schema}.{name} is not listed"));
+        let table = (schema.to_owned(), name.to_owned());
         let mut flow = PageFlow::new();
         flow.begin_session(&session);
         let mut pane = Self {
@@ -101,8 +100,18 @@ impl Pane {
         pane
     }
 
+    /// The table's place in the current session's list.
+    fn index(&self) -> usize {
+        let (schema, name) = &self.table;
+        self.session
+            .tables
+            .iter()
+            .position(|table| table.schema == *schema && table.name == *name)
+            .unwrap_or_else(|| panic!("{schema}.{name} is not listed"))
+    }
+
     fn table(&self) -> TableRef {
-        self.session.tables[self.table].clone()
+        self.session.tables[self.index()].clone()
     }
 
     fn ask(&self, how: How) -> PageAsk {
@@ -235,7 +244,7 @@ impl Pane {
             Instant::now(),
         )?;
         let ask = planned.ask.clone();
-        let request = PageRequest::new(&self.session, self.table, ask.clone()).unwrap();
+        let request = PageRequest::new(&self.session, self.index(), ask.clone()).unwrap();
         let receiver = request.speculate(runtime().unwrap());
         let id = self.flow.launched(planned, receiver.clone(), |_, _| ());
         Some(Flight { id, receiver, ask })
