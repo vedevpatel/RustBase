@@ -1,0 +1,10 @@
+commit: b75c697468d8599d22f2c9f2ef35abf8ec4c5b77 (tree 502dd488704643c5642dafa048517346d8a06e18)
+worktree: clean
+date: 2026-12-19T03:38:11Z
+cpu: Apple M4
+memory: 16 GiB
+os: Darwin 24.5.0
+power: Now drawing from 'Battery Power'
+low power mode: 1
+compile: 0 s
+fixture, provisioning and benchmark: 23 s

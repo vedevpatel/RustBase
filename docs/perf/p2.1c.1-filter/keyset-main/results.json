@@ -1,0 +1,1737 @@
+{
+  "server_version": "15.15 (Homebrew)",
+  "shared_buffers": "128MB",
+  "rows_per_table": 1000000,
+  "page_rows": 100,
+  "samples": 5,
+  "provisioning_s": 7.35637825,
+  "benchmark_s": 11.902046625,
+  "mismatches": 0,
+  "reads": [
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 0,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.376042,
+        "min": 0.355125,
+        "max": 0.42525
+      },
+      "explain": {
+        "execution_ms": 0.074,
+        "planning_ms": 0.041,
+        "shared_hit": 4,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 0,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.352125,
+        "min": 0.348667,
+        "max": 0.352875
+      },
+      "explain": {
+        "execution_ms": 0.073,
+        "planning_ms": 0.024,
+        "shared_hit": 4,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 0,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.371792,
+        "min": 0.36383299999999996,
+        "max": 0.372792
+      },
+      "explain": {
+        "execution_ms": 0.075,
+        "planning_ms": 0.055,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 200,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id < '101'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 10000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 1.327834,
+        "min": 1.2842500000000001,
+        "max": 1.42375
+      },
+      "explain": {
+        "execution_ms": 1.408,
+        "planning_ms": 0.026,
+        "shared_hit": 104,
+        "shared_read": 0,
+        "rows_scanned": 10202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 10000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.35508300000000004,
+        "min": 0.352,
+        "max": 0.358958
+      },
+      "explain": {
+        "execution_ms": 0.072,
+        "planning_ms": 0.029,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id > '10000'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 10000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.361375,
+        "min": 0.35266699999999995,
+        "max": 0.398291
+      },
+      "explain": {
+        "execution_ms": 0.07,
+        "planning_ms": 0.027,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id < '10101'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 100000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 9.71275,
+        "min": 9.504875,
+        "max": 10.527333
+      },
+      "explain": {
+        "execution_ms": 15.885,
+        "planning_ms": 0.079,
+        "shared_hit": 1012,
+        "shared_read": 0,
+        "rows_scanned": 100202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 100000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.347583,
+        "min": 0.316542,
+        "max": 0.41145899999999996
+      },
+      "explain": {
+        "execution_ms": 0.075,
+        "planning_ms": 0.038,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id > '100000'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 100000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.390208,
+        "min": 0.36866699999999997,
+        "max": 0.397041
+      },
+      "explain": {
+        "execution_ms": 0.071,
+        "planning_ms": 0.028,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id < '100101'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 500000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 48.956375,
+        "min": 48.497040999999996,
+        "max": 49.322542
+      },
+      "explain": {
+        "execution_ms": 108.321,
+        "planning_ms": 0.09,
+        "shared_hit": 3949,
+        "shared_read": 1097,
+        "rows_scanned": 500202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 500000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.403917,
+        "min": 0.383125,
+        "max": 0.41570799999999997
+      },
+      "explain": {
+        "execution_ms": 0.074,
+        "planning_ms": 0.038,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id > '500000'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 500000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.380292,
+        "min": 0.377292,
+        "max": 0.392167
+      },
+      "explain": {
+        "execution_ms": 0.068,
+        "planning_ms": 0.028,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id < '500101'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 999900,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 94.75183299999999,
+        "min": 93.876458,
+        "max": 94.848167
+      },
+      "explain": {
+        "execution_ms": 139.09,
+        "planning_ms": 0.069,
+        "shared_hit": 10087,
+        "shared_read": 0,
+        "rows_scanned": 1000100,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 999900,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.40299999999999997,
+        "min": 0.380625,
+        "max": 0.468833
+      },
+      "explain": {
+        "execution_ms": 0.075,
+        "planning_ms": 0.049,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 200,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": [
+          "(id > '999900'::bigint)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "single key",
+      "table": "big",
+      "order": "id",
+      "position": 999900,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.344791,
+        "min": 0.321,
+        "max": 0.38025
+      },
+      "explain": {
+        "execution_ms": 0.07,
+        "planning_ms": 0.025,
+        "shared_hit": 6,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on big_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 0,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.37841600000000003,
+        "min": 0.369708,
+        "max": 0.390459
+      },
+      "explain": {
+        "execution_ms": 0.085,
+        "planning_ms": 0.042,
+        "shared_hit": 4,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 0,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.373958,
+        "min": 0.369041,
+        "max": 0.377792
+      },
+      "explain": {
+        "execution_ms": 0.077,
+        "planning_ms": 0.032,
+        "shared_hit": 4,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 0,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.43916700000000003,
+        "min": 0.405708,
+        "max": 0.5055
+      },
+      "explain": {
+        "execution_ms": 0.078,
+        "planning_ms": 0.046,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 200,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) < ROW(1, 0))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 10000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 1.284959,
+        "min": 1.267666,
+        "max": 1.6075830000000002
+      },
+      "explain": {
+        "execution_ms": 1.581,
+        "planning_ms": 0.036,
+        "shared_hit": 95,
+        "shared_read": 0,
+        "rows_scanned": 10202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 10000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.41325,
+        "min": 0.406208,
+        "max": 0.429791
+      },
+      "explain": {
+        "execution_ms": 0.09,
+        "planning_ms": 0.04,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) > ROW(99, 99))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 10000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.439667,
+        "min": 0.419375,
+        "max": 0.487958
+      },
+      "explain": {
+        "execution_ms": 0.084,
+        "planning_ms": 0.039,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) < ROW(101, 0))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 100000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 9.489417,
+        "min": 9.248167,
+        "max": 9.643125000000001
+      },
+      "explain": {
+        "execution_ms": 13.554,
+        "planning_ms": 0.045,
+        "shared_hit": 914,
+        "shared_read": 0,
+        "rows_scanned": 100202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 100000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.40675,
+        "min": 0.3755,
+        "max": 0.41375
+      },
+      "explain": {
+        "execution_ms": 0.092,
+        "planning_ms": 0.05,
+        "shared_hit": 6,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) > ROW(999, 99))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 100000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.41383400000000004,
+        "min": 0.395375,
+        "max": 0.434542
+      },
+      "explain": {
+        "execution_ms": 0.087,
+        "planning_ms": 0.042,
+        "shared_hit": 6,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) < ROW(1001, 0))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 500000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 46.506083,
+        "min": 46.362874999999995,
+        "max": 47.085415999999995
+      },
+      "explain": {
+        "execution_ms": 67.806,
+        "planning_ms": 0.071,
+        "shared_hit": 4552,
+        "shared_read": 0,
+        "rows_scanned": 500202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 500000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.429833,
+        "min": 0.41308300000000003,
+        "max": 0.49137499999999995
+      },
+      "explain": {
+        "execution_ms": 0.086,
+        "planning_ms": 0.047,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) > ROW(4999, 99))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 500000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.417292,
+        "min": 0.407333,
+        "max": 0.46987500000000004
+      },
+      "explain": {
+        "execution_ms": 0.089,
+        "planning_ms": 0.044,
+        "shared_hit": 5,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) < ROW(5001, 0))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 999900,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 92.766417,
+        "min": 92.19337499999999,
+        "max": 94.320792
+      },
+      "explain": {
+        "execution_ms": 138.797,
+        "planning_ms": 0.084,
+        "shared_hit": 8032,
+        "shared_read": 1068,
+        "rows_scanned": 1000100,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 999900,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.416417,
+        "min": 0.396708,
+        "max": 0.484417
+      },
+      "explain": {
+        "execution_ms": 0.09,
+        "planning_ms": 0.067,
+        "shared_hit": 6,
+        "shared_read": 0,
+        "rows_scanned": 200,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": [
+          "(ROW(a, b) > ROW(9998, 99))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "composite key",
+      "table": "pair",
+      "order": "a, b",
+      "position": 999900,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.390916,
+        "min": 0.38345799999999997,
+        "max": 0.412166
+      },
+      "explain": {
+        "execution_ms": 0.083,
+        "planning_ms": 0.034,
+        "shared_hit": 7,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on pair_pkey"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 0,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.430375,
+        "min": 0.422333,
+        "max": 0.434084
+      },
+      "explain": {
+        "execution_ms": 0.09,
+        "planning_ms": 0.053,
+        "shared_hit": 16,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 0,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.409833,
+        "min": 0.40308299999999997,
+        "max": 0.423333
+      },
+      "explain": {
+        "execution_ms": 0.083,
+        "planning_ms": 0.044,
+        "shared_hit": 16,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 0,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.42379100000000003,
+        "min": 0.41925,
+        "max": 0.432417
+      },
+      "explain": {
+        "execution_ms": 0.087,
+        "planning_ms": 0.058,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 200,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) < ROW(0, '2020'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 10000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 1.5739580000000002,
+        "min": 1.5,
+        "max": 2.344458
+      },
+      "explain": {
+        "execution_ms": 2.645,
+        "planning_ms": 0.054,
+        "shared_hit": 1328,
+        "shared_read": 0,
+        "rows_scanned": 10202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 10000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.44283300000000003,
+        "min": 0.44179199999999996,
+        "max": 0.452125
+      },
+      "explain": {
+        "execution_ms": 0.098,
+        "planning_ms": 0.055,
+        "shared_hit": 16,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) > ROW(0, '200000'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 10000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.4575,
+        "min": 0.44995799999999997,
+        "max": 0.4915
+      },
+      "explain": {
+        "execution_ms": 0.1,
+        "planning_ms": 0.059,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) < ROW(0, '202020'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 100000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 14.543416,
+        "min": 13.693291,
+        "max": 16.991916
+      },
+      "explain": {
+        "execution_ms": 22.954,
+        "planning_ms": 0.087,
+        "shared_hit": 13139,
+        "shared_read": 0,
+        "rows_scanned": 100202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 100000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.44625,
+        "min": 0.43116699999999997,
+        "max": 0.453459
+      },
+      "explain": {
+        "execution_ms": 0.09,
+        "planning_ms": 0.056,
+        "shared_hit": 16,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) > ROW(1, '999981'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 100000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.44741699999999995,
+        "min": 0.428708,
+        "max": 0.4545
+      },
+      "explain": {
+        "execution_ms": 0.09,
+        "planning_ms": 0.067,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) < ROW(2, '2002'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 500000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 102.74775,
+        "min": 98.4225,
+        "max": 140.36120799999998
+      },
+      "explain": {
+        "execution_ms": 128.433,
+        "planning_ms": 0.091,
+        "shared_hit": 65632,
+        "shared_read": 0,
+        "rows_scanned": 500202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 500000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.4815,
+        "min": 0.428833,
+        "max": 0.599917
+      },
+      "explain": {
+        "execution_ms": 0.116,
+        "planning_ms": 0.073,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) > ROW(9, '999989'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 500000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.455416,
+        "min": 0.44754099999999997,
+        "max": 0.46495800000000004
+      },
+      "explain": {
+        "execution_ms": 0.091,
+        "planning_ms": 0.054,
+        "shared_hit": 19,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) < ROW(10, '2010'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 999900,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 227.145542,
+        "min": 194.0865,
+        "max": 280.563917
+      },
+      "explain": {
+        "execution_ms": 284.537,
+        "planning_ms": 0.117,
+        "shared_hit": 131234,
+        "shared_read": 0,
+        "rows_scanned": 1000100,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 999900,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.519583,
+        "min": 0.45804199999999995,
+        "max": 0.6014590000000001
+      },
+      "explain": {
+        "execution_ms": 0.096,
+        "planning_ms": 0.079,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 200,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": [
+          "(ROW(grp, id) > ROW(19, '997999'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp ASC",
+      "table": "dups",
+      "order": "grp, id",
+      "position": 999900,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.45029199999999997,
+        "min": 0.424,
+        "max": 0.480458
+      },
+      "explain": {
+        "execution_ms": 0.091,
+        "planning_ms": 0.072,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 0,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.447459,
+        "min": 0.434958,
+        "max": 0.461917
+      },
+      "explain": {
+        "execution_ms": 0.088,
+        "planning_ms": 0.062,
+        "shared_hit": 16,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 0,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.437125,
+        "min": 0.426958,
+        "max": 0.451125
+      },
+      "explain": {
+        "execution_ms": 0.086,
+        "planning_ms": 0.049,
+        "shared_hit": 16,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 0,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.700916,
+        "min": 0.513334,
+        "max": 1.075
+      },
+      "explain": {
+        "execution_ms": 0.145,
+        "planning_ms": 0.084,
+        "shared_hit": 19,
+        "shared_read": 0,
+        "rows_scanned": 300,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan on dups_grp_desc_id",
+          "Bitmap Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "((grp > 19) AND (grp >= 19))",
+          "((grp = 19) AND (grp >= 19) AND (id < '2019'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 10000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 1.5117500000000001,
+        "min": 1.496958,
+        "max": 1.7960420000000001
+      },
+      "explain": {
+        "execution_ms": 1.757,
+        "planning_ms": 0.048,
+        "shared_hit": 1328,
+        "shared_read": 0,
+        "rows_scanned": 10202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 10000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 1.69625,
+        "min": 1.606125,
+        "max": 1.793208
+      },
+      "explain": {
+        "execution_ms": 1.292,
+        "planning_ms": 0.068,
+        "shared_hit": 1328,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 10000,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "(grp <= 19)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 10000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 4.7187920000000005,
+        "min": 4.266542,
+        "max": 4.786083
+      },
+      "explain": {
+        "execution_ms": 4.968,
+        "planning_ms": 0.07,
+        "shared_hit": 1331,
+        "shared_read": 0,
+        "rows_scanned": 20301,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan on dups_grp_desc_id",
+          "Bitmap Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "((grp > 19) AND (grp >= 19))",
+          "((grp = 19) AND (grp >= 19) AND (id < '202019'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 100000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 20.785332999999998,
+        "min": 15.392959,
+        "max": 22.967917
+      },
+      "explain": {
+        "execution_ms": 27.118,
+        "planning_ms": 0.071,
+        "shared_hit": 13139,
+        "shared_read": 0,
+        "rows_scanned": 100202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 100000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 9.099333,
+        "min": 6.608166000000001,
+        "max": 10.688292
+      },
+      "explain": {
+        "execution_ms": 9.803,
+        "planning_ms": 0.111,
+        "shared_hit": 6578,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 50000,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "(grp <= 18)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 100000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 10.316708,
+        "min": 8.550083,
+        "max": 13.274292
+      },
+      "explain": {
+        "execution_ms": 8.166,
+        "planning_ms": 0.111,
+        "shared_hit": 6756,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 49900,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "(grp >= 17)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 500000,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 99.702708,
+        "min": 97.36170800000001,
+        "max": 128.40462499999998
+      },
+      "explain": {
+        "execution_ms": 130.685,
+        "planning_ms": 0.083,
+        "shared_hit": 65632,
+        "shared_read": 0,
+        "rows_scanned": 500202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 500000,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 7.559209,
+        "min": 6.695792,
+        "max": 13.155750000000001
+      },
+      "explain": {
+        "execution_ms": 10.675,
+        "planning_ms": 0.143,
+        "shared_hit": 6578,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 50000,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "(grp <= 10)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 500000,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 11.85225,
+        "min": 8.095917,
+        "max": 12.877041
+      },
+      "explain": {
+        "execution_ms": 8.667,
+        "planning_ms": 0.124,
+        "shared_hit": 6758,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 49900,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "(grp >= 9)"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 999900,
+      "read": "offset",
+      "samples": 5,
+      "wall_ms": {
+        "median": 193.362125,
+        "min": 190.033791,
+        "max": 199.82787499999998
+      },
+      "explain": {
+        "execution_ms": 248.378,
+        "planning_ms": 0.118,
+        "shared_hit": 131234,
+        "shared_read": 0,
+        "rows_scanned": 1000100,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 999900,
+      "read": "keyset.forward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.553291,
+        "min": 0.5037079999999999,
+        "max": 0.584458
+      },
+      "explain": {
+        "execution_ms": 0.117,
+        "planning_ms": 0.092,
+        "shared_hit": 20,
+        "shared_read": 0,
+        "rows_scanned": 300,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Bitmap Heap Scan",
+          "Bitmap Index Scan on dups_grp_desc_id",
+          "Bitmap Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": [
+          "((grp < 0) AND (grp <= 0))",
+          "((grp = 0) AND (grp <= 0) AND (id > '998000'::bigint))"
+        ]
+      },
+      "rows": 100
+    },
+    {
+      "case": "duplicates, grp DESC (mixed)",
+      "table": "dups",
+      "order": "grp DESC, id",
+      "position": 999900,
+      "read": "keyset.backward",
+      "samples": 5,
+      "wall_ms": {
+        "median": 0.425666,
+        "min": 0.41895899999999997,
+        "max": 0.44620899999999997
+      },
+      "explain": {
+        "execution_ms": 0.088,
+        "planning_ms": 0.053,
+        "shared_hit": 17,
+        "shared_read": 0,
+        "rows_scanned": 202,
+        "rows_removed_by_filter": 0,
+        "scans": [
+          "Subquery Scan",
+          "Index Scan on dups_grp_desc_id"
+        ],
+        "index_conditions": []
+      },
+      "rows": 100
+    }
+  ],
+  "app": [
+    {
+      "read": "app keyset next",
+      "position": 10000,
+      "samples": 5,
+      "wall_ms_median": 2.0452909999999997,
+      "decode_ms_median": 0.033874999999999995
+    },
+    {
+      "read": "app keyset next",
+      "position": 999900,
+      "samples": 5,
+      "wall_ms_median": 1.930959,
+      "decode_ms_median": 0.041458999999999996
+    },
+    {
+      "read": "app OFFSET preview, deepest page",
+      "position": 9900,
+      "samples": 5,
+      "wall_ms_median": 2.72975
+    }
+  ],
+  "client": {
+    "cursor_from_server_us": 0.28900875,
+    "cursor_heap_bytes": 69,
+    "statement_build_us": 5.789875,
+    "statement_bytes": 754,
+    "iterations": {
+      "cursor": 100000,
+      "statement": 10000
+    }
+  }
+}
