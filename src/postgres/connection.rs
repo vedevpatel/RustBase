@@ -2736,6 +2736,10 @@ pub(super) type Password = Zeroizing<Vec<u8>>;
 #[path = "identity_tests.rs"]
 mod identity_tests;
 
+/// The filter builder's drafts against a real server (P2.1c.2).
+#[cfg(test)]
+#[path = "filter_draft_tests.rs"]
+mod filter_draft_tests;
 /// Filtering and sorting against a real server (P2.1c.1).
 #[cfg(test)]
 #[path = "filter_tests.rs"]

@@ -74,10 +74,6 @@ pub(super) const MAX_VALUE_BYTES: usize = 64 * 1024;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct FilterValue(Box<str>);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 impl FilterValue {
     pub fn new(text: impl Into<Box<str>>) -> Self {
         Self(text.into())
@@ -85,6 +81,11 @@ impl FilterValue {
 
     fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// The text as typed, for showing it back to the person who typed it.
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -104,10 +105,6 @@ pub(super) struct ColumnRef {
     pub type_oid: u32,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 impl ColumnRef {
     /// Column `column` of `meta`, as it is now.
     pub fn of(meta: &TableMeta, column: usize) -> Self {
@@ -119,10 +116,6 @@ impl ColumnRef {
 }
 
 /// The operators a filter can use; nothing else is ever written.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Operator {
     Equal,
@@ -155,12 +148,8 @@ pub(super) enum Operator {
 }
 
 /// How many values an operator takes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arity {
+pub(super) enum Arity {
     None,
     One,
     List,
@@ -176,11 +165,30 @@ enum Needs {
 }
 
 impl Operator {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-    )]
-    fn arity(self) -> Arity {
+    /// Every operator, in the order a person is offered them.
+    pub const ALL: [Operator; 19] = [
+        Self::Equal,
+        Self::NotEqual,
+        Self::Less,
+        Self::LessOrEqual,
+        Self::Greater,
+        Self::GreaterOrEqual,
+        Self::Contains { ignore_case: false },
+        Self::Contains { ignore_case: true },
+        Self::StartsWith { ignore_case: false },
+        Self::StartsWith { ignore_case: true },
+        Self::EndsWith { ignore_case: false },
+        Self::EndsWith { ignore_case: true },
+        Self::Like,
+        Self::ILike,
+        Self::In,
+        Self::NotIn,
+        Self::ContainsAll,
+        Self::IsNull,
+        Self::IsNotNull,
+    ];
+
+    pub fn arity(self) -> Arity {
         match self {
             Self::IsNull | Self::IsNotNull => Arity::None,
             Self::In | Self::NotIn => Arity::List,
@@ -231,7 +239,7 @@ impl Operator {
     }
 
     /// Whether a column of this kind supports it.
-    fn supports(self, column: &Column) -> bool {
+    pub fn supports(self, column: &Column) -> bool {
         match self.needs() {
             Needs::Anything => true,
             Needs::Orderable => column.orderable,
@@ -245,10 +253,6 @@ impl Operator {
 }
 
 /// An operator's values.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Operand {
     None,
@@ -264,10 +268,6 @@ pub(super) struct Condition {
     pub operand: Operand,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 impl Condition {
     pub fn new(column: ColumnRef, operator: Operator, operand: Operand) -> Self {
         Self {
@@ -300,7 +300,7 @@ impl Condition {
         )
     }
 
-    fn values(&self) -> &[FilterValue] {
+    pub fn values(&self) -> &[FilterValue] {
         match &self.operand {
             Operand::None => &[],
             Operand::One(value) => std::slice::from_ref(value),
@@ -311,10 +311,6 @@ impl Condition {
 
 /// A filter's tree: conditions, and groups whose members must all hold
 /// (`All`, AND) or of which one must (`Any`, OR).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Expr {
     Condition(Condition),
@@ -322,10 +318,6 @@ pub(super) enum Expr {
     Any(Box<[Expr]>),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 impl Expr {
     pub fn all(members: impl IntoIterator<Item = Expr>) -> Self {
         Self::All(members.into_iter().collect())
@@ -395,10 +387,6 @@ impl Drop for Expr {
 
 /// Why a filter cannot be used. Messages name columns and limits, never
 /// values.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FilterError {
     EmptyGroup,
@@ -486,10 +474,6 @@ impl Filter {
     /// conditions, [`MAX_VALUES`] values (lists of at most
     /// [`MAX_LIST_VALUES`]) of [`MAX_VALUE_BYTES`] together, no empty group,
     /// and each operator with the values it takes.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-    )]
     pub fn new(root: Expr) -> Result<Self, FilterError> {
         // The tree as given first, without recursion: an empty group
         // anywhere is refused before normalising could merge it away, and
@@ -502,11 +486,26 @@ impl Filter {
         Ok(Self { root })
     }
 
+    /// How many conditions the filter holds, at any depth.
+    pub fn condition_count(&self) -> usize {
+        let mut count = 0;
+        let mut pending = vec![&self.root];
+        while let Some(expr) = pending.pop() {
+            match expr {
+                Expr::Condition(_) => count += 1,
+                Expr::All(members) | Expr::Any(members) => pending.extend(members.iter()),
+            }
+        }
+        count
+    }
+
+    /// The checked tree, for showing it back as chips or as a draft.
+    pub fn expr(&self) -> &Expr {
+        &self.root
+    }
+
     /// One condition.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-    )]
+    #[cfg(test)]
     pub fn condition(condition: Condition) -> Result<Self, FilterError> {
         Self::new(Expr::Condition(condition))
     }
@@ -540,10 +539,6 @@ impl Filter {
 /// excess, so no input, however deep or wide, costs more than the bounds
 /// allow: every leaf is a condition or an empty group, so it visits at most
 /// about `MAX_CONDITIONS × MAX_DEPTH` nodes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 fn check_shape(root: &Expr) -> Result<(), FilterError> {
     let mut pending = vec![(root, 0usize)];
     let mut conditions = 0;
@@ -575,10 +570,6 @@ fn check_shape(root: &Expr) -> Result<(), FilterError> {
 }
 
 /// What [`Filter::new`] counts.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 #[derive(Default)]
 struct Tally {
     conditions: usize,
@@ -586,10 +577,6 @@ struct Tally {
     bytes: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
-)]
 impl Tally {
     fn walk(&mut self, expr: &Expr, depth: usize) -> Result<(), FilterError> {
         match expr {

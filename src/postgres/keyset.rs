@@ -184,7 +184,10 @@ impl ViewRequest {
     /// The view ordered by `ordering` and filtered by `filter`.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "P2.1c.2's filter builder is the first caller")
+        expect(
+            dead_code,
+            reason = "the filter builder sets `filter` on the applied view"
+        )
     )]
     pub fn new(ordering: Ordering, filter: Option<Filter>) -> Self {
         Self {

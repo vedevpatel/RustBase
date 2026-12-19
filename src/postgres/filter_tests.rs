@@ -65,7 +65,7 @@ const KEY: &str = "region::text, seq::text";
 
 /// Every row's key in `table`, `where` and `order`, as the owner sees them,
 /// under the pinned settings the app reads with.
-async fn oracle(
+pub(super) async fn oracle(
     owner: &Client,
     table: &str,
     key: &str,
@@ -128,7 +128,7 @@ fn view(ordering: &SortOrder, filter: Option<&Expr>, strategy: Option<Strategy>)
 
 /// Travels `view` of `table` forward and backward at each page size, and
 /// requires exactly the oracle's rows, each once.
-async fn check(
+pub(super) async fn check(
     reader: &ReadConnection,
     table: &TableRef,
     view: &ViewRequest,

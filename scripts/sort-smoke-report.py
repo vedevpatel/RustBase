@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize the native sort smoke and its two unsorted-grid traces."""
+"""Summarize the native sort or filter smoke and its two unsorted-grid traces."""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ def summarize(values):
     return f"{median(values):.2f} / {p95:.2f}"
 
 
-def report(path, names):
+def report(path, names, idle_name="sort-idle"):
     trace = json.loads(path.read_text())
     events = sorted(trace["traceEvents"], key=lambda event: event["ts"])
     meta = trace["otherData"]
@@ -56,20 +56,26 @@ def report(path, names):
             frames.append((end - final_draw["ts"]) / 1000)
         print(f"| {name} | {len(frames)} | {summarize(response)} | {summarize(frames)} | "
               f"{sum(frame > 8.3 for frame in frames)} |")
-    idle = {e["name"]: e["ts"] for e in events if e["name"] in {"sort-idle start", "sort-idle end"}}
+    idle = {e["name"]: e["ts"] for e in events if e["name"] in {f"{idle_name} start", f"{idle_name} end"}}
     if len(idle) == 2:
-        count = sum(idle["sort-idle start"] <= draw["ts"] <= idle["sort-idle end"] for draw in draws)
+        count = sum(idle[f"{idle_name} start"] <= draw["ts"] <= idle[f"{idle_name} end"] for draw in draws)
         print(f"Settled idle draws over 3 s: {count}")
     print()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sort", type=Path)
+    parser.add_argument("--filter", action="store_true", help="the trace is the filter smoke")
+    parser.add_argument("smoke", type=Path)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("branch", type=Path)
     args = parser.parse_args()
-    report(args.sort, [(f"sort-{name}", True) for name in ("open", "edit", "dismiss", "cold", "warm")]
-           + [("sort-picker", False), ("sort-picker-search", False)])
+    if args.filter:
+        report(args.smoke,
+               [(f"filter-{name}", True) for name in ("open", "edit", "dismiss", "max", "max-edit", "cold", "warm", "clear")]
+               + [("filter-picker", False), ("filter-picker-search", False)], "filter-idle")
+    else:
+        report(args.smoke, [(f"sort-{name}", True) for name in ("open", "edit", "dismiss", "cold", "warm")]
+               + [("sort-picker", False), ("sort-picker-search", False)])
     report(args.baseline, [("unsorted-grid", False)])
     report(args.branch, [("unsorted-grid", False)])

@@ -59,6 +59,7 @@ gpui_kit::actions!(
         CloseDrawer,
         FocusCatalogSearch,
         OpenSort,
+        OpenFilter,
     ]
 );
 
@@ -87,7 +88,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(
             "s",
             OpenSort,
-            Some("RustBase && !Input && !SortEditor && !PopupMenu"),
+            Some("RustBase && !Input && !SortEditor && !FilterEditor && !PopupMenu"),
+        ),
+        // `F` opens the filter builder under the same rule.
+        KeyBinding::new(
+            "f",
+            OpenFilter,
+            Some("RustBase && !Input && !SortEditor && !FilterEditor && !PopupMenu"),
         ),
         KeyBinding::new("escape", CloseDrawer, Some(DRAWER_CONTEXT)),
         // The switcher treats these as its own Up and Down.
@@ -1230,6 +1237,40 @@ impl RustBase {
                         .child(button_text(label)),
                 )
         });
+        let filter = status.view.as_ref().map(|view| {
+            let pane = pane.clone();
+            let label = match view.filtered {
+                0 => "Filter".to_owned(),
+                n => format!("Filter · {n}"),
+            };
+            let spoken = match view.filtered {
+                0 => "Filter, no conditions".to_owned(),
+                1 => "Filter, 1 condition".to_owned(),
+                n => format!("Filter, {n} conditions"),
+            };
+            Button::new("filter")
+                .ghost()
+                .selected(view.filter_open || view.filtered > 0)
+                .disabled(!view.can_edit)
+                .accessibility_label(spoken)
+                .tooltip("Filter rows (F)")
+                .on_click(move |_, window, cx| {
+                    pane.update(cx, |pane, cx| {
+                        if pane.filter_open() {
+                            pane.close_filter(window, cx)
+                        } else {
+                            pane.open_filter(window, cx)
+                        }
+                    });
+                })
+                .child(
+                    h_flex()
+                        .gap(px(space::XS))
+                        .items_center()
+                        .child(icon(IconName::ListFilter))
+                        .child(button_text(label)),
+                )
+        });
         let refresh = {
             let pane = pane.clone();
             Button::new("refresh")
@@ -1293,6 +1334,7 @@ impl RustBase {
                     ),
                 )
             })
+            .children(filter)
             .children(sort)
             .child(refresh)
     }
@@ -1500,6 +1542,17 @@ impl Render for RustBase {
                     pane.update(cx, |pane, cx| {
                         if pane.status().view.is_some_and(|view| view.can_edit) {
                             pane.open_sort(window, cx);
+                        }
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenFilter, window, cx| {
+                if !crate::dialog::is_open(window, cx)
+                    && let Some(pane) = this.browser_pane(cx)
+                {
+                    pane.update(cx, |pane, cx| {
+                        if pane.status().view.is_some_and(|view| view.can_edit) {
+                            pane.open_filter(window, cx);
                         }
                     });
                 }

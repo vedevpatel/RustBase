@@ -314,6 +314,18 @@ else
             exit 1
         fi
     done
+    # The filter builder's drafts (P2.1c.2).
+    for test in drafts_match_the_where_oracle \
+        applying_and_clearing_a_filter_keep_the_sort_and_the_sort_keeps_the_filter \
+        a_draft_the_server_rejects_leaves_the_session_and_never_echoes_the_value \
+        the_largest_supported_draft_applies_and_one_more_is_refused \
+        equal_drafts_are_one_view_and_different_groupings_are_never_shared \
+        a_draft_made_before_a_schema_or_permission_change_is_refused; do
+        if ! grep -Fqx "test postgres::connection::filter_draft_tests::$test ... ok" "$fixture/results"; then
+            echo "Filter builder test did not pass: $test" >&2
+            exit 1
+        fi
+    done
     for test in views_never_share_pages_cursors_or_flights a_key_without_the_filter_would_serve_another_views_page; do
         if ! grep -Fqx "test postgres::connection::page_flow_tests::$test ... ok" "$fixture/results"; then
             echo "Page cache test did not pass: $test" >&2
