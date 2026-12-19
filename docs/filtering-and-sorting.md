@@ -120,3 +120,15 @@ The view is part of every identity that could mix rows of two views:
 Filter values are never written to disk, never in SQL text, never in a message, and never in `Debug` output (`FilterValue` and `TextParam` print their length only). They live in memory with the view, its cursors and its cached pages, and go with them.
 
 PostgreSQL itself may log them: an input error's server-side message quotes the value (for example `invalid input syntax for type integer: "…"`), and the server's own logging settings decide what else it records. RustBase cannot change that.
+
+## Filter builder (P2.1c.2 part 2)
+
+The toolbar's **Filter** button (key `F`) opens a popover beside Sort. It edits a *draft*, a plain text/choice tree (`browser/filter_draft.rs`) that is separate from the engine's `Filter`. Nothing is read from the database while drafting; **Apply filter** (or Enter) converts the draft with `Draft::check` and sets the view, keeping the sort and restarting pagination.
+
+- **Grouping.** Each group says "Match all (AND) / any (OR) of these"; nested groups are drawn inside a bordered box and rows are separated by the group's own AND/OR label, so precedence is always visible. Limits are the engine's: 32 conditions, 4 levels, 100 list values.
+- **Values.** SQL NULL is only `is null` / `is not null`. The empty string needs the explicit **Empty text** toggle, so a blank field is "unfinished", not empty text. `NULL` typed in a field is literal text. List items are whole values and are never split on commas.
+- **Validation.** Unfinished rows and limit overruns are reported inline under the row; the draft is kept. A server rejection keeps the previous view and the draft, and never echoes the value.
+- **Active filter.** Chips above the grid (with a compact overflow ellipsis) remove one top-level member; "Clear" removes all. A filter that matches nothing reads "No rows match this filter", distinct from an empty table.
+- **Long drafts.** Only the first six rows, the active row, problem rows and unfinished rows are built as full widgets; the rest are one-line summaries that expand on click.
+- **Stale drafts.** A draft is bound to its table and session; a schema, permission, table or session change closes it.
+- **Escape / focus.** Escape cancels and restores focus to the opener.

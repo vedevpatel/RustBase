@@ -291,9 +291,16 @@ impl Fixture {
             return Ok(0);
         }
 
-        let sort_gallery = std::env::var_os("RUSTBASE_GALLERY_SORT").is_some();
+        let filter_gallery = std::env::var_os("RUSTBASE_GALLERY_FILTER").is_some();
+        let sort_gallery = std::env::var_os("RUSTBASE_GALLERY_SORT").is_some() || filter_gallery;
         if sort_gallery {
             super::sort::enable_probes();
+        }
+        if std::env::var_os("RUSTBASE_FILTER_SMOKE").is_some() {
+            super::sort::enable_probes();
+            self.filter_smoke(&self.pane_entity(billing, cx)?, cx)
+                .await?;
+            return Ok(0);
         }
         if std::env::var_os("RUSTBASE_SORT_SMOKE").is_some() {
             super::sort::enable_probes();
@@ -341,6 +348,10 @@ impl Fixture {
             })?;
             self.frames(15, cx).await;
             if sort_gallery {
+                if filter_gallery {
+                    count += self.filter_gallery(&dir, tag, &pane, cx).await?;
+                    continue;
+                }
                 if self.read(cx, |_, _, cx| {
                     pane.read(cx)
                         .status()

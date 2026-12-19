@@ -39,6 +39,13 @@ use paging::Paging;
 pub use paging::Step;
 
 mod dialog;
+mod filter_chips;
+pub(super) mod filter_draft;
+pub mod filter_editor;
+mod filtering;
+
+/// Characters of chips the bar shows before "+n more": about 1280 px of it.
+const FILTER_BAR_CHARS: usize = 110;
 #[cfg(feature = "trace")]
 mod fixture;
 pub(super) mod flow;
@@ -231,6 +238,13 @@ pub struct PostgresPane {
     sort_subscription: Option<Subscription>,
     /// Where focus was when the popover opened, for Escape to restore.
     sort_opener: Option<FocusHandle>,
+    /// The active table's filter draft, built when its popover opens.
+    filter_editor: Option<Entity<filter_editor::FilterEditor>>,
+    filter_subscription: Option<Subscription>,
+    /// Where focus was when the popover opened, for Escape to restore.
+    filter_opener: Option<FocusHandle>,
+    /// A filter Apply is reading; the popover stays until it settles.
+    filter_applying: bool,
 }
 
 impl PostgresPane {
@@ -272,6 +286,10 @@ impl PostgresPane {
             sort_editor: None,
             sort_subscription: None,
             sort_opener: None,
+            filter_editor: None,
+            filter_subscription: None,
+            filter_opener: None,
+            filter_applying: false,
         }
     }
 
@@ -323,7 +341,7 @@ impl PostgresPane {
         if active {
             self.connect_if_due(window, cx);
         } else {
-            self.discard_sort();
+            self.discard_editors();
             self.drop_search_state(window, cx);
         }
         cx.notify();
@@ -712,7 +730,7 @@ impl PostgresPane {
         self.view_note = None;
         self.view_pending_announce = false;
         self.view_announcement.clear();
-        self.discard_sort();
+        self.discard_editors();
     }
 
     /// Shows the page `ask` names of table `index`: from the cache, by
@@ -730,7 +748,7 @@ impl PostgresPane {
             return;
         }
         if self.selected_table != Some(index) {
-            self.discard_sort();
+            self.discard_editors();
         }
         let Some(session) = self.session.as_ref() else {
             return;
@@ -1057,12 +1075,15 @@ impl PostgresPane {
     /// Each opening has its own editor and subscription. Late events from an
     /// editor discarded by navigation cannot apply to a later opening.
     pub fn open_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = &self.page else {
-            return;
-        };
         if self.sort_open() || self.busy() || self.session.is_none() {
             return;
         }
+        if self.filter_open() {
+            self.close_filter(window, cx);
+        }
+        let Some(page) = &self.page else {
+            return;
+        };
         let meta = page.shown.meta().clone();
         let keys = page.shown.view.ordering.keys().to_vec();
         let editor = cx.new(|cx| sort_editor::SortEditor::new(meta, keys, window, cx));
@@ -1257,6 +1278,9 @@ impl PostgresPane {
     ) {
         self.view_pending = false;
         let announce = std::mem::take(&mut self.view_pending_announce);
+        if let Err(error) = &result {
+            self.filter_settled(Some(&error.message), window, cx);
+        }
         match result {
             Ok(page) => {
                 crate::metrics::mark("postgres page ready");
@@ -1267,6 +1291,9 @@ impl PostgresPane {
                     .is_some_and(|editor| !page.meta().same_as(editor.read(cx).meta()))
                 {
                     self.close_sort(window, cx);
+                }
+                if self.filter_editor_is_stale(page.meta(), cx) {
+                    self.close_filter(window, cx);
                 }
                 self.view_announcement = if announce {
                     sorting::announcement(page.view.ordering.keys(), page.meta(), page.ordered)
@@ -1319,6 +1346,7 @@ impl PostgresPane {
                     .map(|page| page.grid.read(cx).focus_handle(cx));
                 cx.emit(PaneEvent::PageSettled(grid));
                 self.prefetch_due = true;
+                self.filter_settled(None, window, cx);
             }
             Err(error) if problem::read_ends_session(error.kind) => {
                 cx.emit(PaneEvent::PageSettled(None));
@@ -1540,24 +1568,54 @@ impl PostgresPane {
             // The read worked and the table has nothing to show. Not a failure.
             Some(page) if page.paging.rows() == 0 => {
                 let (title, detail) = page.paging.empty_reason();
-                let notice = notice(
-                    quiet(IconName::Table),
-                    title,
-                    detail,
-                    None,
-                    Button::new("refresh-empty")
-                        .label("Refresh")
-                        .disabled(self.busy())
-                        .on_click(cx.listener(|pane, _, window, cx| pane.refresh(window, cx))),
-                    cx,
-                )
-                .flex_1();
+                let filtered = page.shown.view.filter.is_some();
+                let (title, detail) = if filtered && page.paging.at_start() {
+                    (
+                        "No rows match this filter",
+                        "The read succeeded. The table may have rows; change or clear the filter to see them.",
+                    )
+                } else {
+                    (title, detail)
+                };
+                let notice =
+                    notice(
+                        quiet(if filtered {
+                            IconName::ListFilter
+                        } else {
+                            IconName::Table
+                        }),
+                        title,
+                        detail,
+                        None,
+                        h_flex()
+                            .gap(px(space::S))
+                            .children(filtered.then(|| {
+                                Button::new("clear-filter-empty")
+                                    .label("Clear filter")
+                                    .disabled(self.busy() || self.filter_open())
+                                    .on_click(cx.listener(|pane, _, window, cx| {
+                                        pane.clear_filter(window, cx)
+                                    }))
+                            }))
+                            .child(
+                                Button::new("refresh-empty")
+                                    .label("Refresh")
+                                    .disabled(self.busy())
+                                    .on_click(
+                                        cx.listener(|pane, _, window, cx| pane.refresh(window, cx)),
+                                    ),
+                            ),
+                        cx,
+                    )
+                    .flex_1();
                 v_flex()
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .children(self.filter_bar(FILTER_BAR_CHARS, cx))
                     .child(notice)
                     .children(self.sort_editor.clone().map(Self::sort_overlay))
+                    .children(self.filter_editor.clone().map(Self::filter_overlay))
                     .into_any_element()
             }
             Some(page) => {
@@ -1565,14 +1623,16 @@ impl PostgresPane {
                 // until the new first page lands.
                 let pending = self.view_pending && self.busy();
                 let sorting = self.sort_editor.clone();
-                div()
+                v_flex()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
+                    .children(self.filter_bar(FILTER_BAR_CHARS, cx))
                     .child(
                         div()
-                            .size_full()
+                            .flex_1()
+                            .min_h_0()
                             .when(pending, |grid| grid.opacity(0.55))
                             .child(page.grid.clone()),
                     )
@@ -1601,6 +1661,7 @@ impl PostgresPane {
                         )
                     })
                     .children(sorting.map(Self::sort_overlay))
+                    .children(self.filter_editor.clone().map(Self::filter_overlay))
                     .into_any_element()
             }
             None if self.reads.is_stopping() => notice(
@@ -1938,6 +1999,10 @@ pub struct ViewStatus {
     pub open: bool,
     /// The popover can open: a table is open and nothing is reading.
     pub can_edit: bool,
+    /// Conditions in the filter in force.
+    pub filtered: usize,
+    /// The filter popover is open.
+    pub filter_open: bool,
 }
 
 pub struct Pages {
@@ -1979,6 +2044,13 @@ impl PostgresPane {
             sorted: page.shown.view.ordering.keys().len(),
             open: self.sort_open(),
             can_edit: !busy && self.session.is_some(),
+            filtered: page
+                .shown
+                .view
+                .filter
+                .as_deref()
+                .map_or(0, |filter| filter.condition_count()),
+            filter_open: self.filter_open(),
         });
         Status {
             view,
@@ -2103,6 +2175,18 @@ impl Render for PostgresPane {
                 self.sort_open(),
                 self.view_pending,
                 self.applied_view().ordering.keys().len()
+            )
+        });
+        #[cfg(feature = "trace")]
+        crate::metrics::drawn(|| {
+            format!(
+                "filter-pane|{}|{}|{}",
+                self.filter_open(),
+                self.view_pending,
+                self.applied_view()
+                    .filter
+                    .as_deref()
+                    .map_or(0, |f| f.condition_count())
             )
         });
         let content = match &self.session {

@@ -22,6 +22,8 @@ mod workloads;
 #[cfg(feature = "trace")]
 pub use browser::FixtureState;
 #[cfg(feature = "trace")]
+pub use browser::filter_editor::FixtureDraft;
+#[cfg(feature = "trace")]
 pub use browser::run_fixture;
 pub use browser::{OnOpen, PaneEvent, PostgresPane, Step, bind_catalog_keys, stop_label};
 #[cfg(feature = "trace")]

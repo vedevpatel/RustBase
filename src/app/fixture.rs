@@ -13,6 +13,7 @@ use super::{ConnectPostgres, ConnectSupabase, Mode, OpenSwitcher, RustBase, Scre
 mod bench;
 mod catalog;
 mod connection;
+mod filter;
 mod gallery;
 mod launch_list;
 mod smoke;
