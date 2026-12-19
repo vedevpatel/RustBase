@@ -167,7 +167,7 @@ impl Pane {
                     .as_ref()
                     .and_then(|paging| paging.ask(step))
                     .expect("the step is offered"),
-                How::Retry => unreachable!(),
+                How::Retry | How::View => unreachable!(),
             };
             (ask, self.session.tables[live.table].clone(), live.table)
         };

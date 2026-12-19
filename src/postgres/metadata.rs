@@ -98,7 +98,11 @@ pub(super) fn columns_sql(oid: u32) -> String {
                             AND cast_.castmethod = 'b' AND cast_.castcontext = 'i'))
                ORDER BY oc.opcintype = coalesce(base.oid, t.oid) DESC
                LIMIT 1
-           ), false)
+           ), false),
+           -- What a filter (P2.1c.1) may do with the column: its type
+           -- category, and the type its values are bound as (a domain's
+           -- base type, so a filter value need not meet its constraints).
+           coalesce(base.typcategory, t.typcategory), coalesce(base.oid, t.oid)
     FROM pg_attribute a
     JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN LATERAL (
@@ -199,6 +203,10 @@ pub(super) struct ColumnInfo<'a> {
     pub not_null: bool,
     /// Whether keyset paging may order by it (see [`columns_sql`]).
     pub orderable: bool,
+    /// `pg_type.typcategory`, of the base type through domains.
+    pub category: Option<&'a str>,
+    /// The base type's oid through domains; the column's own otherwise.
+    pub base_oid: u32,
 }
 
 impl<'a> ColumnInfo<'a> {
@@ -217,6 +225,8 @@ impl<'a> ColumnInfo<'a> {
             type_oid: row.get(7).and_then(|oid| oid.parse().ok()).unwrap_or(0),
             not_null: row.get(10) == Some("t"),
             orderable: row.get(11) == Some("t"),
+            category: row.get(12),
+            base_oid: row.get(13).and_then(|oid| oid.parse().ok()).unwrap_or(0),
         }
     }
 }
@@ -263,6 +273,10 @@ pub(super) struct Column {
     pub type_oid: u32,
     pub not_null: bool,
     pub orderable: bool,
+    /// The type category, through domains (see [`ColumnInfo::category`]).
+    category: Option<Box<str>>,
+    /// The type a filter binds its values as (see [`ColumnInfo::base_oid`]).
+    pub base_oid: u32,
 }
 
 impl Column {
@@ -279,6 +293,8 @@ impl Column {
             type_oid: info.type_oid,
             not_null: info.not_null,
             orderable: info.orderable,
+            category: info.category.map(Into::into),
+            base_oid: info.base_oid,
         }
     }
 
@@ -293,7 +309,19 @@ impl Column {
             type_oid: self.type_oid,
             not_null: self.not_null,
             orderable: self.orderable,
+            category: self.category.as_deref(),
+            base_oid: self.base_oid,
         }
+    }
+
+    /// The system base type's name, through domains, when it is one.
+    pub fn base_type(&self) -> Option<&str> {
+        self.base_type.as_deref()
+    }
+
+    /// An array, directly or through domains.
+    pub fn is_array(&self) -> bool {
+        self.category.as_deref() == Some("A")
     }
 
     /// The column's complete text, as `source.<name>`: its type's text, but
@@ -327,6 +355,10 @@ pub(super) struct TableMeta {
     pub key: Box<[usize]>,
     /// Why rows cannot be identified, when they cannot.
     pub read_only: Option<ReadOnlyReason>,
+    /// The primary key's columns in declared order whenever the role can
+    /// read them all (`ordered`), identified or not: what an OFFSET read
+    /// orders by.
+    key_order: Box<[usize]>,
     /// Rows come in primary key order, so OFFSET pages are stable. Then each
     /// row also brings its key, complete, its `xmin` and its key's size (see
     /// [`Self::build`]).
@@ -336,6 +368,9 @@ pub(super) struct TableMeta {
     /// The row query, around its LIMIT and OFFSET (see [`Self::select`]).
     select_head: Box<str>,
     select_tail: Box<str>,
+    /// The ` ORDER BY …` both end with (empty when unordered), which
+    /// [`Self::view_select`] replaces.
+    default_order: Box<str>,
     /// The table the query names, as the session's catalog listed it.
     schema: Box<str>,
     name: Box<str>,
@@ -492,10 +527,12 @@ impl TableMeta {
             table,
             key,
             read_only,
+            key_order: ordering.into(),
             ordered,
             limit,
             select_head: select_head.into(),
             select_tail: select_tail.into(),
+            default_order: order.into(),
             schema: schema.into(),
             name: name.into(),
         })
@@ -535,7 +572,7 @@ impl TableMeta {
     pub fn keyset_select(
         &self,
         sort: &[usize],
-        predicate: Option<&str>,
+        branches: &[String],
         order: &str,
         fetch: usize,
         skip: usize,
@@ -601,19 +638,41 @@ impl TableMeta {
             .map(|part| format!("octet_length(key_text.k{part})"))
             .collect::<Vec<_>>()
             .join(" + ");
-        let filter = predicate.map_or_else(String::new, |p| format!(" WHERE {p}"));
+        let offset = if skip > 0 {
+            format!(" OFFSET {skip}")
+        } else {
+            String::new()
+        };
+        let branch = |predicate: &str, limit: usize| {
+            format!(
+                "SELECT {readable_columns}, source.xmin FROM {relation} AS source \
+                 WHERE {predicate} ORDER BY {order} LIMIT {limit}"
+            )
+        };
+        // One read of the relation, or several merged (`Strategy::Union`):
+        // each branch reads at most as many rows as the page needs, in the
+        // view's order, and the union is ordered and cut once more.
+        let rows = match branches {
+            [] => format!(
+                "SELECT {readable_columns}, source.xmin FROM {relation} AS source \
+                 ORDER BY {order} LIMIT {fetch}{offset}"
+            ),
+            [predicate] => format!("{}{offset}", branch(predicate, fetch)),
+            _ => format!(
+                "SELECT * FROM ({}) AS source ORDER BY {order} LIMIT {fetch}{offset}",
+                branches
+                    .iter()
+                    .map(|predicate| format!("({})", branch(predicate, fetch + skip)))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            ),
+        };
         let mut sql = format!(
             "DECLARE {PAGE_CURSOR} NO SCROLL CURSOR FOR SELECT {previews}, source.xmin::text, \
-             key_size.bytes{} FROM (SELECT {readable_columns}, source.xmin FROM {relation} AS source\
-             {filter} ORDER BY {order} LIMIT {fetch}{offset}) AS source \
+             key_size.bytes{} FROM ({rows}) AS source \
              CROSS JOIN LATERAL (SELECT {key_texts}) AS key_text({key_parts}) \
              CROSS JOIN LATERAL (SELECT {key_size}) AS key_size(bytes)",
             if own_size { ", cursor_size.bytes" } else { "" },
-            offset = if skip > 0 {
-                format!(" OFFSET {skip}")
-            } else {
-                String::new()
-            },
         );
         if own_size {
             let texts = extra
@@ -654,6 +713,35 @@ impl TableMeta {
         }
         sql.push_str(&format!(" ORDER BY {order}"));
         (sql, if own_size { width + 2 } else { width + 1 })
+    }
+
+    /// The OFFSET row query of a view that is not the default one (P2.1c.1),
+    /// for a table keyset cannot page: [`Self::select`]'s rows and layout,
+    /// with `predicate` (the filter; `$n` parameters) and `order` (the
+    /// ordering asked for and the key, when readable) in place of the key's
+    /// order. Declared as [`PAGE_CURSOR`], so the filter's values are bound
+    /// inside the read-only transaction, as keyset reads bind theirs.
+    pub fn view_select(
+        &self,
+        predicate: Option<&str>,
+        order: Option<&str>,
+        fetch: usize,
+        offset: usize,
+    ) -> String {
+        let filter = predicate.map_or_else(String::new, |p| format!(" WHERE {p}"));
+        let order = order.map_or_else(String::new, |order| format!(" ORDER BY {order}"));
+        let head = self
+            .select_head
+            .strip_suffix(self.default_order.as_ref())
+            .expect("the head ends with the default order");
+        let tail = self
+            .select_tail
+            .strip_suffix(self.default_order.as_ref())
+            .expect("the tail ends with the default order");
+        format!(
+            "DECLARE {PAGE_CURSOR} NO SCROLL CURSOR FOR {head}{filter}{order} \
+             LIMIT {fetch} OFFSET {offset}{tail}{order}"
+        )
     }
 
     /// Declares [`VALUE_CURSOR`] over the row whose key is `$1`, `$2` … (in
@@ -726,6 +814,12 @@ impl TableMeta {
         named(rows, &self.schema, &self.name)
     }
 
+    /// The primary key's columns, in declared order, when the role can read
+    /// them all; empty otherwise.
+    pub fn key_columns(&self) -> &[usize] {
+        &self.key_order
+    }
+
     /// Key columns' type oids, in key order.
     pub fn key_types(&self) -> Box<[u32]> {
         self.key
@@ -784,6 +878,10 @@ impl TableMeta {
                     + column.name.capacity()
                     + column.type_name.capacity()
                     + column.base_type.as_ref().map_or(0, |base| base.len())
+                    + column
+                        .category
+                        .as_ref()
+                        .map_or(0, |category| category.len())
             })
             .sum();
         std::mem::size_of::<Self>()
@@ -791,6 +889,7 @@ impl TableMeta {
             + self.key.len() * std::mem::size_of::<usize>()
             + self.select_head.len()
             + self.select_tail.len()
+            + self.default_order.len()
             + self.schema.len()
             + self.name.len()
     }
@@ -808,6 +907,8 @@ impl TableMeta {
             type_oid: 20,
             not_null: true,
             orderable: true,
+            category: Some("N"),
+            base_oid: 20,
         });
         let table = TableInfo {
             key_len: 1,
@@ -815,6 +916,55 @@ impl TableMeta {
             inheritance_parent: false,
         };
         Self::build(0, "public", "synthetic", Box::new([id]), table).expect("one column")
+    }
+}
+
+/// One column of a table made without a server, for the filter and view
+/// unit tests: (name, system base type, type oid, category, primary key
+/// position, NOT NULL, orderable).
+#[cfg(test)]
+pub(super) type TestColumn = (
+    &'static str,
+    &'static str,
+    u32,
+    &'static str,
+    Option<i32>,
+    bool,
+    bool,
+);
+
+#[cfg(test)]
+impl TableMeta {
+    /// A table of `columns` (attnums from 1), identified by its primary key.
+    pub fn for_test(columns: &[TestColumn]) -> Self {
+        let key_len = columns.iter().filter(|column| column.4.is_some()).count() as i32;
+        let columns = columns
+            .iter()
+            .enumerate()
+            .map(
+                |(index, &(name, base, type_oid, category, key_position, not_null, orderable))| {
+                    Column::new(ColumnInfo {
+                        name,
+                        type_name: base,
+                        base_type: Some(base),
+                        numeric: category == "N",
+                        key_position,
+                        attnum: index as i16 + 1,
+                        type_oid,
+                        not_null,
+                        orderable,
+                        category: Some(category),
+                        base_oid: type_oid,
+                    })
+                },
+            )
+            .collect();
+        let table = TableInfo {
+            key_len,
+            versioned: true,
+            inheritance_parent: false,
+        };
+        Self::build(42, "public", "t", columns, table).expect("columns")
     }
 }
 
@@ -970,6 +1120,8 @@ mod tests {
             type_oid: 25,
             not_null: key.is_some(),
             orderable: true,
+            category: Some(if type_name == "int4" { "N" } else { "S" }),
+            base_oid: 25,
         }
     }
 

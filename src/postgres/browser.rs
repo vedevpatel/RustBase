@@ -873,6 +873,39 @@ impl PostgresPane {
         }));
     }
 
+    /// Shows the open table in `view` (another filter or ordering, P2.1c.1)
+    /// from its first page. Nothing in the view's cursors, cache keys or
+    /// prefetches can be taken for another view's (`keyset::ViewRequest`),
+    /// so a prefetch of the old view still in flight lands in the cache
+    /// under its own view and is never shown. Returns whether the read
+    /// started: not while another read of the user's is in flight, as for
+    /// any navigation, and not with no table open.
+    #[expect(
+        dead_code,
+        reason = "no sort or filter controls yet; P2.1c.2 is the first caller"
+    )]
+    pub(in crate::postgres) fn set_view(
+        &mut self,
+        view: ViewRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.selected_table else {
+            return false;
+        };
+        if self.busy() || self.session.is_none() {
+            return false;
+        }
+        self.load_page(
+            index,
+            PageAsk::new(Target::Open, view),
+            How::View,
+            window,
+            cx,
+        );
+        true
+    }
+
     /// A table was chosen in the catalog. From the drawer, the window is
     /// told, and decides whether the grid takes focus once it has rows.
     fn open_from_catalog(
@@ -980,6 +1013,8 @@ impl PostgresPane {
                 .as_ref()
                 .and_then(|page| page.paging.ask(Step::Refresh))
                 .unwrap_or_else(open);
+            // A Refresh asks for the page's own view (`Paging`'s), so a
+            // retry never drops a filter or sort.
             self.load_page(index, ask, How::Retry, window, cx);
         }
     }
@@ -1029,7 +1064,7 @@ impl PostgresPane {
                 cx.emit(PaneEvent::PageSettled(None));
                 self.stop(error.kind, window, cx);
             }
-            Err(error) if error.kind == ReadKind::Rejected => {
+            Err(error) if matches!(error.kind, ReadKind::Rejected | ReadKind::InvalidView) => {
                 cx.emit(PaneEvent::PageSettled(None));
                 self.error = Some(error.message);
             }

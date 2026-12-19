@@ -1,6 +1,7 @@
 mod browser;
 mod cancel;
 mod connection;
+mod filter;
 mod keyset;
 #[cfg(test)]
 mod latency;
@@ -13,6 +14,7 @@ mod negative_controls;
 mod page_cache;
 mod page_read;
 mod problem;
+mod read_plan;
 mod value;
 #[cfg(test)]
 mod workloads;

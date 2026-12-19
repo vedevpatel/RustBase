@@ -257,7 +257,7 @@ pub fn read_problem(kind: ReadKind) -> ReadProblem {
             detail: ReadDetail::Lost,
             action: "Reconnect",
         },
-        ReadKind::Rejected => ReadProblem {
+        ReadKind::Rejected | ReadKind::InvalidView => ReadProblem {
             title: "Could not read this table",
             detail: ReadDetail::Rejected,
             action: "Try again",
@@ -369,6 +369,7 @@ mod tests {
             ReadKind::TimedOut { seconds: 8 },
             ReadKind::ServerCancelled,
             ReadKind::Rejected,
+            ReadKind::InvalidView,
         ] {
             assert!(!read_ends_session(kind), "{kind:?}");
             let text = read_problem(kind).detail.text();

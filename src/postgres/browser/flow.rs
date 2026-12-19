@@ -43,6 +43,11 @@ pub(in crate::postgres) enum How {
     Step(Step),
     /// Try again after a read that did not finish.
     Retry,
+    /// The view changed (P2.1c.1: another filter or ordering): its first
+    /// page. Navigation starts again from the beginning; pages of the view
+    /// already cached are served as for any request, and pages of other
+    /// views stay cached under their own keys.
+    View,
 }
 
 impl How {
@@ -207,7 +212,7 @@ impl<H> PageFlow<H> {
         let origin = origin.cloned();
         let oid = table.oid();
         match how {
-            How::Open => self.prefetcher.opened(oid),
+            How::Open | How::View => self.prefetcher.opened(oid),
             How::Step(step) => self.prefetcher.stepped(oid, step),
             How::Retry => self.prefetcher.stepped(oid, Step::Refresh),
         }

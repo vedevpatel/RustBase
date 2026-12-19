@@ -6,6 +6,7 @@ use super::metadata::{
     MetadataCache, PAGE_CURSOR, TableMeta, VALUE_CURSOR, columns_sql, same_table, table_name_sql,
 };
 use super::problem::Field;
+use super::read_plan::Plan;
 use super::value::{
     PINNED_SETTINGS, PINNED_STATEMENTS, PageKeys, ReadOnlyReason, RowKey, RowVersion, ValueLimit,
     ValueOutcome, value_outcome,
@@ -497,6 +498,11 @@ pub(crate) enum ReadKind {
     Lost,
     /// The server answered with an error for this read, and the connection is fine.
     Rejected,
+    /// The view asked for (its filter or sort) cannot be read from the
+    /// table as it is now: a column gone or retyped, an operator its type
+    /// does not support. Refused before anything was sent for it; the
+    /// connection is fine, and pages already cached are not dropped.
+    InvalidView,
 }
 
 #[derive(Clone, Debug)]
@@ -1516,6 +1522,9 @@ pub(super) struct TablePage {
     pub keyset: Option<KeysetPage>,
     /// Why the read did not follow its request as asked.
     pub reset: Option<Reset>,
+    /// The view the page was read for: its filter and ordering. A reset
+    /// changes where a read starts, never which view it reads.
+    pub view: ViewRequest,
     /// When the read started on the connection, before its first statement:
     /// the server's snapshot is no older. The page cache (P2.1b.2) counts a
     /// page's age from here.
@@ -1764,6 +1773,7 @@ impl TablePage {
             preview_limit_reached: false,
             keyset: None,
             reset: None,
+            view: ViewRequest::default(),
             read_at: Instant::now(),
             numbered: true,
             #[cfg(test)]
@@ -1812,14 +1822,14 @@ impl TablePage {
             }
         };
         if let Target::Offset(offset) = ask.target {
-            // Never clamped or read in another order: a position past the
-            // preview, or in a sorted or filtered view, is refused.
-            if offset >= MAX_PREVIEW_ROWS || ask.view != ViewRequest::default() {
+            // Never clamped: a position past the preview is refused. In a
+            // view keyset can page, so is any position (`Plan::decide`).
+            if offset >= MAX_PREVIEW_ROWS {
                 return Err(ReadError::position_refused());
             }
         }
         let mut reset = None;
-        let mut plan = Plan::decide(connection, &meta, ask, &mut reset);
+        let mut plan = Plan::decide(connection, &meta, ask, &mut reset)?;
         let mut reread = false;
         // A keyset read that found nothing in its direction reads once more,
         // from that end; never twice.
@@ -1828,24 +1838,65 @@ impl TablePage {
             halted()?;
             flights = flights.saturating_add(1);
             let (rows, size_column) = match &plan {
-                Plan::Offset(asked) => {
+                Plan::Offset {
+                    offset: asked,
+                    view,
+                } => {
                     // Below the preview limit: checked above, and a fallback
-                    // reads from 0.
-                    let offset = if meta.ordered { *asked } else { 0 };
+                    // reads from 0. A view's order is stable only with the
+                    // key (`Selection::offset_order`).
+                    let ordered = view.as_ref().map_or(meta.ordered, |view| view.ordered);
+                    let offset = if ordered { *asked } else { 0 };
                     let page_rows = meta.limit.min(MAX_PREVIEW_ROWS - offset);
-                    let flight = read_flight(
-                        client,
-                        &rows_batch(budget, &meta, table.oid, page_rows + 1, offset),
-                        &read_only_within(budget, &columns_sql(table.oid)),
-                    )
-                    .await;
-                    match checked(flight, &meta, table, cache)? {
+                    let columns = read_only_within(budget, &columns_sql(table.oid));
+                    let flight = match view {
+                        None => {
+                            read_flight(
+                                client,
+                                &rows_batch(budget, &meta, table.oid, page_rows + 1, offset),
+                                &columns,
+                            )
+                            .await
+                        }
+                        // The filter's values are parameters: bound inside the
+                        // transaction through a cursor, as keyset reads bind
+                        // theirs.
+                        Some(view) => {
+                            let params: Vec<_> = view
+                                .filter
+                                .as_ref()
+                                .map(|filter| filter.params().collect())
+                                .unwrap_or_default();
+                            keyset_flight(
+                                client,
+                                budget,
+                                &meta.view_select(
+                                    view.filter.as_ref().map(|filter| filter.sql.as_str()),
+                                    view.order.as_deref(),
+                                    page_rows + 1,
+                                    offset,
+                                ),
+                                &params,
+                                &format!(
+                                    "FETCH ALL FROM {PAGE_CURSOR}; {}",
+                                    table_name_sql(table.oid)
+                                ),
+                                &columns,
+                            )
+                            .await
+                        }
+                    };
+                    let filtered = view
+                        .as_ref()
+                        .is_some_and(|view| view.filter.as_ref().is_some_and(|f| f.len() > 0));
+                    match checked(flight, &meta, table, cache, filtered)? {
                         Checked::Rows(rows) => {
                             lock(cache).insert(table.oid, meta.clone());
                             let mut page = Self::offset_page(
-                                meta, &rows, offset, page_rows, connection, reset, flights,
+                                meta, &rows, offset, page_rows, ordered, connection, reset, flights,
                             );
                             page.read_at = read_at;
+                            page.view = ask.view.clone();
                             return Ok(page);
                         }
                         Checked::Changed(changed) => {
@@ -1858,7 +1909,7 @@ impl TablePage {
                             // metadata: a table that gained a key since it
                             // was cached pages by keyset now.
                             reset = None;
-                            plan = Plan::decide(connection, &meta, ask, &mut reset);
+                            plan = Plan::decide(connection, &meta, ask, &mut reset)?;
                             continue;
                         }
                     }
@@ -1868,7 +1919,7 @@ impl TablePage {
                     let query = keyset::page_query(view, seek);
                     let (declare, size_column) = meta.keyset_select(
                         &view.sort_columns(),
-                        query.predicate.as_deref(),
+                        &query.branches,
                         &query.order,
                         page_rows + 1,
                         query.skip,
@@ -1885,7 +1936,8 @@ impl TablePage {
                         &read_only_within(budget, &columns_sql(table.oid)),
                     )
                     .await;
-                    match checked(flight, &meta, table, cache)? {
+                    let filtered = view.filter().is_some_and(|filter| filter.len() > 0);
+                    match checked(flight, &meta, table, cache, filtered)? {
                         Checked::Rows(rows) => (rows, size_column),
                         Checked::Changed(changed) => {
                             if reread {
@@ -1897,7 +1949,7 @@ impl TablePage {
                             // read under other metadata is not accepted, so
                             // the view starts again (`ViewSpec::accepts`).
                             reset = None;
-                            plan = Plan::decide(connection, &meta, ask, &mut reset);
+                            plan = Plan::decide(connection, &meta, ask, &mut reset)?;
                             continue;
                         }
                     }
@@ -1999,6 +2051,7 @@ impl TablePage {
                 preview_limit_reached: false,
                 keyset: Some(keyset),
                 reset,
+                view: ask.view.clone(),
                 read_at,
                 numbered: true,
                 #[cfg(all(test, feature = "trace"))]
@@ -2015,18 +2068,19 @@ impl TablePage {
         not(test),
         expect(unused_variables, reason = "flights are counted for tests")
     )]
+    #[expect(clippy::too_many_arguments, reason = "one page's facts, passed once")]
     fn offset_page(
         meta: Arc<TableMeta>,
         result: &[SimpleQueryRow],
         offset: usize,
         page_rows: usize,
+        ordered: bool,
         connection: u64,
         reset: Option<Reset>,
         flights: u8,
     ) -> Self {
         #[cfg(all(test, feature = "trace"))]
         let decoding = std::time::Instant::now();
-        let ordered = meta.ordered;
         let more_rows = ordered && result.len() > page_rows;
         let preview_limit_reached = more_rows && offset + page_rows == MAX_PREVIEW_ROWS;
         let has_more = more_rows && !preview_limit_reached;
@@ -2044,61 +2098,13 @@ impl TablePage {
             preview_limit_reached,
             keyset: None,
             reset,
+            view: ViewRequest::default(),
             read_at: Instant::now(),
             numbered: true,
             #[cfg(all(test, feature = "trace"))]
             decode_time: decoding.elapsed(),
             #[cfg(test)]
             flights,
-        }
-    }
-}
-
-/// How a read goes about its request, decided against the table's current
-/// metadata.
-enum Plan {
-    Offset(usize),
-    Keyset { view: Arc<ViewSpec>, seek: Seek },
-}
-
-impl Plan {
-    /// `ask` against `meta`, as read on connection `connection`. Notes in
-    /// `reset` why the read cannot do what was asked: a cursor from another
-    /// view, or a table that can no longer be paged by keyset.
-    fn decide(
-        connection: u64,
-        meta: &Arc<TableMeta>,
-        ask: &PageAsk,
-        reset: &mut Option<Reset>,
-    ) -> Self {
-        let seek = match &ask.target {
-            Target::Offset(offset) => return Self::Offset(*offset),
-            Target::Open => None,
-            Target::Keyset(seek) => Some(seek),
-        };
-        if let Some(cursor) = seek.and_then(Seek::cursor) {
-            if cursor.view().accepts(connection, meta, &ask.view) {
-                return Self::Keyset {
-                    view: cursor.view().clone(),
-                    seek: seek.expect("a cursor has a seek").clone(),
-                };
-            }
-            *reset = Some(Reset::ViewChanged);
-        }
-        match ViewSpec::resolve(connection, meta, &ask.view) {
-            Ok(view) => Self::Keyset {
-                view: Arc::new(view),
-                seek: match seek {
-                    Some(Seek::Last) if reset.is_none() => Seek::Last,
-                    _ => Seek::First,
-                },
-            },
-            Err(why) => {
-                if seek.is_some() {
-                    *reset = Some(Reset::Fallback(why));
-                }
-                Self::Offset(0)
-            }
         }
     }
 }
@@ -2112,11 +2118,18 @@ enum Checked {
 
 /// Checks a flight's rows against the metadata the query was built from
 /// and the table it named (see `TablePage::load`).
+///
+/// `filtered`: the read bound a filter's values. A data exception (SQLSTATE
+/// class 22) or a check violation on its rows then means the server could
+/// not read a value as its column's type: refused as an invalid view, by
+/// SQLSTATE only, so the value never reaches a message, and nothing cached
+/// is dropped (the table did not change).
 fn checked(
     flight: Flight,
     meta: &TableMeta,
     table: &TableRef,
     cache: &std::sync::Mutex<MetadataCache>,
+    filtered: bool,
 ) -> Result<Checked, ReadError> {
     let fail = |error: ReadError| {
         lock(cache).invalidate(table.oid);
@@ -2153,6 +2166,21 @@ fn checked(
     }
     match rows {
         Ok((rows, _)) => Ok(Checked::Rows(rows)),
+        Err(err)
+            if filtered
+                && err.code().is_some_and(|code| {
+                    code.code().starts_with("22") || code.code() == "23514"
+                }) =>
+        {
+            Err(ReadError {
+                message: format!(
+                    "A filter value is not a valid value of its column's type (SQLSTATE {}).",
+                    err.code().map_or("", |code| code.code())
+                ),
+                reconnect: false,
+                kind: ReadKind::InvalidView,
+            })
+        }
         Err(err) => fail(ReadError::postgres("Could not load rows", err)),
     }
 }
@@ -2161,7 +2189,7 @@ fn checked(
 /// the OFFSET preview's limit, or in a view whose order OFFSET would not
 /// keep. Nothing is read; the page on screen stays.
 impl ReadError {
-    fn position_refused() -> Self {
+    pub(super) fn position_refused() -> Self {
         Self {
             message: "Rows that far in are not read by position. Use First or Last.".into(),
             reconnect: false,
@@ -2698,6 +2726,10 @@ pub(super) type Password = Zeroizing<Vec<u8>>;
 #[path = "identity_tests.rs"]
 mod identity_tests;
 
+/// Filtering and sorting against a real server (P2.1c.1).
+#[cfg(test)]
+#[path = "filter_tests.rs"]
+mod filter_tests;
 /// Keyset pagination against a real server (P2.1b.1).
 #[cfg(test)]
 #[path = "keyset_tests.rs"]
