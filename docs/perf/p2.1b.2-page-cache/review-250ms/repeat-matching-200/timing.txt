@@ -1,0 +1,4 @@
+provisioning: 1.0 s
+benchmark: 10.1 s
+seed: 42
+rtt order: [200]

@@ -10,6 +10,7 @@ mod metadata;
     feature = "negative-control-key-from-parts"
 ))]
 mod negative_controls;
+mod page_cache;
 mod page_read;
 mod problem;
 mod value;

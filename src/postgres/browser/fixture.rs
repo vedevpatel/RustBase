@@ -151,6 +151,7 @@ impl Fixture {
         sample_footprint("postgres footprint wide page");
         self.check_selection_across_pages(cx).await?;
         self.check_keyset_navigation(cx).await?;
+        self.check_page_cache(cx, payloads).await?;
         self.check_repeated_requests(cx, payloads, wide).await?;
 
         // Capture a real result from the first connection. Deliver it late
@@ -200,6 +201,7 @@ impl Fixture {
             pane.complete_read(
                 first_read,
                 Err(ReadError::disconnected("stale error")),
+                None,
                 window,
                 cx,
             );
@@ -222,7 +224,7 @@ impl Fixture {
         let untouched = self.update(cx, |pane, window, cx| {
             pane.load_at(0, 0, window, cx);
             let current = pane.reads.active();
-            pane.complete_read(first_read, Ok(stale), window, cx);
+            pane.complete_read(first_read, Ok(Arc::new(stale)), None, window, cx);
             current.is_some()
                 && pane.reads.active() == current
                 && pane.page.is_none()
@@ -238,6 +240,7 @@ impl Fixture {
             pane.complete_read(
                 first_read,
                 Err(ReadError::disconnected("stale error")),
+                None,
                 window,
                 cx,
             );
@@ -511,6 +514,145 @@ impl Fixture {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The page cache and prefetching in the window (P2.1b.2). Payloads has
+    /// 205 rows: pages of 100, 100 and 5. Once a page is presented, the next
+    /// one is prefetched; Next then shows it in the same update, with no
+    /// read in flight and no loading state, keeping the grid, its focus,
+    /// selection and column width. Nothing is prefetched past the end. Going
+    /// back is served from the cache. Idle, nothing more runs. A step while
+    /// its page is prefetched joins it. Refresh reads.
+    async fn check_page_cache(&self, cx: &mut AsyncApp, payloads: usize) -> Result<(), String> {
+        // Counted from here: earlier checks prefetched too.
+        let base = self.update(cx, |pane, window, cx| {
+            pane.fixture_forget_pages();
+            let (base, _, cache) = pane.fixture_navigation();
+            pane.load_at(payloads, 0, window, cx);
+            (base, cache)
+        })?;
+        let (base, base_cache) = base;
+        self.wait_for_page(cx, 0, 100).await?;
+        let prefetched = |count: u64| {
+            move |pane: &PostgresPane, _: &App| {
+                let (navigation, in_flight, _) = pane.fixture_navigation();
+                (navigation.prefetches >= base.prefetches + count && in_flight == 0)
+                    .then_some(navigation)
+            }
+        };
+        let before = self
+            .wait_for(cx, "the first prefetch", prefetched(1))
+            .await?;
+        type Hit = (bool, Option<(Option<usize>, usize)>, bool, bool);
+        let step = |step: Step| {
+            move |pane: &mut PostgresPane,
+                  window: &mut Window,
+                  cx: &mut Context<PostgresPane>|
+                  -> Hit {
+                let grid = pane.page.as_ref().expect("a page").grid.clone();
+                let focus = grid.read(cx).focus_handle(cx);
+                grid.update(cx, |view, cx| view.fixture_select(3, 1, 278., cx));
+                let hits = pane.fixture_navigation().0.cache_hits;
+                pane.go(step, window, cx);
+                let shown_at_once = !pane.busy()
+                    && pane.status().caption.is_none()
+                    && pane.fixture_navigation().0.cache_hits == hits + 1;
+                let kept = pane.page.as_ref().unwrap().grid == grid
+                    && focus.is_focused(window)
+                    && grid.read(cx).fixture_selection(cx) == Some((3, 1, 278.));
+                (
+                    shown_at_once,
+                    pane.fixture_place(),
+                    kept,
+                    pane.status().pages.is_some(),
+                )
+            }
+        };
+        let expect_hit = |what: &str, hit: Hit, place: (Option<usize>, usize)| {
+            if hit != (true, Some(place), true, true) {
+                return Err(format!(
+                    "{what} was not shown from the cache at once with the grid kept: {hit:?}"
+                ));
+            }
+            Ok(())
+        };
+        let hit = self.update(cx, step(Step::Next))?;
+        expect_hit("Next to a prefetched page", hit, (Some(100), 100))?;
+        self.wait_for(cx, "the second prefetch", prefetched(2))
+            .await?;
+        let hit = self.update(cx, step(Step::Next))?;
+        expect_hit("Next to the last page", hit, (Some(200), 5))?;
+        // At the end: nothing to prefetch forward.
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        let (navigation, in_flight, _) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
+        if navigation.prefetches != base.prefetches + 2 || in_flight != 0 {
+            return Err(format!(
+                "A prefetch went past the end: {navigation:?}, {in_flight}"
+            ));
+        }
+        let hit = self.update(cx, step(Step::Previous))?;
+        expect_hit("Previous by adjacency", hit, (Some(100), 100))?;
+        let hit = self.update(cx, step(Step::Previous))?;
+        expect_hit("Previous to the first page", hit, (Some(0), 100))?;
+        // Idle: nothing is read or prefetched while the reader does nothing.
+        let (idle, _, _) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        let (later, in_flight, cache) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
+        if later != idle || in_flight != 0 {
+            return Err(format!("Work continued while idle: {idle:?} → {later:?}"));
+        }
+        if idle.reads != before.reads || cache.prefetched_used != base_cache.prefetched_used + 2 {
+            return Err(format!(
+                "Cached steps read the server: {before:?} → {idle:?}, {cache:?}"
+            ));
+        }
+        // A step while its page is being prefetched joins the prefetch: on
+        // the pane's own executor, within the request's deadline, with no
+        // read of its own. Forward first (a read: the cache is emptied), so
+        // the prefetch goes the same way.
+        self.update(cx, |pane, window, cx| {
+            pane.fixture_forget_pages();
+            pane.go(Step::Next, window, cx);
+        })?;
+        self.wait_for_page(cx, 100, 100).await?;
+        let (ahead, _, _) = self.update(cx, |pane, window, cx| {
+            pane.fixture_forget_pages();
+            let before = pane.fixture_navigation();
+            pane.prefetch(window, cx);
+            pane.go(Step::Next, window, cx);
+            before
+        })?;
+        self.wait_for_page(cx, 200, 5).await?;
+        let (joined, _, _) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
+        if joined.joined != ahead.joined + 1
+            || joined.reads != ahead.reads
+            || joined.prefetches != ahead.prefetches + 1
+        {
+            return Err(format!(
+                "Next did not join the prefetch in flight: {ahead:?} → {joined:?}"
+            ));
+        }
+        // Refresh reads, and says so while it does.
+        let refreshing = self.update(cx, |pane, window, cx| {
+            pane.refresh(window, cx);
+            pane.busy()
+        })?;
+        self.wait_for_page(cx, 200, 5).await?;
+        let (after, _, _) = self.update(cx, |pane, _, _| pane.fixture_navigation())?;
+        if !refreshing || after.authoritative != idle.authoritative + 1 {
+            return Err(format!(
+                "Refresh did not read the server: {idle:?} → {after:?}"
+            ));
+        }
+        let (total, peak) = PostgresPane::fixture_cache_total();
+        eprintln!(
+            "postgres fixture: page cache {cache:?}; app total {total} B, peak {peak} B; {after:?}"
+        );
         Ok(())
     }
 
@@ -906,6 +1048,8 @@ impl Fixture {
         wide: usize,
     ) -> Result<(), String> {
         let (first, ignored) = self.update(cx, |pane, window, cx| {
+            // A cached page would be shown at once, with no read in flight.
+            pane.fixture_forget_pages();
             pane.load_at(payloads, 0, window, cx);
             let first = pane.reads.active();
             pane.load_at(wide, 0, window, cx);
@@ -1079,7 +1223,7 @@ impl Fixture {
             .await;
         cx.update_window(self.window, |_, window, cx| {
             pane.update(cx, |pane, cx| {
-                pane.complete_read(read, Ok(TablePage::synthetic()), window, cx)
+                pane.complete_read(read, Ok(Arc::new(TablePage::synthetic())), None, window, cx)
             })
         })
         .map_err(|_| "The fixture window closed.".to_string())?;

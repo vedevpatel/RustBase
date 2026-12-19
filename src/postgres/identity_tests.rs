@@ -1105,7 +1105,7 @@ fn a_value_load_stops_like_a_read() {
         let started = std::time::Instant::now();
         let error = session
             .reader
-            .supervised(Duration::from_secs(1), None, async |client, halt| {
+            .supervised(Deadline::after(Duration::from_secs(1)), None, Budget::Foreground, async |client, halt| {
                 read_value(client, &session.reader.metadata, &request, halt).await
             })
             .await
