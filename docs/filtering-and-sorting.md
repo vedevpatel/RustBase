@@ -18,7 +18,7 @@ A condition names a column by its catalog identity, `attnum` and the type it had
 | --- | --- | --- |
 | `=`, `<>` | orderable types | `c = $1`, `NOT (c = $1)` |
 | `<`, `<=`, `>`, `>=` | orderable types | `c < $1` … |
-| `IN`, `NOT IN` | orderable types | `c = ANY (ARRAY[$1, $2])`, `NOT (…)` |
+| `IN`, `NOT IN` | orderable types | `c = ANY (ARRAY[$1, $2])`, `NOT (…)`; for arrays `c = $1 OR c = $2`, `NOT (…)` |
 | `IS NULL`, `IS NOT NULL` | any | `c IS NULL` … |
 | `LIKE`, `ILIKE` | `text`, `varchar`, `char(n)`, `name` (through domains) | `c ~~ $1`, `c ~~* $1` |
 | contains, starts with, ends with (case-sensitive or not) | the same | `c ~~ $1` with `%` added |
@@ -40,6 +40,7 @@ Conditions follow SQL's three-valued logic, and a row is shown only when the who
 - `<>` and `NOT IN` never show rows where the column is NULL. `x NOT IN (1, 2)` is unknown for a NULL `x`, exactly as in SQL. A filter that wants those rows says `OR x IS NULL`.
 - A list holds no NULLs (a NULL in a `NOT IN` list would make it match nothing). Lists hold 1 to 100 values.
 - `NOT (x = v)` is how `<>` is written: the same result as `x <> v`, with the operator every orderable type has.
+- **Arrays in lists.** For an array column (directly or through a domain), each value in an `IN` or `NOT IN` list is a whole array, compared with the array type's own equality: `tags IN ('{1,2}', '{3}')` is `tags = '{1,2}' OR tags = '{3}'`. Arrays of different lengths or dimensions are simply unequal, `'{1,NULL}'` equals `'{1,NULL}'` (array equality treats NULL elements as equal), and a NULL column is never in a list. Scalar lists keep `= ANY (ARRAY[…])`, which an index can use: written with array values, that form builds one multidimensional array and is refused by the server (`integer[] = integer`, SQLSTATE 42883), which is why arrays are written apart. Containment (`@>`) is unchanged.
 
 ### Wildcards
 
@@ -57,6 +58,8 @@ Conditions follow SQL's three-valued logic, and a row is shown only when the who
 | Sort columns asked for | 8 |
 
 With the cursor's values (bounded by the 8 KiB cursor), a read stays far below PostgreSQL's 65,535 parameters.
+
+The tree is checked as written, before it is normalised, and without recursion: an empty group anywhere is refused (normalising would otherwise merge `a AND ()` into `a`), every group counts toward the nesting bound, a group of one member and a group inside a group of its own kind included, and a group with more members than the condition bound is refused before its members are visited. Only a tree within the bounds is normalised; equivalent spellings within them still compare equal.
 
 ## Reads
 

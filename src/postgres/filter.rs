@@ -466,6 +466,11 @@ impl Filter {
         expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
     )]
     pub fn new(root: Expr) -> Result<Self, FilterError> {
+        // The tree as given first, without recursion: an empty group
+        // anywhere is refused before normalising could merge it away, and
+        // nesting deeper than the bound is refused before anything recurses
+        // into it.
+        check_shape(&root)?;
         let root = root.normalised();
         let mut tally = Tally::default();
         tally.walk(&root, 0)?;
@@ -501,6 +506,47 @@ impl Filter {
         }
         size_of::<Self>() + walk(&self.root)
     }
+}
+
+/// The tree as given, before normalising: no group is empty, groups nest
+/// at most [`MAX_DEPTH`] deep as written (a group of one member counts, as
+/// does a group inside a group of its kind), and there are at most
+/// [`MAX_CONDITIONS`] conditions. Iterative, and it stops at the first
+/// excess, so no input, however deep or wide, costs more than the bounds
+/// allow: every leaf is a condition or an empty group, so it visits at most
+/// about `MAX_CONDITIONS × MAX_DEPTH` nodes.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no filter controls yet; P2.1c.2 builds filters")
+)]
+fn check_shape(root: &Expr) -> Result<(), FilterError> {
+    let mut pending = vec![(root, 0usize)];
+    let mut conditions = 0;
+    while let Some((expr, depth)) = pending.pop() {
+        match expr {
+            Expr::Condition(_) => {
+                conditions += 1;
+                if conditions > MAX_CONDITIONS {
+                    return Err(FilterError::TooManyConditions);
+                }
+            }
+            Expr::All(members) | Expr::Any(members) => {
+                if members.is_empty() {
+                    return Err(FilterError::EmptyGroup);
+                }
+                if depth + 1 > MAX_DEPTH {
+                    return Err(FilterError::TooDeep);
+                }
+                // Each member holds a condition or an empty group, so more
+                // members than conditions allowed is an error either way.
+                if members.len() > MAX_CONDITIONS {
+                    return Err(FilterError::TooManyConditions);
+                }
+                pending.extend(members.iter().map(|member| (member, depth + 1)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What [`Filter::new`] counts.
@@ -725,12 +771,28 @@ fn condition_sql(
             )
         }
         Operator::In | Operator::NotIn => {
-            let list = values
+            let params: Vec<String> = values
                 .iter()
                 .map(|value| bind(column.base_oid, value.0.clone()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let any = format!("{name} OPERATOR(pg_catalog.=) ANY (ARRAY[{list}])");
+                .collect();
+            // An array column's values are arrays: `ARRAY[$1, $2]` of them
+            // would be one multidimensional array, which `= ANY` walks
+            // element by element (a type error, or an error for arrays of
+            // unequal lengths). So each is compared whole, with the array
+            // type's own equality. Scalars keep `= ANY`, which an index
+            // can use.
+            let any = if column.is_array() {
+                params
+                    .iter()
+                    .map(|param| format!("{name} OPERATOR(pg_catalog.=) {param}"))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            } else {
+                format!(
+                    "{name} OPERATOR(pg_catalog.=) ANY (ARRAY[{}])",
+                    params.join(", ")
+                )
+            };
             if operator == Operator::In {
                 any
             } else {
@@ -999,6 +1061,172 @@ mod tests {
             FilterError::ColumnRetyped { column: 0 }
                 .message(&meta)
                 .contains("\"id\"")
+        );
+    }
+
+    #[test]
+    fn empty_groups_are_refused_wherever_they_are_nested() {
+        let meta = meta();
+        let a = || cond(&meta, 0, Operator::Equal, "1");
+        for (what, expr) in [
+            ("AND of AND()", Expr::all([a(), Expr::all([])])),
+            ("OR of OR()", Expr::any([a(), Expr::any([])])),
+            (
+                "AND of OR of AND()",
+                Expr::all([a(), Expr::any([Expr::all([])])]),
+            ),
+            ("AND(AND())", Expr::all([Expr::all([])])),
+            ("OR(OR(OR()))", Expr::any([Expr::any([Expr::any([])])])),
+        ] {
+            // Normalising alone would merge each of these away: `a AND ()`
+            // becomes `a`.
+            assert_eq!(
+                Filter::new(expr).err(),
+                Some(FilterError::EmptyGroup),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn nesting_is_bounded_as_written_before_normalising() {
+        let meta = meta();
+        let leaf = || cond(&meta, 0, Operator::Equal, "1");
+        let wrapped = |levels: usize, all: bool| {
+            let mut expr = leaf();
+            for _ in 0..levels {
+                expr = if all {
+                    Expr::all([expr, leaf()])
+                } else {
+                    Expr::any([expr])
+                };
+            }
+            expr
+        };
+        // Same-operator groups: normalised they are one group, but as
+        // written they nest, and that is what is bounded.
+        assert!(Filter::new(wrapped(MAX_DEPTH, true)).is_ok());
+        assert_eq!(
+            Filter::new(wrapped(MAX_DEPTH + 1, true)).err(),
+            Some(FilterError::TooDeep)
+        );
+        assert_eq!(
+            Filter::new(wrapped(MAX_DEPTH + 1, false)).err(),
+            Some(FilterError::TooDeep),
+            "single-member wrappers count too"
+        );
+        // Very deep input is refused without recursing into it. (Building
+        // and dropping such a tree recurses; the thread gives it room.)
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                let table = self::meta();
+                let mut expr = cond(&table, 0, Operator::Equal, "1");
+                for _ in 0..100_000 {
+                    expr = Expr::all([expr]);
+                }
+                assert_eq!(Filter::new(expr).err(), Some(FilterError::TooDeep));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // Too wide: refused before its members are visited.
+        assert_eq!(
+            Filter::new(Expr::any((0..=MAX_CONDITIONS).map(|_| leaf()))).err(),
+            Some(FilterError::TooManyConditions)
+        );
+    }
+
+    #[test]
+    fn valid_equivalent_expressions_still_canonicalise() {
+        let meta = meta();
+        let a = || cond(&meta, 0, Operator::Equal, "1");
+        let b = || cond(&meta, 1, Operator::Equal, "b");
+        let plain = Filter::new(a()).unwrap();
+        for wrapped in [
+            Expr::all([a()]),
+            Expr::any([Expr::all([a()])]),
+            Expr::all([Expr::any([Expr::all([a()])])]),
+            Expr::any([Expr::all([Expr::any([Expr::all([a()])])])]),
+        ] {
+            assert_eq!(Filter::new(wrapped).unwrap(), plain);
+        }
+        assert_eq!(
+            Filter::new(Expr::all([Expr::all([a(), b()]), Expr::any([a()])])).unwrap(),
+            Filter::new(Expr::all([a(), b(), a()])).unwrap()
+        );
+    }
+
+    #[test]
+    fn filters_at_every_bound_are_accepted() {
+        let meta = meta();
+        let leaf = || cond(&meta, 0, Operator::Equal, "1");
+        // Exactly the most conditions, in groups exactly the deepest.
+        let mut deep = leaf();
+        for level in 1..MAX_DEPTH {
+            deep = if level % 2 == 0 {
+                Expr::all([deep, leaf()])
+            } else {
+                Expr::any([deep, leaf()])
+            };
+        }
+        let conditions = 1 + (MAX_DEPTH - 1);
+        let filler = (0..MAX_CONDITIONS - conditions).map(|_| leaf());
+        let full = Expr::all(std::iter::once(deep).chain(filler));
+        assert!(
+            Filter::new(full).is_ok(),
+            "{MAX_CONDITIONS} conditions, {MAX_DEPTH} deep"
+        );
+        // Exactly the most values, lists exactly the longest.
+        let list = |n: usize| {
+            Expr::Condition(Condition::list(
+                col(&meta, 0),
+                Operator::In,
+                std::iter::repeat_n("7", n),
+            ))
+        };
+        let lists = Expr::all([
+            list(MAX_LIST_VALUES),
+            list(MAX_LIST_VALUES),
+            list(MAX_VALUES - 2 * MAX_LIST_VALUES),
+        ]);
+        assert!(Filter::new(lists).is_ok(), "{MAX_VALUES} values");
+        // Exactly the most bytes.
+        let half = "x".repeat(MAX_VALUE_BYTES / 2);
+        let bytes = Expr::all([
+            cond(&meta, 1, Operator::Equal, &half),
+            cond(&meta, 1, Operator::Equal, &half),
+        ]);
+        assert!(Filter::new(bytes).is_ok(), "{MAX_VALUE_BYTES} bytes");
+    }
+
+    #[test]
+    fn array_membership_compares_whole_arrays() {
+        let meta = meta();
+        let sql = rendered(Expr::Condition(Condition::list(
+            col(&meta, 4),
+            Operator::NotIn,
+            ["{1,2}", "{3}"],
+        )));
+        assert_eq!(
+            sql.sql,
+            "(NOT (source.\"tags\" OPERATOR(pg_catalog.=) $1 OR source.\"tags\" OPERATOR(pg_catalog.=) $2))"
+        );
+        assert_eq!(
+            sql.param_texts(),
+            [("{1,2}", INT4_ARRAY), ("{3}", INT4_ARRAY)]
+        );
+        // Scalars keep `= ANY`.
+        let sql = rendered(Expr::Condition(Condition::list(
+            col(&meta, 0),
+            Operator::In,
+            ["1", "2"],
+        )));
+        assert!(
+            sql.sql
+                .contains("OPERATOR(pg_catalog.=) ANY (ARRAY[$1, $2])"),
+            "{}",
+            sql.sql
         );
     }
 

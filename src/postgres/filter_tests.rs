@@ -1151,3 +1151,102 @@ async fn plan_text(owner: &Client, sql: &str, params: &[(&(dyn ToSql + Sync), Ty
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// `IN` and `NOT IN` on array columns compare whole arrays, exactly as
+/// PostgreSQL's explicit `c = '{…}' OR c = '{…}'` does: empty arrays,
+/// arrays of unequal lengths, a two-dimensional array, NULL columns and
+/// arrays holding NULL elements. The control: the `= ANY (ARRAY[$1, $2])`
+/// form scalars use, given array parameters, is refused by the server
+/// (`integer[] = integer` does not exist), so it could never have served.
+#[test]
+#[ignore = "requires the disposable TLS PostgreSQL instance from scripts/check-postgres.sh"]
+fn array_membership_matches_whole_array_equality() {
+    on_a_large_stack(|| {
+        runtime().unwrap().block_on(Box::pin(async {
+            let owner = owner().await;
+            owner
+                .batch_execute(
+                    "CREATE SCHEMA p21c1_arrays;
+                     GRANT USAGE ON SCHEMA p21c1_arrays TO rustbase_reader;
+                     CREATE DOMAIN p21c1_arrays.pair AS int[];
+                     CREATE TABLE p21c1_arrays.t (id int PRIMARY KEY, ints int[], texts text[], pair p21c1_arrays.pair);
+                     INSERT INTO p21c1_arrays.t VALUES
+                         (1, '{1,2}', '{a,b}', '{1,2}'),
+                         (2, '{1,2,3}', '{a}', '{1,2,3}'),
+                         (3, '{}', '{}', '{}'),
+                         (4, NULL, NULL, NULL),
+                         (5, '{1,NULL}', '{a,NULL}', '{1,NULL}'),
+                         (6, '{2,1}', '{\"\",b}', '{2,1}'),
+                         (7, '{3}', '{NULL}', '{3}'),
+                         (8, '{{1,2},{3,4}}', '{\"a b\",c}', NULL);
+                     GRANT SELECT ON p21c1_arrays.t TO rustbase_reader;",
+                )
+                .await
+                .unwrap();
+            let session = connect().await;
+            let reader = &session.reader;
+            let table = table_in(&session, "p21c1_arrays", "t");
+            let meta = reader.load_page(&table, 0).await.unwrap().meta.clone();
+            let cases: [(&str, Operator, &[&str], &str); 11] = [
+                ("ints", Operator::In, &["{1,2}", "{3}"], "ints = '{1,2}'::int[] OR ints = '{3}'::int[]"),
+                ("ints", Operator::In, &["{}"], "ints = '{}'::int[]"),
+                ("ints", Operator::In, &["{1,NULL}"], "ints = '{1,NULL}'::int[]"),
+                (
+                    "ints",
+                    Operator::In,
+                    &["{1,2}", "{1,2,3}"],
+                    "ints = '{1,2}'::int[] OR ints = '{1,2,3}'::int[]",
+                ),
+                ("ints", Operator::In, &["{{1,2},{3,4}}"], "ints = '{{1,2},{3,4}}'::int[]"),
+                (
+                    "ints",
+                    Operator::NotIn,
+                    &["{1,2}", "{}"],
+                    "NOT (ints = '{1,2}'::int[] OR ints = '{}'::int[])",
+                ),
+                ("texts", Operator::In, &["{a,b}", "{a}"], "texts = '{a,b}'::text[] OR texts = '{a}'::text[]"),
+                ("texts", Operator::In, &["{\"\",b}"], "texts = '{\"\",b}'::text[]"),
+                (
+                    "texts",
+                    Operator::NotIn,
+                    &["{NULL}", "{}"],
+                    "NOT (texts = '{NULL}'::text[] OR texts = '{}'::text[])",
+                ),
+                ("pair", Operator::In, &["{1,2}", "{3}"], "pair = '{1,2}'::int[] OR pair = '{3}'::int[]"),
+                ("pair", Operator::NotIn, &["{1,NULL}"], "NOT (pair = '{1,NULL}'::int[])"),
+            ];
+            for (column, operator, values, sql) in cases {
+                let expected = oracle(&owner, "p21c1_arrays.t", "id::text", sql, "id").await;
+                let view = view(&SortOrder::default(), Some(&list(&meta, column, operator, values)), None);
+                let what = format!("{column} {} {values:?}", operator.label());
+                check(reader, &table, &view, &expected, &[2, 20], &what).await;
+            }
+            // The scalar form, given arrays: refused by the server.
+            let int_array = meta.columns[1].base_oid;
+            for values in [["{1,2}", "{3}"], ["{1,2}", "{1,2,3}"]] {
+                let params: Vec<_> = values
+                    .iter()
+                    .map(|value| crate::postgres::value::TextParam::new(int_array, *value))
+                    .collect();
+                let bound: Vec<(&(dyn ToSql + Sync), Type)> = params
+                    .iter()
+                    .map(|param| (param as &(dyn ToSql + Sync), param.param_type()))
+                    .collect();
+                let error = owner
+                    .query_typed(
+                        "SELECT id FROM p21c1_arrays.t AS source \
+                         WHERE source.ints OPERATOR(pg_catalog.=) ANY (ARRAY[$1, $2])",
+                        &bound,
+                    )
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("the scalar form served {values:?}"));
+                assert!(error.code().is_some(), "{error}");
+            }
+            // Containment is unchanged.
+            let view = view(&SortOrder::default(), Some(&is(&meta, "ints", Operator::ContainsAll, "{1}")), None);
+            let expected = oracle(&owner, "p21c1_arrays.t", "id::text", "ints @> '{1}'", "id").await;
+            check(reader, &table, &view, &expected, &[3], "ints @> {1}").await;
+        }));
+    });
+}

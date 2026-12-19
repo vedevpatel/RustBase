@@ -305,7 +305,8 @@ else
     for test in filters_match_the_where_oracle sorts_match_the_order_by_oracle_with_either_strategy \
         filter_negative_controls_fail_the_oracle filtered_reads_take_one_flight_when_warm \
         filtered_views_follow_schema_and_permission_changes filter_values_are_parsed_by_the_server_and_never_echoed \
-        fallback_and_row_security_keep_the_filter_and_order union_seeks_are_bounded_at_depth; do
+        fallback_and_row_security_keep_the_filter_and_order union_seeks_are_bounded_at_depth \
+        array_membership_matches_whole_array_equality; do
         if ! grep -Fqx "test postgres::connection::filter_tests::$test ... ok" "$fixture/results"; then
             echo "Filtering and sorting test did not pass: $test" >&2
             exit 1
